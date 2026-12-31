@@ -228,7 +228,8 @@ impl Database {
         Ok(())
     }
 
-    pub fn add_folder(
+    /// Instant non-blocking folder registration (sets status = 'scanning' so UI stays responsive).
+    pub fn register_folder(
         &self,
         root_path: &str,
         is_recursive: bool,
@@ -250,11 +251,12 @@ impl Database {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
                 "INSERT INTO library_folders (id, root_path, name, is_recursive, watch_enabled, exclude_from_duplicate_alerts, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active')
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'scanning')
                  ON CONFLICT(root_path) DO UPDATE SET
                    is_recursive = excluded.is_recursive,
                    watch_enabled = excluded.watch_enabled,
-                   exclude_from_duplicate_alerts = excluded.exclude_from_duplicate_alerts",
+                   exclude_from_duplicate_alerts = excluded.exclude_from_duplicate_alerts,
+                   status = 'scanning'",
                 params![
                     id,
                     root_path,
@@ -277,11 +279,30 @@ impl Database {
             .map_err(|e| e.to_string())?
         };
 
-        self.scan_folder(&folder_id)?;
         self.list_folders()?
             .into_iter()
             .find(|f| f.id == folder_id)
             .ok_or_else(|| "Folder not found after insert".to_string())
+    }
+
+    pub fn add_folder(
+        &self,
+        root_path: &str,
+        is_recursive: bool,
+        watch_enabled: bool,
+        exclude_from_duplicate_alerts: bool,
+    ) -> Result<LibraryFolder, String> {
+        let folder = self.register_folder(
+            root_path,
+            is_recursive,
+            watch_enabled,
+            exclude_from_duplicate_alerts,
+        )?;
+        self.scan_folder(&folder.id)?;
+        self.list_folders()?
+            .into_iter()
+            .find(|f| f.id == folder.id)
+            .ok_or_else(|| "Folder not found after scan".to_string())
     }
 
     pub fn list_folders(&self) -> Result<Vec<LibraryFolder>, String> {
@@ -331,12 +352,34 @@ impl Database {
     }
 
     pub fn scan_folder(&self, folder_id: &str) -> Result<usize, String> {
-        let (root_path, is_recursive) = {
+        self.scan_folder_with_progress(folder_id, |_| {})
+    }
+
+    /// Background-friendly recursive scan that streams Picasa-like progress callbacks as each photo is indexed.
+    pub fn scan_folder_with_progress<F>(
+        &self,
+        folder_id: &str,
+        mut on_progress: F,
+    ) -> Result<usize, String>
+    where
+        F: FnMut(ScanProgressEvent),
+    {
+        let (root_path, folder_name, is_recursive) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.query_row(
-                "SELECT root_path, is_recursive FROM library_folders WHERE id = ?1",
+            let _ = conn.execute(
+                "UPDATE library_folders SET status = 'scanning' WHERE id = ?1",
                 params![folder_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0)),
+            );
+            conn.query_row(
+                "SELECT root_path, name, is_recursive FROM library_folders WHERE id = ?1",
+                params![folder_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)? != 0,
+                    ))
+                },
             )
             .map_err(|e| e.to_string())?
         };
@@ -352,9 +395,8 @@ impl Database {
             WalkDir::new(root).max_depth(1)
         };
 
-        let mut indexed = 0usize;
-        let mut seen_paths = HashSet::new();
-
+        // Fast discovery pass so we can report accurate total_discovered for the progress bar
+        let mut discovered: Vec<(PathBuf, &'static str, &'static str)> = Vec::new();
         for entry in walker.into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
             if !path.is_file() {
@@ -363,15 +405,59 @@ impl Database {
             if path.to_string_lossy().contains(".photoapp_trash") {
                 continue;
             }
-            let Some((media_type, mime_type)) = media::classify_media(path) else {
-                continue;
-            };
+            if let Some((media_type, mime_type)) = media::classify_media(path) {
+                discovered.push((path.to_path_buf(), media_type, mime_type));
+            }
+        }
 
+        let total_discovered = discovered.len();
+        on_progress(ScanProgressEvent {
+            folder_id: folder_id.to_string(),
+            folder_name: folder_name.clone(),
+            scanned_count: 0,
+            total_discovered,
+            current_file: "Discovering photos...".to_string(),
+            last_asset_id: None,
+            done: false,
+        });
+
+        let mut indexed = 0usize;
+        let mut seen_paths = HashSet::with_capacity(total_discovered);
+        let mut last_emit = std::time::Instant::now();
+        let mut last_asset_id: Option<String> = None;
+
+        for (idx, (path, media_type, mime_type)) in discovered.into_iter().enumerate() {
             let path_str = path.to_string_lossy().to_string();
-            seen_paths.insert(path_str.clone());
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            seen_paths.insert(path_str);
 
-            if self.index_single_file(folder_id, path, media_type, mime_type, None)? {
+            if let Ok(Some(asset_id)) =
+                self.index_single_file(folder_id, &path, media_type, mime_type, None)
+            {
                 indexed += 1;
+                last_asset_id = Some(asset_id);
+            }
+
+            let scanned_count = idx + 1;
+            // Emit smoothly (~8-10 times/sec, and always on first few photos) for Picasa-like flipbook animation
+            if scanned_count <= 5
+                || scanned_count == total_discovered
+                || last_emit.elapsed().as_millis() >= 120
+            {
+                last_emit = std::time::Instant::now();
+                on_progress(ScanProgressEvent {
+                    folder_id: folder_id.to_string(),
+                    folder_name: folder_name.clone(),
+                    scanned_count,
+                    total_discovered,
+                    current_file: file_name,
+                    last_asset_id: last_asset_id.clone(),
+                    done: false,
+                });
             }
         }
 
@@ -398,6 +484,17 @@ impl Database {
         }
 
         self.recompute_burst_groups(2000, 30_000, 50)?;
+
+        on_progress(ScanProgressEvent {
+            folder_id: folder_id.to_string(),
+            folder_name,
+            scanned_count: total_discovered,
+            total_discovered,
+            current_file: String::new(),
+            last_asset_id,
+            done: true,
+        });
+
         Ok(indexed)
     }
 
@@ -408,7 +505,7 @@ impl Database {
         media_type: &str,
         mime_type: &str,
         fallback_location: Option<(f64, f64, Option<String>)>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<String>, String> {
         let path_str = path.to_string_lossy().to_string();
         let meta = fs::metadata(path).map_err(|e| e.to_string())?;
         let file_size = meta.len() as i64;
@@ -434,7 +531,7 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             if let Some((sz, mtime)) = existing {
                 if sz == file_size && mtime == file_modified_at {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -463,6 +560,7 @@ impl Database {
             (Utc::now().to_rfc3339(), "modified")
         };
 
+        let id = Uuid::new_v4().to_string();
         let (mut width, mut height) = (0i32, 0i32);
         let mut phash: Option<String> = None;
         let mut used_raw_fallback = false;
@@ -474,6 +572,19 @@ impl Database {
                 width = oriented.width() as i32;
                 height = oriented.height() as i32;
                 phash = Some(media::compute_dhash(&oriented));
+
+                // Pre-save 360px thumbnail right away so we don't decode the image twice
+                let thumb_dir = self.cache_dir.join("thumb");
+                let _ = fs::create_dir_all(&thumb_dir);
+                let thumb_path = thumb_dir.join(format!("{}.jpg", id));
+                if !thumb_path.exists() {
+                    let thumb = if width > 360 || height > 360 {
+                        oriented.resize(360, 360, image::imageops::FilterType::Triangle)
+                    } else {
+                        oriented
+                    };
+                    let _ = thumb.save_with_format(&thumb_path, image::ImageFormat::Jpeg);
+                }
             }
         }
 
@@ -491,7 +602,6 @@ impl Database {
             _ => (None, None, None, None),
         };
 
-        let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -537,14 +647,15 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
+        let actual_id: String = conn
+            .query_row(
+                "SELECT id FROM assets WHERE file_path = ?1",
+                params![path_str],
+                |r| r.get(0),
+            )
+            .unwrap_or(id);
+
         if let Some(ex) = exif_opt {
-            let actual_id: String = conn
-                .query_row(
-                    "SELECT id FROM assets WHERE file_path = ?1",
-                    params![path_str],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO asset_exif (
                     asset_id, camera_make, camera_model, lens_model, focal_length_mm,
@@ -567,7 +678,7 @@ impl Database {
             );
         }
 
-        Ok(true)
+        Ok(Some(actual_id))
     }
 
     /// Logical parent folder treats sibling RAW/ and JPEG/ subfolders under the same date/album directory as one scope (F4, F13).

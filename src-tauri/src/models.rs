@@ -321,3 +321,15 @@ pub struct FsDeltaEvent {
     pub folder_id: String,
     pub paths: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgressEvent {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub scanned_count: usize,
+    pub total_discovered: usize,
+    pub current_file: String,
+    pub last_asset_id: Option<String>,
+    pub done: bool,
+}

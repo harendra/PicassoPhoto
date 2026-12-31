@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -33,7 +33,8 @@ pub fn folders_add(
     watch_enabled: bool,
     exclude_from_duplicate_alerts: Option<bool>,
 ) -> Result<LibraryFolder, String> {
-    let folder = state.db.add_folder(
+    // Register instantly so the UI never freezes; run recursive scan on a background thread
+    let folder = state.db.register_folder(
         &root_path,
         is_recursive,
         watch_enabled,
@@ -41,13 +42,23 @@ pub fn folders_add(
     )?;
     if watch_enabled {
         let _ = state.watcher.watch_folder(
-            app,
+            app.clone(),
             Arc::clone(&state.db),
             folder.id.clone(),
             folder.root_path.clone(),
             folder.is_recursive,
         );
     }
+
+    let db = Arc::clone(&state.db);
+    let fid = folder.id.clone();
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        let _ = db.scan_folder_with_progress(&fid, |progress| {
+            let _ = app_bg.emit("library://scan-progress", progress);
+        });
+    });
+
     Ok(folder)
 }
 
@@ -58,8 +69,18 @@ pub fn folders_remove(state: State<'_, AppState>, folder_id: String) -> Result<(
 }
 
 #[tauri::command]
-pub fn folders_rescan(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
-    state.db.scan_folder(&folder_id)
+pub fn folders_rescan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    std::thread::spawn(move || {
+        let _ = db.scan_folder_with_progress(&folder_id, |progress| {
+            let _ = app.emit("library://scan-progress", progress);
+        });
+    });
+    Ok(0)
 }
 
 #[tauri::command]

@@ -34,11 +34,32 @@ export async function pickNativeSaveFile(defaultName: string): Promise<string | 
   return window.prompt("Backup destination file path:", `C:\\Backups\\${defaultName}`);
 }
 
+export interface ScanProgressEvent {
+  folderId: string;
+  folderName: string;
+  scannedCount: number;
+  totalDiscovered: number;
+  currentFile: string;
+  lastAssetId?: string | null;
+  done: boolean;
+}
+
 export async function subscribeFsDeltas(onDelta: () => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen("library://fs-delta", () => {
     onDelta();
+  });
+  return unlisten;
+}
+
+export async function subscribeScanProgress(
+  onProgress: (evt: ScanProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ScanProgressEvent>("library://scan-progress", (e) => {
+    onProgress(e.payload);
   });
   return unlisten;
 }

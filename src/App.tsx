@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar,
   Folder,
@@ -58,7 +58,9 @@ import {
   isTauriRuntime,
   pickNativeFolder,
   pickNativeSaveFile,
+  ScanProgressEvent,
   subscribeFsDeltas,
+  subscribeScanProgress,
 } from "./lib/api";
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
@@ -114,6 +116,8 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<{ assets: Asset[]; permanent?: boolean } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
+  const lastScanRefreshRef = useRef<number>(0);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -139,13 +143,32 @@ export default function App() {
 
   useEffect(() => {
     refreshFromNative();
-    let cleanup = () => {};
+    let cleanupFs = () => {};
+    let cleanupScan = () => {};
     subscribeFsDeltas(() => {
       refreshFromNative();
     }).then((fn) => {
-      cleanup = fn;
+      cleanupFs = fn;
     });
-    return () => cleanup();
+    subscribeScanProgress((evt) => {
+      setScanProgress(evt);
+      const now = Date.now();
+      if (evt.done || evt.scannedCount <= 5 || now - lastScanRefreshRef.current >= 600) {
+        lastScanRefreshRef.current = now;
+        refreshFromNative();
+      }
+      if (evt.done) {
+        window.setTimeout(() => {
+          setScanProgress((cur) => (cur && cur.done && cur.folderId === evt.folderId ? null : cur));
+        }, 2200);
+      }
+    }).then((fn) => {
+      cleanupScan = fn;
+    });
+    return () => {
+      cleanupFs();
+      cleanupScan();
+    };
   }, [refreshFromNative]);
 
   // Global keyboard shortcuts (I for Info Panel, E for Primary Editor, Delete for Approved Trash)
@@ -1083,6 +1106,56 @@ export default function App() {
           onCancel={() => setPendingDelete(null)}
           onApprove={executeApprovedDelete}
         />
+      )}
+
+      {/* Classic Google Picasa-Style Live Indexing Animation Card */}
+      {scanProgress && (
+        <div className="fixed bottom-14 right-4 z-[65] w-80 rounded-2xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl overflow-hidden">
+          <div className="p-3 flex items-center gap-3">
+            <div className="w-16 h-12 rounded-lg overflow-hidden bg-black/50 border border-[var(--border-subtle)] shrink-0 flex items-center justify-center">
+              {scanProgress.lastAssetId ? (
+                <img
+                  key={scanProgress.lastAssetId}
+                  src={`media://localhost/asset/${encodeURIComponent(scanProgress.lastAssetId)}?variant=thumb`}
+                  alt=""
+                  className="w-full h-full object-cover animate-picasa-flip"
+                />
+              ) : (
+                <RefreshCw className="w-5 h-5 text-blue-400 animate-spin" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                <span className="truncate flex items-center gap-1.5">
+                  {!scanProgress.done && <RefreshCw className="w-3 h-3 text-blue-400 animate-spin shrink-0" />}
+                  {scanProgress.done ? `Indexed ${scanProgress.folderName}` : `Indexing ${scanProgress.folderName}...`}
+                </span>
+                <span className="text-[10px] font-mono text-blue-300 shrink-0">
+                  {scanProgress.scannedCount}/{scanProgress.totalDiscovered}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-blue-500 to-indigo-400 transition-all duration-150"
+                  style={{
+                    width: `${
+                      scanProgress.totalDiscovered > 0
+                        ? Math.min(100, Math.round((scanProgress.scannedCount / scanProgress.totalDiscovered) * 100))
+                        : scanProgress.done
+                        ? 100
+                        : 15
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)] truncate">
+                {scanProgress.done
+                  ? "Library up to date · Live watcher active"
+                  : scanProgress.currentFile || "Scanning folders..."}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Toast Notification */}
