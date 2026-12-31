@@ -35,68 +35,98 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("media", |ctx, req| {
-            // Custom zero-copy local media protocol (http://media.localhost/asset/{id} on Windows WebView2, media://localhost/asset/{id} on macOS/Linux)
-            let app = ctx.app_handle();
-            let state = app.state::<AppState>();
-            let raw_path = req.uri().path();
-            let asset_id_raw = raw_path
-                .strip_prefix("/asset/")
-                .or_else(|| raw_path.strip_prefix("asset/"))
-                .unwrap_or("");
-            let asset_id = urlencoding::decode(asset_id_raw)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| asset_id_raw.to_string());
-            let query = req.uri().query().unwrap_or("");
-            let variant = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("variant="))
-                .unwrap_or("thumb");
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
+            // Async, non-blocking media protocol dispatched onto Rayon worker pool (never blocks Windows WebView2 UI thread!)
+            let app = ctx.app_handle().clone();
+            let raw_path = req.uri().path().to_string();
+            let query = req.uri().query().unwrap_or("").to_string();
 
-            let asset_row: Result<(String, String, String, i32), _> = {
-                let Ok(conn) = state.db.conn.lock() else {
-                    return tauri::http::Response::builder()
-                        .status(500)
-                        .body(Vec::new())
+            rayon::spawn(move || {
+                let state = app.state::<AppState>();
+                let asset_id_raw = raw_path
+                    .strip_prefix("/asset/")
+                    .or_else(|| raw_path.strip_prefix("asset/"))
+                    .unwrap_or("");
+                let asset_id = urlencoding::decode(asset_id_raw)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| asset_id_raw.to_string());
+                let variant = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("variant="))
+                    .unwrap_or("thumb");
+
+                // FAST PATH (Zero SQLite lock!): If cached thumb or preview exists on disk, serve immediately!
+                if variant == "thumb" || variant == "preview" {
+                    let direct_cache = state
+                        .db
+                        .cache_dir
+                        .join(variant)
+                        .join(format!("{}.jpg", asset_id));
+                    if let Ok(bytes) = fs::read(&direct_cache) {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/jpeg")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=31536000, immutable")
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    }
+                }
+
+                // Cache miss or video/original: query SQLite once, release lock immediately before any disk/decode work
+                let asset_row: Result<(String, String, String, i32), _> = {
+                    let Ok(conn) = state.db.conn.lock() else {
+                        let resp = tauri::http::Response::builder()
+                            .status(500)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    };
+                    conn.query_row(
+                        "SELECT file_path, media_type, mime_type, orientation FROM assets WHERE id = ?1",
+                        rusqlite::params![&asset_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                };
+
+                if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
+                    let (bytes, content_type) = if media_type == "video" || variant == "original" {
+                        (fs::read(&fp).unwrap_or_default(), mime_type)
+                    } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
+                        std::path::Path::new(&fp),
+                        &media_type,
+                        orientation,
+                        &state.db.cache_dir,
+                        &asset_id,
+                        variant,
+                    ) {
+                        (fs::read(cached).unwrap_or_default(), "image/jpeg".to_string())
+                    } else {
+                        (fs::read(&fp).unwrap_or_default(), mime_type)
+                    };
+
+                    let resp = tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", content_type)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cache-Control", "public, max-age=86400")
+                        .body(bytes)
                         .unwrap();
-                };
-                conn.query_row(
-                    "SELECT file_path, media_type, mime_type, orientation FROM assets WHERE id = ?1",
-                    rusqlite::params![&asset_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-            };
+                    responder.respond(resp);
+                    return;
+                }
 
-            if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
-                let (bytes, content_type) = if media_type == "video" || variant == "original" {
-                    (fs::read(&fp).unwrap_or_default(), mime_type)
-                } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
-                    std::path::Path::new(&fp),
-                    &media_type,
-                    orientation,
-                    &state.db.cache_dir,
-                    &asset_id,
-                    variant,
-                ) {
-                    (fs::read(cached).unwrap_or_default(), "image/jpeg".to_string())
-                } else {
-                    (fs::read(&fp).unwrap_or_default(), mime_type)
-                };
-
-                return tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", content_type)
+                let resp = tauri::http::Response::builder()
+                    .status(404)
                     .header("Access-Control-Allow-Origin", "*")
-                    .header("Cache-Control", "public, max-age=86400")
-                    .body(bytes)
+                    .body(Vec::new())
                     .unwrap();
-            }
-
-            tauri::http::Response::builder()
-                .status(404)
-                .header("Access-Control-Allow-Origin", "*")
-                .body(Vec::new())
-                .unwrap()
+                responder.respond(resp);
+            });
         })
         .setup(|app| {
             let data_dir = resolve_data_dir(app);

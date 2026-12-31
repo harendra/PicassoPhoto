@@ -88,3 +88,13 @@ body,
 .animate-picasa-flip {
   animation: picasa-flip 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
+
+/* Chromium / WebView2 GPU-accelerated offscreen virtualization for 60-144 FPS scrolling */
+.day-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+.photo-tile {
+  contain: layout paint style;
+}

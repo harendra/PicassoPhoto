@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar,
   Folder,
@@ -66,6 +66,7 @@ import {
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
 import { MetadataPanel } from "./components/MetadataPanel";
+import { PhotoTile } from "./components/PhotoTile";
 import {
   AlbumsView,
   DuplicatesView,
@@ -138,8 +139,10 @@ export default function App() {
       desktopApi.queryAssets(false),
       desktopApi.queryAssets(true),
     ]);
-    if (fList) setFolders(fList);
-    if (aList || tList) setAssets([...(aList || []), ...(tList || [])]);
+    startTransition(() => {
+      if (fList) setFolders(fList);
+      if (aList || tList) setAssets([...(aList || []), ...(tList || [])]);
+    });
   }, []);
 
   useEffect(() => {
@@ -154,7 +157,7 @@ export default function App() {
     subscribeScanProgress((evt) => {
       setScanProgress(evt);
       const now = Date.now();
-      if (evt.done || evt.scannedCount <= 5 || now - lastScanRefreshRef.current >= 600) {
+      if (evt.done || evt.scannedCount <= 4 || now - lastScanRefreshRef.current >= 1400) {
         lastScanRefreshRef.current = now;
         refreshFromNative();
       }
@@ -275,6 +278,7 @@ export default function App() {
   }, [assets]);
 
   const trashedAssets = useMemo(() => assets.filter((a) => a.isTrashed), [assets]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const primarySelected = useMemo(
     () => assets.find((a) => a.id === selectedIds[selectedIds.length - 1] && !a.isTrashed) || null,
     [assets, selectedIds]
@@ -300,34 +304,45 @@ export default function App() {
     await desktopApi.saveEdit(assetId, edit);
   };
 
-  const handleOpenAsset = (asset: Asset, slideshow = false) => {
-    // F13: Double-clicking a grouped burst thumbnail opens ALL frames in that burst sequence
-    if (groupBursts && asset.burstGroupId && !slideshow) {
-      const burstFrames = assets
-        .filter((a) => !a.isTrashed && a.burstGroupId === asset.burstGroupId)
-        .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
-      setLightboxState({ assets: burstFrames, index: 0 });
-      return;
-    }
-    const idx = Math.max(0, visibleAssets.findIndex((a) => a.id === asset.id));
-    setLightboxState({ assets: visibleAssets, index: idx, slideshow });
-  };
-
-  const handleTileClick = (asset: Asset, e: React.MouseEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      setSelectedIds((prev) => (prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]));
-    } else if (e.shiftKey && selectedIds.length > 0) {
-      const lastIdx = visibleAssets.findIndex((a) => a.id === selectedIds[selectedIds.length - 1]);
-      const curIdx = visibleAssets.findIndex((a) => a.id === asset.id);
-      if (lastIdx >= 0 && curIdx >= 0) {
-        const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
-        setSelectedIds(visibleAssets.slice(lo, hi + 1).map((a) => a.id));
+  const handleOpenAsset = useCallback(
+    (asset: Asset, slideshow = false) => {
+      // F13: Double-clicking a grouped burst thumbnail opens ALL frames in that burst sequence
+      if (groupBursts && asset.burstGroupId && !slideshow) {
+        const burstFrames = assets
+          .filter((a) => !a.isTrashed && a.burstGroupId === asset.burstGroupId)
+          .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+        setLightboxState({ assets: burstFrames, index: 0 });
+        return;
       }
-    } else {
-      setSelectedIds([asset.id]);
-    }
-    // NOTE: Does NOT force metadataPanelOpen back to true if the user explicitly closed it (F6 conflict fix).
-  };
+      const idx = Math.max(0, visibleAssets.findIndex((a) => a.id === asset.id));
+      setLightboxState({ assets: visibleAssets, index: idx, slideshow });
+    },
+    [groupBursts, assets, visibleAssets]
+  );
+
+  const handleTileClick = useCallback(
+    (asset: Asset, e: React.MouseEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        setSelectedIds((prev) =>
+          prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
+        );
+      } else if (e.shiftKey) {
+        setSelectedIds((prev) => {
+          if (prev.length === 0) return [asset.id];
+          const lastIdx = visibleAssets.findIndex((a) => a.id === prev[prev.length - 1]);
+          const curIdx = visibleAssets.findIndex((a) => a.id === asset.id);
+          if (lastIdx >= 0 && curIdx >= 0) {
+            const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
+            return visibleAssets.slice(lo, hi + 1).map((a) => a.id);
+          }
+          return [asset.id];
+        });
+      } else {
+        setSelectedIds([asset.id]);
+      }
+    },
+    [visibleAssets]
+  );
 
   const requestDeleteByIds = (ids: string[], permanent = false) => {
     const targets = assets.filter((a) => ids.includes(a.id));
@@ -825,7 +840,11 @@ export default function App() {
                 {dayGroups.map((grp, gIdx) => {
                   const isFirstOfYear = gIdx === 0 || dayGroups[gIdx - 1].year !== grp.year;
                   return (
-                    <section key={grp.dayKey} id={isFirstOfYear ? `year-anchor-${grp.year}` : undefined} className="space-y-2.5">
+                    <section
+                      key={grp.dayKey}
+                      id={isFirstOfYear ? `year-anchor-${grp.year}` : undefined}
+                      className="day-section space-y-2.5"
+                    >
                       <div className="sticky top-0 z-10 py-1.5 bg-[var(--bg-app)]/90 backdrop-blur flex items-center justify-between">
                         <h3 className="text-sm font-bold tracking-tight">{grp.label}</h3>
                         <span className="text-[11px] text-[var(--text-muted)]">{grp.items.length} items</span>
@@ -839,84 +858,19 @@ export default function App() {
                             : undefined
                         }
                       >
-                        {grp.items.map((a) => {
-                          const selected = selectedIds.includes(a.id);
-                          const ratio = a.width && a.height ? a.width / a.height : 1.5;
-                          const justifiedWidth = Math.round(thumbSize * 0.72 * ratio);
-                          return (
-                            <div
-                              key={a.id}
-                              onClick={(e) => handleTileClick(a, e)}
-                              onDoubleClick={() => handleOpenAsset(a)}
-                              style={
-                                gridLayout === "justified"
-                                  ? { height: `${Math.round(thumbSize * 0.72)}px`, width: `${justifiedWidth}px`, flexGrow: ratio }
-                                  : { aspectRatio: "1 / 1" }
-                              }
-                              className={`group relative rounded-lg overflow-hidden bg-black/40 cursor-pointer border-2 transition ${
-                                selected ? "border-blue-500 ring-2 ring-blue-500/30" : "border-transparent hover:border-white/30"
-                              }`}
-                            >
-                              <img
-                                src={getAssetMediaUrl(a, "thumb")}
-                                alt={a.fileName}
-                                loading="lazy"
-                                className="w-full h-full object-cover"
-                              />
-
-                              {/* Burst Count Badge (F13) */}
-                              {groupBursts && a.burstGroupId && (a.burstCount || 0) > 1 && (
-                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold flex items-center gap-1">
-                                  <Layers className="w-3 h-3 text-blue-400" /> {a.burstCount}
-                                </span>
-                              )}
-
-                              {/* Video Duration Badge (F21) */}
-                              {a.mediaType === "video" && (
-                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold flex items-center gap-1">
-                                  <Play className="w-2.5 h-2.5 fill-current" /> {formatDuration(a.durationMs)}
-                                </span>
-                              )}
-
-                              {/* Optional Quality Badge (F14) */}
-                              {showQualityBadges && a.qualityTier !== "unrated" && (
-                                <span
-                                  className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${
-                                    a.qualityTier === "hi"
-                                      ? "bg-emerald-600/90 text-white"
-                                      : a.qualityTier === "mid"
-                                      ? "bg-amber-500/90 text-black"
-                                      : "bg-rose-600/90 text-white"
-                                  }`}
-                                >
-                                  {a.qualityTier}
-                                </span>
-                              )}
-
-                              {/* Favorite & Rating indicators */}
-                              <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
-                                {a.isFavorite && <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 drop-shadow" />}
-                                {a.rating > 0 && (
-                                  <span className="px-1 rounded bg-black/65 text-amber-300 text-[9px] font-bold flex items-center gap-0.5">
-                                    <Star className="w-2.5 h-2.5 fill-current" /> {a.rating}
-                                  </span>
-                                )}
-                              </div>
-
-                              {/* Hover Quick-Info Overlay (F6: Size, Resolution, Date, Camera+Lens) */}
-                              <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent text-white text-[10px] leading-snug">
-                                <div className="font-semibold truncate">{a.fileName}</div>
-                                <div className="text-zinc-300 truncate">
-                                  {formatBytes(a.fileSizeBytes)} · {a.width}×{a.height}
-                                </div>
-                                <div className="text-zinc-400 truncate">
-                                  {a.exif?.cameraModel || a.mediaType.toUpperCase()}
-                                  {a.exif?.lensModel ? ` · ${a.exif.lensModel}` : ""}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
+                        {grp.items.map((a) => (
+                          <PhotoTile
+                            key={a.id}
+                            asset={a}
+                            selected={selectedIdSet.has(a.id)}
+                            gridLayout={gridLayout}
+                            thumbSize={thumbSize}
+                            groupBursts={groupBursts}
+                            showQualityBadges={showQualityBadges}
+                            onClick={handleTileClick}
+                            onDoubleClick={handleOpenAsset}
+                          />
+                        ))}
                       </div>
                     </section>
                   );

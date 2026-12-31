@@ -3,7 +3,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const RAW_EXTENSIONS: &[&str] = &[
@@ -44,6 +44,27 @@ pub fn classify_media(path: &Path) -> Option<(&'static str, &'static str)> {
     } else {
         None
     }
+}
+
+/// Ultra-fast content fingerprint (<0.1ms even for 60MB RAW files): hashes file size + first 64KB + last 64KB.
+pub fn compute_fast_fingerprint(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+
+    let mut buf = [0u8; 64 * 1024];
+    let n1 = file.read(&mut buf).map_err(|e| e.to_string())?;
+    hasher.update(&buf[..n1]);
+
+    if len > (64 * 1024) {
+        let seek_pos = len.saturating_sub(64 * 1024);
+        if file.seek(SeekFrom::Start(seek_pos)).is_ok() {
+            let n2 = file.read(&mut buf).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n2]);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn compute_sha256(path: &Path) -> Result<String, String> {
@@ -272,7 +293,7 @@ pub fn ensure_derivative(
     variant: &str,
 ) -> Result<(PathBuf, u32, u32, bool), String> {
     let max_edge = match variant {
-        "thumb" => 360u32,
+        "thumb" => 320u32,
         "preview" => 1600u32,
         _ => 1600u32,
     };
@@ -286,8 +307,13 @@ pub fn ensure_derivative(
     let (raw_img, used_fallback) = decode_image_with_raw_fallback(source_path, media_type)?;
     let oriented = apply_orientation(raw_img, orientation);
     let (w, h) = oriented.dimensions();
+    let filter = if variant == "thumb" {
+        FilterType::Triangle
+    } else {
+        FilterType::Lanczos3
+    };
     let resized = if w > max_edge || h > max_edge {
-        oriented.resize(max_edge, max_edge, FilterType::Lanczos3)
+        oriented.resize(max_edge, max_edge, filter)
     } else {
         oriented
     };

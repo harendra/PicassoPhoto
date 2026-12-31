@@ -1,12 +1,13 @@
 use crate::media;
 use crate::models::*;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use uuid::Uuid;
@@ -359,15 +360,15 @@ impl Database {
         self.scan_folder_with_progress(folder_id, never_cancel, |_| {})
     }
 
-    /// Background-friendly recursive scan that streams Picasa-like progress callbacks and supports instant cancellation.
+    /// Multi-core Rayon background scan utilizing all CPU cores, streaming Picasa-like progress callbacks with instant cancel.
     pub fn scan_folder_with_progress<F>(
         &self,
         folder_id: &str,
         cancel_flag: Arc<AtomicBool>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<usize, String>
     where
-        F: FnMut(ScanProgressEvent),
+        F: Fn(ScanProgressEvent) + Send + Sync,
     {
         let (root_path, folder_name, is_recursive) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -439,63 +440,117 @@ impl Database {
             return Ok(0);
         }
 
+        // Pre-load existing files in ONE fast SQLite query so parallel workers skip unchanged files with zero DB lock
+        let existing_map: HashMap<String, (i64, Option<String>)> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT file_path, file_size_bytes, file_modified_at FROM assets WHERE folder_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![folder_id], |r| {
+                    Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))
+                })
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let seen_paths: HashSet<String> = discovered
+            .iter()
+            .map(|(p, _, _)| p.to_string_lossy().to_string())
+            .collect();
+
+        // Ensure thumbnail directory exists once before spawning parallel workers
+        let _ = fs::create_dir_all(self.cache_dir.join("thumb"));
+
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
             folder_name: folder_name.clone(),
             scanned_count: 0,
             total_discovered,
-            current_file: "Discovering photos...".to_string(),
+            current_file: format!("Indexing {} files across all CPU cores...", total_discovered),
             last_asset_id: None,
             done: false,
             cancelled: false,
         });
 
-        let mut indexed = 0usize;
-        let mut scanned_count = 0usize;
-        let mut seen_paths = HashSet::with_capacity(total_discovered);
-        let mut last_emit = std::time::Instant::now();
-        let mut last_asset_id: Option<String> = None;
-        let mut was_cancelled = false;
+        let indexed_counter = AtomicUsize::new(0);
+        let scanned_counter = AtomicUsize::new(0);
+        let last_emit = Mutex::new(std::time::Instant::now());
+        let last_asset_shared: Mutex<Option<String>> = Mutex::new(None);
 
-        for (idx, (path, media_type, mime_type)) in discovered.into_iter().enumerate() {
+        // Parallelize EXIF parsing, fingerprinting, RAW/JPEG decoding & thumbnail generation across ALL CPU cores!
+        discovered.par_iter().for_each(|(path, media_type, mime_type)| {
             if cancel_flag.load(Ordering::Relaxed) {
-                was_cancelled = true;
-                break;
+                return;
             }
+
             let path_str = path.to_string_lossy().to_string();
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            seen_paths.insert(path_str);
 
-            if let Ok(Some(asset_id)) =
-                self.index_single_file(folder_id, &path, media_type, mime_type, None)
-            {
-                indexed += 1;
-                last_asset_id = Some(asset_id);
+            // Zero-lock skip check for unchanged files
+            let mut skip = false;
+            if let Some((old_sz, old_mtime)) = existing_map.get(&path_str) {
+                if let Ok(meta) = fs::metadata(path) {
+                    let sz = meta.len() as i64;
+                    let mtime = meta.modified().ok().map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+                    if *old_sz == sz && *old_mtime == mtime {
+                        skip = true;
+                    }
+                }
             }
 
-            scanned_count = idx + 1;
-            // Emit smoothly (~8-10 times/sec, and always on first few photos) for Picasa-like flipbook animation
-            if scanned_count <= 5
-                || scanned_count == total_discovered
-                || last_emit.elapsed().as_millis() >= 120
-            {
-                last_emit = std::time::Instant::now();
+            let mut newest_id: Option<String> = None;
+            if !skip {
+                if let Ok(Some(asset_id)) =
+                    self.index_single_file(folder_id, path, media_type, mime_type, None)
+                {
+                    indexed_counter.fetch_add(1, Ordering::Relaxed);
+                    newest_id = Some(asset_id.clone());
+                    if let Ok(mut guard) = last_asset_shared.lock() {
+                        *guard = Some(asset_id);
+                    }
+                }
+            }
+
+            let count = scanned_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let should_emit = if count <= 6 || count == total_discovered {
+                true
+            } else if let Ok(mut t) = last_emit.try_lock() {
+                if t.elapsed().as_millis() >= 110 {
+                    *t = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if should_emit && !cancel_flag.load(Ordering::Relaxed) {
+                let preview_id = newest_id.or_else(|| last_asset_shared.lock().ok().and_then(|g| g.clone()));
                 on_progress(ScanProgressEvent {
                     folder_id: folder_id.to_string(),
                     folder_name: folder_name.clone(),
-                    scanned_count,
+                    scanned_count: count,
                     total_discovered,
                     current_file: file_name,
-                    last_asset_id: last_asset_id.clone(),
+                    last_asset_id: preview_id,
                     done: false,
                     cancelled: false,
                 });
             }
-        }
+        });
+
+        let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+        let final_scanned = scanned_counter.load(Ordering::Relaxed);
+        let final_indexed = indexed_counter.load(Ordering::Relaxed);
+        let final_asset_id = last_asset_shared.lock().ok().and_then(|g| g.clone());
 
         // Remove deleted files only if full scan completed (don't prune on cancel)
         {
@@ -526,19 +581,19 @@ impl Database {
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
             folder_name,
-            scanned_count,
+            scanned_count: final_scanned,
             total_discovered,
             current_file: if was_cancelled {
                 "Scan cancelled".to_string()
             } else {
                 String::new()
             },
-            last_asset_id,
+            last_asset_id: final_asset_id,
             done: true,
             cancelled: was_cancelled,
         });
 
-        Ok(indexed)
+        Ok(final_indexed)
     }
 
     pub fn index_single_file(
@@ -585,7 +640,7 @@ impl Database {
             .unwrap_or("unknown")
             .to_string();
 
-        let sha256 = media::compute_sha256(path).unwrap_or_default();
+        let sha256 = media::compute_fast_fingerprint(path).unwrap_or_default();
         let (exif_opt, captured_at, orientation) = if media_type != "video" {
             media::parse_exif(path)
         } else {
@@ -616,13 +671,13 @@ impl Database {
                 height = oriented.height() as i32;
                 phash = Some(media::compute_dhash(&oriented));
 
-                // Pre-save 360px thumbnail right away so we don't decode the image twice
+                // Pre-save 320px thumbnail right away so we don't decode the image twice
                 let thumb_dir = self.cache_dir.join("thumb");
                 let _ = fs::create_dir_all(&thumb_dir);
                 let thumb_path = thumb_dir.join(format!("{}.jpg", id));
                 if !thumb_path.exists() {
-                    let thumb = if width > 360 || height > 360 {
-                        oriented.resize(360, 360, image::imageops::FilterType::Triangle)
+                    let thumb = if width > 320 || height > 320 {
+                        oriented.resize(320, 320, image::imageops::FilterType::Triangle)
                     } else {
                         oriented
                     };
@@ -898,7 +953,7 @@ impl Database {
 
         let sql = format!(
             "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
-                    (SELECT bg.asset_count FROM burst_groups bg WHERE bg.id = a.burst_group_id) AS burst_count,
+                    bg.asset_count AS burst_count,
                     a.derived_from_asset_id, a.file_path, a.file_name, a.mime_type, a.media_type,
                     a.is_embedded_jpeg_fallback, a.duration_ms, a.file_size_bytes, a.sha256_hash,
                     a.perceptual_hash, a.quality_tier, a.quality_source, a.width, a.height, a.orientation,
@@ -913,6 +968,7 @@ impl Database {
                     ed.edit_json,
                     ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason
              FROM assets a
+             LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
              LEFT JOIN asset_exif e ON e.asset_id = a.id
              LEFT JOIN asset_edits ed ON ed.asset_id = a.id
              LEFT JOIN asset_ai_analysis ai ON ai.asset_id = a.id
