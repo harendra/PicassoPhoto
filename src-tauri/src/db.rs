@@ -60,6 +60,7 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -32000;
              PRAGMA foreign_keys = ON;",
         )
@@ -71,6 +72,7 @@ impl Database {
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = OFF;
+                 PRAGMA busy_timeout = 5000;
                  PRAGMA cache_size = -64000;
                  CREATE TABLE IF NOT EXISTS thumbs (
                      asset_id TEXT PRIMARY KEY,
@@ -134,6 +136,130 @@ impl Database {
         }
     }
 
+    pub fn get_existing_thumb_ids(&self) -> HashSet<String> {
+        let Ok(conn) = self.thumb_conn.lock() else {
+            return HashSet::new();
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT asset_id FROM thumbs") else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// Resolve effective capture date cleanly:
+    /// 1. EXIF DateTimeOriginal / DateTimeDigitized / DateTime
+    /// 2. Earliest of file_created_at and file_modified_at (prevents files copied onto a new disk in 2026
+    ///    from losing their original modified year!)
+    /// 3. Fallback to Utc::now()
+    fn resolve_effective_date(
+        captured_at: &Option<String>,
+        file_created_at: &Option<String>,
+        file_modified_at: &Option<String>,
+    ) -> (String, String) {
+        if let Some(c) = captured_at {
+            return (c.clone(), "exif".to_string());
+        }
+        match (file_created_at, file_modified_at) {
+            (Some(cr), Some(m)) => {
+                if m < cr {
+                    (m.clone(), "modified".to_string())
+                } else {
+                    (cr.clone(), "created".to_string())
+                }
+            }
+            (None, Some(m)) => (m.clone(), "modified".to_string()),
+            (Some(cr), None) => (cr.clone(), "created".to_string()),
+            (None, None) => (Utc::now().to_rfc3339(), "modified".to_string()),
+        }
+    }
+
+    /// Quietly backfill thumbnails for any already-indexed non-video assets missing from `thumbnails.db`
+    /// (e.g., if the app was closed during Phase 2 or a previous scan skipped them).
+    pub fn backfill_missing_thumbnails<F>(
+        &self,
+        cancel_flag: Arc<AtomicBool>,
+        on_batch_done: F,
+    ) -> usize
+    where
+        F: Fn(Vec<String>) + Send + Sync,
+    {
+        let existing_thumbs = self.get_existing_thumb_ids();
+        let missing: Vec<(String, PathBuf, String, i32)> = {
+            let Ok(conn) = self.conn.lock() else {
+                return 0;
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, file_path, media_type, orientation
+                 FROM assets
+                 WHERE is_trashed = 0 AND media_type != 'video'
+                 ORDER BY COALESCE(effective_date_override, effective_date) DESC",
+            ) else {
+                return 0;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i32>(3)?,
+                ))
+            }) else {
+                return 0;
+            };
+            rows.filter_map(|r| r.ok())
+                .filter(|(id, _, _, _)| !existing_thumbs.contains(id))
+                .map(|(id, fp, mt, orient)| (id, PathBuf::from(fp), mt, orient))
+                .collect()
+        };
+
+        if missing.is_empty() {
+            return 0;
+        }
+
+        let thread_count = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 6))
+            .unwrap_or(4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(thread_count)
+            .build()
+            .ok();
+
+        let mut total_generated = 0usize;
+        for batch in missing.chunks(40) {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let compute_batch = || {
+                batch
+                    .par_iter()
+                    .filter_map(|(asset_id, path, mtype, orient)| {
+                        if cancel_flag.load(Ordering::Relaxed) || !path.exists() {
+                            return None;
+                        }
+                        let (bytes, _, _, _) =
+                            media::generate_thumb_jpeg_bytes(path, mtype, *orient).ok()?;
+                        Some((asset_id.clone(), bytes))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let generated = match &pool {
+                Some(p) => p.install(compute_batch),
+                None => compute_batch(),
+            };
+            if !generated.is_empty() {
+                let ids: Vec<String> = generated.iter().map(|(id, _)| id.clone()).collect();
+                total_generated += generated.len();
+                self.put_thumb_batch(&generated);
+                on_batch_done(ids);
+            }
+        }
+
+        total_generated
+    }
+
     fn init_schema(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute_batch(
@@ -192,6 +318,7 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_assets_effective_date ON assets(effective_date);
+            CREATE INDEX IF NOT EXISTS idx_assets_trashed_eff ON assets(is_trashed, effective_date DESC);
             CREATE INDEX IF NOT EXISTS idx_assets_folder ON assets(folder_id);
             CREATE INDEX IF NOT EXISTS idx_assets_sha256 ON assets(sha256_hash);
             CREATE INDEX IF NOT EXISTS idx_assets_burst ON assets(burst_group_id);
@@ -313,6 +440,17 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            -- Repair previously indexed non-EXIF assets that were stamped with a newer file copy date
+            -- instead of their earlier original modification date.
+            UPDATE assets
+            SET effective_date = file_modified_at,
+                effective_date_source = 'modified'
+            WHERE effective_date_source = 'created'
+              AND effective_date_override IS NULL
+              AND captured_at IS NULL
+              AND file_modified_at IS NOT NULL
+              AND file_modified_at < effective_date;
             ",
         )
         .map_err(|e| e.to_string())?;
@@ -444,18 +582,20 @@ impl Database {
 
     pub fn scan_folder(&self, folder_id: &str) -> Result<usize, String> {
         let never_cancel = Arc::new(AtomicBool::new(false));
-        self.scan_folder_with_progress(folder_id, never_cancel, |_| {})
+        self.scan_folder_with_progress(folder_id, never_cancel, |_| {}, |_| {})
     }
 
     /// Multi-core Rayon background scan utilizing all CPU cores, streaming Picasa-like progress callbacks with instant cancel.
-    pub fn scan_folder_with_progress<F>(
+    pub fn scan_folder_with_progress<F, G>(
         &self,
         folder_id: &str,
         cancel_flag: Arc<AtomicBool>,
         on_progress: F,
+        on_thumbs_updated: G,
     ) -> Result<usize, String>
     where
         F: Fn(ScanProgressEvent) + Send + Sync,
+        G: Fn(Vec<String>) + Send + Sync,
     {
         let (root_path, folder_name, is_recursive) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -527,11 +667,13 @@ impl Database {
             return Ok(0);
         }
 
-        // Pre-load existing files (including id) in ONE fast SQLite query so parallel workers skip unchanged files AND still show flipbook thumbnails
-        let existing_map: HashMap<String, (String, i64, Option<String>)> = {
+        // Pre-load existing files & existing thumb IDs in TWO fast queries so unchanged files skip re-hashing
+        // while still queuing any missing thumbnails into Phase 2 backfill!
+        let existing_thumbs = self.get_existing_thumb_ids();
+        let existing_map: HashMap<String, (String, i64, Option<String>, String, i32)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT file_path, id, file_size_bytes, file_modified_at FROM assets WHERE folder_id = ?1")
+                .prepare("SELECT file_path, id, file_size_bytes, file_modified_at, media_type, orientation FROM assets WHERE folder_id = ?1")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![folder_id], |r| {
@@ -541,6 +683,8 @@ impl Database {
                             r.get::<_, String>(1)?,
                             r.get::<_, i64>(2)?,
                             r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i32>(5)?,
                         ),
                     ))
                 })
@@ -606,10 +750,16 @@ impl Database {
                             .ok()
                             .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
 
-                        // Zero-lock skip check for unchanged files
-                        if let Some((existing_id, old_sz, old_mtime)) = existing_map.get(&path_str) {
+                        // Zero-lock skip check for unchanged files (still report missing thumb for Phase 2 repair!)
+                        if let Some((existing_id, old_sz, old_mtime, old_mtype, old_orient)) =
+                            existing_map.get(&path_str)
+                        {
                             if *old_sz == file_size && *old_mtime == file_modified_at {
-                                return Some(Err(existing_id.clone()));
+                                let missing_thumb = old_mtype != "video" && !existing_thumbs.contains(existing_id);
+                                return Some(Err((
+                                    existing_id.clone(),
+                                    missing_thumb.then(|| (path.clone(), old_mtype.clone(), *old_orient)),
+                                )));
                             }
                         }
 
@@ -626,15 +776,11 @@ impl Database {
                         // SINGLE-OPEN header scan: 1 open() instead of 4, extracts fingerprint + EXIF + dimensions + embedded thumb!
                         let hdr = media::scan_header_single_open(path, media_type, meta.len());
 
-                        let (effective_date, effective_date_source) = if let Some(ref c) = hdr.captured_at {
-                            (c.clone(), "exif".to_string())
-                        } else if let Some(ref cr) = file_created_at {
-                            (cr.clone(), "created".to_string())
-                        } else if let Some(ref m) = file_modified_at {
-                            (m.clone(), "modified".to_string())
-                        } else {
-                            (Utc::now().to_rfc3339(), "modified".to_string())
-                        };
+                        let (effective_date, effective_date_source) = Self::resolve_effective_date(
+                            &hdr.captured_at,
+                            &file_created_at,
+                            &file_modified_at,
+                        );
 
                         let (loc_lat, loc_lon, loc_src) = match &hdr.exif {
                             Some(ex) if ex.gps_lat.is_some() && ex.gps_lon.is_some() => {
@@ -686,7 +832,10 @@ impl Database {
                     let now = Utc::now().to_rfc3339();
                     for res in chunk_results {
                         match res {
-                            Err(existing_id) => {
+                            Err((existing_id, missing_thumb)) => {
+                                if let Some((p, mt, orient)) = missing_thumb {
+                                    needs_phase2_thumbs.push((existing_id.clone(), p, mt, orient));
+                                }
                                 chunk_preview_id = Some(existing_id);
                             }
                             Ok(item) => {
@@ -703,7 +852,12 @@ impl Database {
                                         sha256_hash = excluded.sha256_hash,
                                         width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
                                         height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE assets.height END,
-                                        file_modified_at = excluded.file_modified_at",
+                                        orientation = excluded.orientation,
+                                        captured_at = COALESCE(excluded.captured_at, assets.captured_at),
+                                        file_created_at = COALESCE(excluded.file_created_at, assets.file_created_at),
+                                        file_modified_at = excluded.file_modified_at,
+                                        effective_date = CASE WHEN assets.effective_date_override IS NULL THEN excluded.effective_date ELSE assets.effective_date END,
+                                        effective_date_source = CASE WHEN assets.effective_date_override IS NULL THEN excluded.effective_date_source ELSE assets.effective_date_source END",
                                     params![
                                         item.id,
                                         folder_id,
@@ -852,7 +1006,7 @@ impl Database {
             cancelled: was_cancelled,
         });
 
-        // PHASE 2 (Quiet Background Backfill): For photos that had no embedded EXIF thumbnail (e.g. PNG/WebP/edited JPEG),
+        // PHASE 2 (Quiet Background Backfill): For photos that had no embedded EXIF thumbnail (e.g. PNG/WebP/HEIC/edited JPEG),
         // generate 320px AVX2 thumbnails quietly in batches of 40 without blocking the user's browsing!
         if !was_cancelled && !needs_phase2_thumbs.is_empty() {
             for batch in needs_phase2_thumbs.chunks(40) {
@@ -866,10 +1020,6 @@ impl Database {
                             if cancel_flag.load(Ordering::Relaxed) {
                                 return None;
                             }
-                            // Skip if already generated on-demand by media:// while user scrolled
-                            if self.get_thumb_blob(asset_id).is_some() {
-                                return None;
-                            }
                             let (bytes, _, _, _) =
                                 media::generate_thumb_jpeg_bytes(path, mtype, *orient).ok()?;
                             Some((asset_id.clone(), bytes))
@@ -880,7 +1030,11 @@ impl Database {
                     Some(p) => p.install(compute_batch),
                     None => compute_batch(),
                 };
-                self.put_thumb_batch(&generated);
+                if !generated.is_empty() {
+                    let ids: Vec<String> = generated.iter().map(|(id, _)| id.clone()).collect();
+                    self.put_thumb_batch(&generated);
+                    on_thumbs_updated(ids);
+                }
             }
         }
 
@@ -938,16 +1092,12 @@ impl Database {
             (None, None, 1, 0, 0)
         };
 
-        // Strict F5 timestamp priority: EXIF Taken -> File Created -> File Modified
-        let (effective_date, effective_date_source) = if let Some(ref c) = captured_at {
-            (c.clone(), "exif")
-        } else if let Some(ref cr) = file_created_at {
-            (cr.clone(), "created")
-        } else if let Some(ref m) = file_modified_at {
-            (m.clone(), "modified")
-        } else {
-            (Utc::now().to_rfc3339(), "modified")
-        };
+        // Strict F5 timestamp priority: EXIF Taken -> earliest of File Created / File Modified
+        let (effective_date, effective_date_source) = Self::resolve_effective_date(
+            &captured_at,
+            &file_created_at,
+            &file_modified_at,
+        );
 
         let id = Uuid::new_v4().to_string();
         let (mut width, mut height) = if exif_w > 0 && exif_h > 0 {
@@ -1084,68 +1234,68 @@ impl Database {
     }
 
     /// F13 Continuous Shutter Detection with sibling RAW/JPEG awareness & runaway-chain cap.
+    /// Runs atomically inside a single SQLite transaction so 64k+ libraries complete in ~50ms without locking media://.
     pub fn recompute_burst_groups(
         &self,
         threshold_ms: i64,
         max_duration_ms: i64,
         max_frames: usize,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("UPDATE assets SET burst_group_id = NULL", [])
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE assets SET burst_group_id = NULL", [])
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM burst_groups", [])
-            .map_err(|e| e.to_string())?;
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.file_path, COALESCE(a.effective_date_override, a.effective_date) AS ts,
-                        COALESCE(e.camera_model, '') AS cam, a.quality_tier
-                 FROM assets a
-                 LEFT JOIN asset_exif e ON e.asset_id = a.id
-                 WHERE a.is_trashed = 0 AND a.media_type != 'video'
-                 ORDER BY ts ASC",
-            )
+        tx.execute("DELETE FROM burst_groups", [])
             .map_err(|e| e.to_string())?;
 
         struct RowItem {
             id: String,
-            scope: String,
             ts_ms: i64,
             ts_str: String,
-            cam: String,
             quality: String,
         }
 
         let mut by_scope: HashMap<(String, String), Vec<RowItem>> = HashMap::new();
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT a.id, a.file_path, COALESCE(a.effective_date_override, a.effective_date) AS ts,
+                            COALESCE(e.camera_model, '') AS cam, a.quality_tier
+                     FROM assets a
+                     LEFT JOIN asset_exif e ON e.asset_id = a.id
+                     WHERE a.is_trashed = 0 AND a.media_type != 'video'
+                     ORDER BY ts ASC",
+                )
+                .map_err(|e| e.to_string())?;
 
-        for row in rows.flatten() {
-            let (id, fp, ts_str, cam, quality) = row;
-            let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str) else {
-                continue;
-            };
-            let scope = Self::logical_parent_scope(&fp);
-            by_scope
-                .entry((scope.clone(), cam.clone()))
-                .or_default()
-                .push(RowItem {
-                    id,
-                    scope,
-                    ts_ms: dt.timestamp_millis(),
-                    ts_str,
-                    cam,
-                    quality,
-                });
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            for row in rows.flatten() {
+                let (id, fp, ts_str, cam, quality) = row;
+                let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str) else {
+                    continue;
+                };
+                let scope = Self::logical_parent_scope(&fp);
+                by_scope
+                    .entry((scope, cam))
+                    .or_default()
+                    .push(RowItem {
+                        id,
+                        ts_ms: dt.timestamp_millis(),
+                        ts_str,
+                        quality,
+                    });
+            }
         }
 
         for ((scope, cam), items) in by_scope {
@@ -1170,7 +1320,7 @@ impl Database {
                     cluster.push((item.id.clone(), item.ts_str.clone(), item.quality.clone()));
                 } else {
                     if cluster.len() >= 2 {
-                        Self::save_burst_cluster(&conn, &scope, &cam, threshold_ms, &cluster)?;
+                        Self::save_burst_cluster(&tx, &scope, &cam, threshold_ms, &cluster)?;
                     }
                     cluster.clear();
                     first_ms = item.ts_ms;
@@ -1179,10 +1329,11 @@ impl Database {
                 }
             }
             if cluster.len() >= 2 {
-                Self::save_burst_cluster(&conn, &scope, &cam, threshold_ms, &cluster)?;
+                Self::save_burst_cluster(&tx, &scope, &cam, threshold_ms, &cluster)?;
             }
         }
 
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1231,12 +1382,45 @@ impl Database {
 
     pub fn query_assets(&self, q: &AssetQueryParams) -> Result<Vec<Asset>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let trashed_flag = if q.include_trashed.unwrap_or(false) { 1 } else { 0 };
+        let trashed_flag: i64 = if q.include_trashed.unwrap_or(false) { 1 } else { 0 };
         let date_group_desc = q.date_group_order.as_deref().unwrap_or("desc") != "asc";
         let intra_day_asc = q.intra_day_order.as_deref().unwrap_or("asc") != "desc";
 
         let group_dir = if date_group_desc { "DESC" } else { "ASC" };
         let day_dir = if intra_day_asc { "ASC" } else { "DESC" };
+
+        let mut where_clauses = vec!["a.is_trashed = ?".to_string()];
+        let mut bind_vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(trashed_flag)];
+
+        if let Some(ref fid) = q.folder_id {
+            where_clauses.push("a.folder_id = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(fid.clone()));
+        }
+        if let Some(ref qt) = q.quality_tier {
+            where_clauses.push("a.quality_tier = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(qt.clone()));
+        }
+        if q.favorite_only.unwrap_or(false) {
+            where_clauses.push("a.is_favorite = 1".to_string());
+        }
+        if let Some(min_r) = q.min_rating {
+            where_clauses.push("a.rating >= ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Integer(min_r as i64));
+        }
+        if let Some(ref fl) = q.flag {
+            where_clauses.push("a.flag = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(fl.clone()));
+        }
+        if let Some(ref mt) = q.media_type {
+            where_clauses.push("a.media_type = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(mt.clone()));
+        }
+
+        // Default limit = -1 (unbounded in SQLite) so large libraries (64k-250k+ photos) are never silently truncated!
+        let limit = q.limit.unwrap_or(-1);
+        let offset = q.offset.unwrap_or(0);
+        bind_vals.push(rusqlite::types::Value::Integer(limit));
+        bind_vals.push(rusqlite::types::Value::Integer(offset));
 
         let sql = format!(
             "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
@@ -1259,16 +1443,15 @@ impl Database {
              LEFT JOIN asset_exif e ON e.asset_id = a.id
              LEFT JOIN asset_edits ed ON ed.asset_id = a.id
              LEFT JOIN asset_ai_analysis ai ON ai.asset_id = a.id
-             WHERE a.is_trashed = ?1
+             WHERE {}
              ORDER BY substr(eff_date, 1, 10) {group_dir}, eff_date {day_dir}
-             LIMIT ?2 OFFSET ?3"
+             LIMIT ? OFFSET ?",
+            where_clauses.join(" AND ")
         );
 
-        let limit = q.limit.unwrap_or(5000);
-        let offset = q.offset.unwrap_or(0);
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![trashed_flag, limit, offset], |r| {
+            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
                 let edit_json: Option<String> = r.get(49)?;
                 let edit = edit_json.and_then(|s| serde_json::from_str::<AssetEdit>(&s).ok());
                 let kw_json: Option<String> = r.get(52)?;

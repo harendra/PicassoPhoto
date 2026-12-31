@@ -62,10 +62,18 @@ pub fn folders_add(
     let db = Arc::clone(&state.db);
     let fid = folder.id.clone();
     let app_bg = app.clone();
+    let app_thumbs = app.clone();
     std::thread::spawn(move || {
-        let _ = db.scan_folder_with_progress(&fid, cancel_flag, |progress| {
-            let _ = app_bg.emit("library://scan-progress", progress);
-        });
+        let _ = db.scan_folder_with_progress(
+            &fid,
+            cancel_flag,
+            |progress| {
+                let _ = app_bg.emit("library://scan-progress", progress);
+            },
+            |asset_ids| {
+                let _ = app_thumbs.emit("library://thumbs-updated", asset_ids);
+            },
+        );
     });
 
     Ok(folder)
@@ -93,10 +101,18 @@ pub fn folders_rescan(
         map.insert(folder_id.clone(), Arc::clone(&cancel_flag));
     }
     let db = Arc::clone(&state.db);
+    let app_thumbs = app.clone();
     std::thread::spawn(move || {
-        let _ = db.scan_folder_with_progress(&folder_id, cancel_flag, |progress| {
-            let _ = app.emit("library://scan-progress", progress);
-        });
+        let _ = db.scan_folder_with_progress(
+            &folder_id,
+            cancel_flag,
+            |progress| {
+                let _ = app.emit("library://scan-progress", progress);
+            },
+            |asset_ids| {
+                let _ = app_thumbs.emit("library://thumbs-updated", asset_ids);
+            },
+        );
     });
     Ok(0)
 }

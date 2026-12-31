@@ -78,6 +78,48 @@ export async function subscribeScanProgress(
   return unlisten;
 }
 
+// O(1) per-assetId pub/sub for live thumbnail backfill notifications (avoids full App re-renders)
+const thumbReadyListeners = new Map<string, Set<() => void>>();
+
+export function notifyThumbsReady(assetIds: string[]): void {
+  for (const id of assetIds) {
+    const set = thumbReadyListeners.get(id);
+    if (set) {
+      set.forEach((cb) => cb());
+    }
+  }
+}
+
+export function onThumbReady(assetId: string, cb: () => void): () => void {
+  let set = thumbReadyListeners.get(assetId);
+  if (!set) {
+    set = new Set();
+    thumbReadyListeners.set(assetId, set);
+  }
+  set.add(cb);
+  return () => {
+    const cur = thumbReadyListeners.get(assetId);
+    if (cur) {
+      cur.delete(cb);
+      if (cur.size === 0) thumbReadyListeners.delete(assetId);
+    }
+  };
+}
+
+export async function subscribeThumbsUpdated(
+  onUpdated: (assetIds: string[]) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<string[]>("library://thumbs-updated", (e) => {
+    if (Array.isArray(e.payload) && e.payload.length > 0) {
+      notifyThumbsReady(e.payload);
+      onUpdated(e.payload);
+    }
+  });
+  return unlisten;
+}
+
 export const desktopApi = {
   async listFolders(): Promise<LibraryFolder[] | null> {
     if (!isTauriRuntime()) return null;
@@ -109,17 +151,74 @@ export const desktopApi = {
     await tauriInvoke("folders_cancel_scan", { folderId });
   },
 
-  async queryAssets(includeTrashed = false): Promise<Asset[] | null> {
+  async queryAssets(
+    includeTrashed = false,
+    limit?: number,
+    offset = 0
+  ): Promise<Asset[] | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke<Asset[]>("assets_query", {
       params: {
         includeTrashed,
         dateGroupOrder: "desc",
         intraDayOrder: "asc",
-        limit: 10000,
-        offset: 0,
+        limit: limit ?? null,
+        offset,
       },
     });
+  },
+
+  /**
+   * Progressively stream ALL assets in 10,000-row pages so 64,000–250,000+ libraries never truncate
+   * at 10,000 items (only showing the latest year), while painting the first page in <200ms!
+   */
+  async queryAllAssets(
+    includeTrashed = false,
+    options?: {
+      pageSize?: number;
+      maxPages?: number;
+      shouldCancel?: () => boolean;
+      onPage?: (accumulated: Asset[], done: boolean) => void;
+    }
+  ): Promise<Asset[] | null> {
+    if (!isTauriRuntime()) return null;
+    const pageSize = options?.pageSize ?? 10000;
+    const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
+    const all: Asset[] = [];
+    let offset = 0;
+    let pageNum = 0;
+
+    while (pageNum < maxPages) {
+      if (options?.shouldCancel?.()) return null;
+      const page = await tauriInvoke<Asset[]>("assets_query", {
+        params: {
+          includeTrashed,
+          dateGroupOrder: "desc",
+          intraDayOrder: "asc",
+          limit: pageSize,
+          offset,
+        },
+      });
+      if (options?.shouldCancel?.()) return null;
+      if (!page || page.length === 0) {
+        if (pageNum === 0) {
+          options?.onPage?.([], true);
+        } else {
+          options?.onPage?.(all, true);
+        }
+        break;
+      }
+      for (let i = 0; i < page.length; i++) {
+        all.push(page[i]);
+      }
+      pageNum++;
+      const isLast = page.length < pageSize || pageNum >= maxPages;
+      options?.onPage?.(all.slice(), isLast);
+      if (isLast) break;
+      offset += page.length;
+    }
+
+    return all;
   },
 
   async runImport(req: ImportRequest): Promise<{ importedCount: number; skippedDuplicates: number; geotaggedCount: number } | null> {

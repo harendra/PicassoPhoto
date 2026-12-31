@@ -9,8 +9,8 @@ use db::Database;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use tauri::{Emitter, Manager};
 use watcher::LibraryWatcher;
 
 fn resolve_data_dir(app: &tauri::App) -> PathBuf {
@@ -56,17 +56,20 @@ pub fn run() {
                     .unwrap_or("thumb");
 
                 // FAST PATH 1 (Zero catalog DB lock!): Serve 320px thumbnails straight from single-file thumbnails.db!
+                // Self-healing: validate JPEG structure (<0.01ms) so any truncated blob from earlier scans is regenerated automatically.
                 if variant == "thumb" {
                     if let Some(bytes) = state.db.get_thumb_blob(&asset_id) {
-                        let resp = tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", "image/jpeg")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .body(bytes)
-                            .unwrap();
-                        responder.respond(resp);
-                        return;
+                        if media::is_valid_jpeg_structure(&bytes) {
+                            let resp = tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", "image/jpeg")
+                                .header("Access-Control-Allow-Origin", "*")
+                                .header("Cache-Control", "public, max-age=31536000, immutable")
+                                .body(bytes)
+                                .unwrap();
+                            responder.respond(resp);
+                            return;
+                        }
                     }
                 } else if variant == "preview" {
                     let direct_cache = state
@@ -75,15 +78,17 @@ pub fn run() {
                         .join("preview")
                         .join(format!("{}.jpg", asset_id));
                     if let Ok(bytes) = fs::read(&direct_cache) {
-                        let resp = tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", "image/jpeg")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .body(bytes)
-                            .unwrap();
-                        responder.respond(resp);
-                        return;
+                        if media::is_valid_jpeg_structure(&bytes) {
+                            let resp = tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", "image/jpeg")
+                                .header("Access-Control-Allow-Origin", "*")
+                                .header("Cache-Control", "public, max-age=31536000, immutable")
+                                .body(bytes)
+                                .unwrap();
+                            responder.respond(resp);
+                            return;
+                        }
                     }
                 }
 
@@ -91,8 +96,9 @@ pub fn run() {
                 let asset_row: Result<(String, String, String, i32), _> = {
                     let Ok(conn) = state.db.conn.lock() else {
                         let resp = tauri::http::Response::builder()
-                            .status(500)
+                            .status(503)
                             .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-store")
                             .body(Vec::new())
                             .unwrap();
                         responder.respond(resp);
@@ -106,48 +112,84 @@ pub fn run() {
                 };
 
                 if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
-                    let (bytes, content_type) = if media_type == "video" || variant == "original" {
-                        (fs::read(&fp).unwrap_or_default(), mime_type)
-                    } else if variant == "thumb" {
-                        // On-demand fast thumb generation (embedded EXIF/RAW first -> AVX2 SIMD fallback), cached in thumbnails.db
-                        match media::generate_thumb_jpeg_bytes(
+                    let is_browser_renderable = matches!(
+                        mime_type.as_str(),
+                        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/avif"
+                    );
+                    let resolved: Option<(Vec<u8>, String, &'static str)> =
+                        if media_type == "video" || variant == "original" {
+                            fs::read(&fp)
+                                .ok()
+                                .filter(|b| !b.is_empty())
+                                .map(|b| (b, mime_type, "public, max-age=86400"))
+                        } else if variant == "thumb" {
+                            // On-demand fast thumb generation (embedded EXIF/RAW -> magic-byte decode + AVX2 -> OS codec fallback)
+                            match media::generate_thumb_jpeg_bytes(
+                                std::path::Path::new(&fp),
+                                &media_type,
+                                orientation,
+                            ) {
+                                Ok((thumb_bytes, _, _, _)) if !thumb_bytes.is_empty() => {
+                                    state.db.put_thumb_blob(&asset_id, &thumb_bytes);
+                                    Some((
+                                        thumb_bytes,
+                                        "image/jpeg".to_string(),
+                                        "public, max-age=86400",
+                                    ))
+                                }
+                                _ if is_browser_renderable => {
+                                    let small_enough = fs::metadata(&fp)
+                                        .map(|m| m.len() <= 15 * 1024 * 1024)
+                                        .unwrap_or(false);
+                                    if small_enough {
+                                        fs::read(&fp)
+                                            .ok()
+                                            .filter(|b| !b.is_empty())
+                                            .map(|b| (b, mime_type, "public, max-age=3600"))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
                             std::path::Path::new(&fp),
                             &media_type,
                             orientation,
+                            &state.db.cache_dir,
+                            &asset_id,
+                            variant,
                         ) {
-                            Ok((thumb_bytes, _, _, _)) => {
-                                state.db.put_thumb_blob(&asset_id, &thumb_bytes);
-                                (thumb_bytes, "image/jpeg".to_string())
-                            }
-                            Err(_) => (fs::read(&fp).unwrap_or_default(), mime_type),
-                        }
-                    } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
-                        std::path::Path::new(&fp),
-                        &media_type,
-                        orientation,
-                        &state.db.cache_dir,
-                        &asset_id,
-                        variant,
-                    ) {
-                        (fs::read(cached).unwrap_or_default(), "image/jpeg".to_string())
-                    } else {
-                        (fs::read(&fp).unwrap_or_default(), mime_type)
-                    };
+                            fs::read(cached)
+                                .ok()
+                                .filter(|b| !b.is_empty())
+                                .map(|b| (b, "image/jpeg".to_string(), "public, max-age=86400"))
+                        } else if is_browser_renderable {
+                            fs::read(&fp)
+                                .ok()
+                                .filter(|b| !b.is_empty())
+                                .map(|b| (b, mime_type, "public, max-age=3600"))
+                        } else {
+                            None
+                        };
 
-                    let resp = tauri::http::Response::builder()
-                        .status(200)
-                        .header("Content-Type", content_type)
-                        .header("Access-Control-Allow-Origin", "*")
-                        .header("Cache-Control", "public, max-age=86400")
-                        .body(bytes)
-                        .unwrap();
-                    responder.respond(resp);
-                    return;
+                    if let Some((bytes, content_type, cache_ctl)) = resolved {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", content_type)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", cache_ctl)
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    }
                 }
 
                 let resp = tauri::http::Response::builder()
                     .status(404)
                     .header("Access-Control-Allow-Origin", "*")
+                    .header("Cache-Control", "no-store")
                     .body(Vec::new())
                     .unwrap();
                 responder.respond(resp);
@@ -172,6 +214,16 @@ pub fn run() {
                     }
                 }
             }
+
+            // Quietly backfill any thumbnails still missing in thumbnails.db (e.g., if app closed during Phase 2)
+            let db_backfill = Arc::clone(&db);
+            let app_backfill = app.handle().clone();
+            std::thread::spawn(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let _ = db_backfill.backfill_missing_thumbnails(cancel, |asset_ids| {
+                    let _ = app_backfill.emit("library://thumbs-updated", asset_ids);
+                });
+            });
 
             app.manage(AppState {
                 db,

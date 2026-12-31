@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
 import { Asset } from "../types";
-import { formatBytes, formatDuration, getAssetMediaUrl } from "../lib/api";
+import { formatBytes, formatDuration, getAssetMediaUrl, onThumbReady } from "../lib/api";
 
 interface PhotoTileProps {
   asset: Asset;
@@ -26,12 +26,41 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     onDoubleClick,
   }) => {
     const isVideo = a.mediaType === "video";
-    const src = isVideo ? "" : getAssetMediaUrl(a, "thumb");
-    const [status, setStatus] = useState<"loading" | "loaded" | "error">(isVideo || !src ? "error" : "loading");
+    const baseSrc = isVideo ? "" : getAssetMediaUrl(a, "thumb");
+    const [retryCount, setRetryCount] = useState(0);
+    const [backfillBump, setBackfillBump] = useState(0);
+    const [status, setStatus] = useState<"loading" | "loaded" | "error">(isVideo || !baseSrc ? "error" : "loading");
 
     useEffect(() => {
-      setStatus(isVideo || !src ? "error" : "loading");
-    }, [a.id, isVideo, src]);
+      setRetryCount(0);
+      setBackfillBump(0);
+      setStatus(isVideo || !baseSrc ? "error" : "loading");
+    }, [a.id, isVideo, baseSrc]);
+
+    // Subscribe to background Phase-2 / startup thumbnail backfill ONLY when this tile isn't loaded yet
+    useEffect(() => {
+      if (isVideo || !baseSrc || status === "loaded") return;
+      return onThumbReady(a.id, () => {
+        setBackfillBump((n) => n + 1);
+        setStatus("loading");
+      });
+    }, [a.id, isVideo, baseSrc, status]);
+
+    // Bounded automatic retry on transient errors (e.g., during heavy scan I/O contention)
+    useEffect(() => {
+      if (isVideo || !baseSrc || status !== "error" || retryCount >= 2) return;
+      const delayMs = retryCount === 0 ? 900 : 2500;
+      const timer = window.setTimeout(() => {
+        setRetryCount((c) => c + 1);
+        setStatus("loading");
+      }, delayMs);
+      return () => window.clearTimeout(timer);
+    }, [isVideo, baseSrc, status, retryCount]);
+
+    const src =
+      baseSrc && (retryCount > 0 || backfillBump > 0)
+        ? `${baseSrc}${baseSrc.includes("?") ? "&" : "?"}r=${retryCount}&v=${backfillBump}`
+        : baseSrc;
 
     const ext = a.fileName.split(".").pop()?.toUpperCase() || a.mediaType.toUpperCase();
 

@@ -615,21 +615,28 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         </div>
 
         <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-          {assets.map((a, idx) => (
-            <button
-              key={a.id}
-              onClick={() => {
-                setIndex(idx);
-                setZoom(1);
-                setPan({ x: 0, y: 0 });
-              }}
-              className={`h-11 w-15 shrink-0 rounded overflow-hidden border-2 transition ${
-                idx === index ? "border-blue-500 scale-105" : "border-transparent opacity-60 hover:opacity-100"
-              }`}
-            >
-              <img src={getAssetMediaUrl(a, "thumb")} alt={a.fileName} decoding="async" className="w-full h-full object-cover" />
-            </button>
-          ))}
+          {(() => {
+            const winStart = Math.max(0, index - 30);
+            const winEnd = Math.min(assets.length, index + 31);
+            return assets.slice(winStart, winEnd).map((a, offset) => {
+              const idx = winStart + offset;
+              return (
+                <button
+                  key={a.id}
+                  onClick={() => {
+                    setIndex(idx);
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  className={`h-11 w-15 shrink-0 rounded overflow-hidden border-2 transition ${
+                    idx === index ? "border-blue-500 scale-105" : "border-transparent opacity-60 hover:opacity-100"
+                  }`}
+                >
+                  <img src={getAssetMediaUrl(a, "thumb")} alt={a.fileName} decoding="async" className="w-full h-full object-cover" />
+                </button>
+              );
+            });
+          })()}
         </div>
       </div>
     </div>

@@ -173,7 +173,12 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
           const offset = yearOffsets.get(year);
           if (offset != null && scrollRef.current) {
             const topSlotH = contentRef.current?.offsetTop || 0;
-            scrollRef.current.scrollTo({ top: Math.max(0, topSlotH + offset - 8), behavior: "smooth" });
+            const targetTop = Math.max(0, topSlotH + offset - 8);
+            const distance = Math.abs(targetTop - scrollRef.current.scrollTop);
+            scrollRef.current.scrollTo({
+              top: targetTop,
+              behavior: distance > 4000 ? "auto" : "smooth",
+            });
           }
         },
       }),
@@ -200,12 +205,13 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
     }
     const visibleRows = rows.slice(startIdx, endIdx);
 
-    const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-      const nextTop = e.currentTarget.scrollTop;
+    const handleScroll = () => {
       if (rafRef.current != null) return;
       rafRef.current = window.requestAnimationFrame(() => {
         rafRef.current = null;
-        setScrollTop(nextTop);
+        if (scrollRef.current) {
+          setScrollTop(scrollRef.current.scrollTop);
+        }
       });
     };
 
