@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+:root,
+[data-theme="neutral"] {
+  --bg-app: #18181b;
+  --bg-panel: #202024;
+  --bg-elevated: #2a2a30;
+  --bg-hover: #32323a;
+  --border-subtle: #32323b;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+}
+
+[data-theme="oled"] {
+  --bg-app: #000000;
+  --bg-panel: #0a0a0c;
+  --bg-elevated: #141418;
+  --bg-hover: #1d1d24;
+  --border-subtle: #22222a;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent: #60a5fa;
+  --accent-soft: rgba(96, 165, 250, 0.18);
+}
+
+[data-theme="light"] {
+  --bg-app: #f4f4f6;
+  --bg-panel: #ffffff;
+  --bg-elevated: #eceef2;
+  --bg-hover: #e2e5ec;
+  --border-subtle: #d6d9e2;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.25);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.45);
+}
+
+/* Leaflet dark mode harmonization */
+.leaflet-container {
+  background: var(--bg-app);
+  font-family: inherit;
+}

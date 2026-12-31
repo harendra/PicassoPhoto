@@ -1,0 +1,193 @@
+export type ThemeMode = "neutral" | "oled" | "light";
+export type ViewMode =
+  | "chronological"
+  | "folders"
+  | "map"
+  | "people"
+  | "albums"
+  | "stats"
+  | "duplicates"
+  | "trash";
+export type GridLayout = "justified" | "square";
+export type QualityTier = "hi" | "mid" | "low" | "unrated";
+export type CullingFlag = "none" | "pick" | "reject";
+export type ScrollWheelMode = "navigate" | "zoom";
+
+export interface LibraryFolder {
+  id: string;
+  rootPath: string;
+  name: string;
+  isRecursive: boolean;
+  watchEnabled: boolean;
+  excludeFromDuplicateAlerts: boolean;
+  lastScannedAt?: string;
+  status: "active" | "offline" | "scanning";
+  assetCount: number;
+  coverAssetId?: string;
+}
+
+export interface AssetEdit {
+  rotateDeg: number;
+  flipH: boolean;
+  flipV: boolean;
+  straightenDeg: number;
+  cropX?: number;
+  cropY?: number;
+  cropW?: number;
+  cropH?: number;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temperature: number;
+  autoTone: boolean;
+}
+
+export interface AssetExif {
+  cameraMake?: string;
+  cameraModel?: string;
+  lensModel?: string;
+  focalLengthMm?: number;
+  apertureF?: number;
+  shutterSpeed?: string;
+  iso?: number;
+  gpsLat?: number;
+  gpsLon?: number;
+  colorSpace?: string;
+  iccProfileName?: string;
+}
+
+export interface Asset {
+  id: string;
+  folderId: string;
+  stackId?: string;
+  pairedRawPath?: string;
+  burstGroupId?: string;
+  burstCount?: number;
+  derivedFromAssetId?: string;
+  filePath: string;
+  fileName: string;
+  mimeType: string;
+  mediaType: "raw" | "jpeg" | "image" | "video";
+  isEmbeddedJpegFallback: boolean;
+  durationMs?: number;
+  fileSizeBytes: number;
+  sha256Hash: string;
+  perceptualHash?: string;
+  qualityTier: QualityTier;
+  qualitySource: "ai" | "local" | "user";
+  width: number;
+  height: number;
+  orientation: number;
+  capturedAt?: string;
+  fileCreatedAt?: string;
+  fileModifiedAt?: string;
+  effectiveDate: string;
+  effectiveDateOverride?: string;
+  effectiveDateSource: "exif" | "created" | "modified" | "user_shift";
+  locationLat?: number;
+  locationLon?: number;
+  locationSource?: "exif" | "user";
+  locationPlaceName?: string;
+  isFavorite: boolean;
+  rating: number;
+  flag: CullingFlag;
+  colorLabel?: string;
+  isTrashed: boolean;
+  trashedFromPath?: string;
+  trashedAt?: string;
+  duplicateCount: number;
+  backupStatus?: "disk" | "cloud" | "pending";
+  exif?: AssetExif;
+  edit?: AssetEdit;
+  aiSubject?: string;
+  aiCaption?: string;
+  aiKeywords: string[];
+  aiFocusReason?: string;
+  peopleNames: string[];
+  /** Browser-preview data URL (unused in native Tauri mode where media:// is used) */
+  previewUrl?: string;
+}
+
+export interface Album {
+  id: string;
+  name: string;
+  description?: string;
+  isSmart: boolean;
+  smartRule?: string;
+  assetIds: string[];
+}
+
+export interface PersonCluster {
+  id: string;
+  name: string;
+  coverAssetId?: string;
+  assetIds: string[];
+  isHidden?: boolean;
+}
+
+export interface ExternalProgram {
+  id: string;
+  name: string;
+  executablePath: string;
+  shortcutKey?: string;
+  isDefault: boolean;
+  stackFilePreference: "raw" | "jpeg" | "prompt";
+}
+
+export interface BackupTarget {
+  id: string;
+  name: string;
+  targetType: "local_disk" | "nas" | "s3" | "gcs" | "gdrive" | "onedrive" | "dropbox";
+  destinationUri: string;
+  encryptionEnabled: boolean;
+  preserveStructure: boolean;
+  lastBackupAt?: string;
+}
+
+export interface AIProviderConfig {
+  id: string;
+  providerType: "gemini" | "openai" | "claude";
+  displayName: string;
+  modelName: string;
+  isDefault: boolean;
+  writeXmpSidecar: boolean;
+  hasKey: boolean;
+}
+
+export interface ImportRequest {
+  sourceDrive: string;
+  targetRootPath: string;
+  folderStructure: "YYYY/MM/DD" | "album/YYYYMMDD" | "album/YYYY/MM/DD";
+  albumName?: string;
+  mediaTypes: string[];
+  skipDuplicates: boolean;
+  fallbackLat?: number;
+  fallbackLon?: number;
+  fallbackPlaceName?: string;
+}
+
+export interface ExportResizeRequest {
+  assetIds: string[];
+  destinationDir: string;
+  maxLongestEdge?: number;
+  scalePercent?: number;
+  format: "jpeg" | "webp" | "png";
+  quality: number;
+  targetMaxKb?: number;
+  watermarkText?: string;
+  filenameSuffix?: string;
+  preventUpscale: boolean;
+  preserveExif: boolean;
+  stripGpsOnly: boolean;
+  suppressDuplicateAlerts: boolean;
+}
+
+export interface TrashPreview {
+  assetIds: string[];
+  totalFiles: number;
+  totalBytes: number;
+  destinationKind: string;
+  sampleNames: string[];
+  qualityBreakdown: Record<string, number>;
+}

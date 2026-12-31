@@ -1,0 +1,825 @@
+use crate::db::Database;
+use crate::media;
+use crate::models::*;
+use crate::watcher::LibraryWatcher;
+use chrono::{DateTime, Duration, Utc};
+use image::{imageops::FilterType, ImageFormat};
+use rusqlite::params;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub watcher: Arc<LibraryWatcher>,
+}
+
+#[tauri::command]
+pub fn folders_list(state: State<'_, AppState>) -> Result<Vec<LibraryFolder>, String> {
+    state.db.list_folders()
+}
+
+#[tauri::command]
+pub fn folders_add(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    root_path: String,
+    is_recursive: bool,
+    watch_enabled: bool,
+    exclude_from_duplicate_alerts: Option<bool>,
+) -> Result<LibraryFolder, String> {
+    let folder = state.db.add_folder(
+        &root_path,
+        is_recursive,
+        watch_enabled,
+        exclude_from_duplicate_alerts.unwrap_or(false),
+    )?;
+    if watch_enabled {
+        let _ = state.watcher.watch_folder(
+            app,
+            Arc::clone(&state.db),
+            folder.id.clone(),
+            folder.root_path.clone(),
+            folder.is_recursive,
+        );
+    }
+    Ok(folder)
+}
+
+#[tauri::command]
+pub fn folders_remove(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
+    state.watcher.unwatch_folder(&folder_id);
+    state.db.remove_folder(&folder_id)
+}
+
+#[tauri::command]
+pub fn folders_rescan(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
+    state.db.scan_folder(&folder_id)
+}
+
+#[tauri::command]
+pub fn assets_query(
+    state: State<'_, AppState>,
+    params: AssetQueryParams,
+) -> Result<Vec<Asset>, String> {
+    state.db.query_assets(&params)
+}
+
+/// F1 + F16: Recursive media import with conditional RAW/JPEG/Video subfolders & optional OpenStreetMap fallback location.
+#[tauri::command]
+pub fn imports_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ImportRequest,
+) -> Result<ImportResult, String> {
+    let src = Path::new(&req.source_drive);
+    let dst_root = Path::new(&req.target_root_path);
+    if !src.exists() {
+        return Err(format!("Source path does not exist: {}", req.source_drive));
+    }
+    fs::create_dir_all(dst_root).map_err(|e| e.to_string())?;
+
+    // Collect existing hashes if skip_duplicates is enabled
+    let existing_hashes: std::collections::HashSet<String> = if req.skip_duplicates {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT sha256_hash FROM assets WHERE sha256_hash != ''")
+            .map_err(|e| e.to_string())?;
+        let collected = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        collected
+    } else {
+        Default::default()
+    };
+
+    let mut imported_count = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let mut geotagged_count = 0usize;
+    let mut errors = Vec::new();
+
+    // Ensure destination root is registered as a library folder
+    let folder = state.db.add_folder(&req.target_root_path, true, true, false)?;
+    let _ = state.watcher.watch_folder(
+        app,
+        Arc::clone(&state.db),
+        folder.id.clone(),
+        folder.root_path.clone(),
+        true,
+    );
+
+    let fallback_loc = match (req.fallback_lat, req.fallback_lon) {
+        (Some(lat), Some(lon)) => Some((lat, lon, req.fallback_place_name.clone())),
+        _ => None,
+    };
+
+    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some((media_type, mime_type)) = media::classify_media(path) else {
+            continue;
+        };
+
+        let type_bucket = match media_type {
+            "raw" => "RAW",
+            "video" => "Video",
+            _ => "JPEG",
+        };
+        if !req.media_types.is_empty()
+            && !req
+                .media_types
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(media_type) || (m == "jpeg" && media_type == "image"))
+        {
+            continue;
+        }
+
+        if req.skip_duplicates {
+            if let Ok(hash) = media::compute_sha256(path) {
+                if existing_hashes.contains(&hash) {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Determine capture date for folder naming
+        let (exif_opt, captured_at, _) = if media_type != "video" {
+            media::parse_exif(path)
+        } else {
+            (None, None, 1)
+        };
+        let dt = captured_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+
+        let y = dt.format("%Y").to_string();
+        let m = dt.format("%m").to_string();
+        let d = dt.format("%d").to_string();
+        let album = req
+            .album_name
+            .as_deref()
+            .unwrap_or("Imported")
+            .trim()
+            .replace(['/', '\\', ':'], "_");
+
+        let date_dir = match req.folder_structure.as_str() {
+            "album/YYYYMMDD" => dst_root.join(&album).join(format!("{}{}{}", y, m, d)),
+            "album/YYYY/MM/DD" => dst_root.join(&album).join(&y).join(&m).join(&d),
+            _ => dst_root.join(&y).join(&m).join(&d),
+        };
+
+        // Lazy (conditional) RAW/, JPEG/, Video/ subfolder creation: only created when file exists!
+        let target_dir = date_dir.join(type_bucket);
+        if let Err(e) = fs::create_dir_all(&target_dir) {
+            errors.push(format!("mkdir {:?}: {}", target_dir, e));
+            continue;
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let mut dest_file = target_dir.join(file_name);
+        if dest_file.exists() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            dest_file = target_dir.join(format!(
+                "{}_{}.{}",
+                stem,
+                &Uuid::new_v4().to_string()[..6],
+                ext
+            ));
+        }
+
+        if let Err(e) = fs::copy(path, &dest_file) {
+            errors.push(format!("copy {:?}: {}", path, e));
+            continue;
+        }
+
+        let had_exif_gps = exif_opt
+            .as_ref()
+            .map(|e| e.gps_lat.is_some() && e.gps_lon.is_some())
+            .unwrap_or(false);
+        if !had_exif_gps && fallback_loc.is_some() {
+            geotagged_count += 1;
+        }
+
+        if let Err(e) = state.db.index_single_file(
+            &folder.id,
+            &dest_file,
+            media_type,
+            mime_type,
+            fallback_loc.clone(),
+        ) {
+            errors.push(e);
+        } else {
+            imported_count += 1;
+        }
+    }
+
+    let _ = state.db.recompute_burst_groups(2000, 30_000, 50);
+
+    Ok(ImportResult {
+        imported_count,
+        skipped_duplicates,
+        geotagged_count,
+        target_folder: req.target_root_path,
+        errors,
+    })
+}
+
+/// F7: Quality-preserving Lanczos-3 resize & export applying F18 non-destructive edits.
+#[tauri::command]
+pub fn assets_export_resize(
+    state: State<'_, AppState>,
+    req: ExportResizeRequest,
+) -> Result<ExportResizeResult, String> {
+    let dest = Path::new(&req.destination_dir);
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+
+    let mut exported_count = 0usize;
+    let mut output_files = Vec::new();
+    let mut errors = Vec::new();
+
+    for asset_id in &req.asset_ids {
+        let row: Result<(String, String, String, i32, Option<String>), _> = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT a.file_path, a.file_name, a.media_type, a.orientation, ed.edit_json
+                 FROM assets a LEFT JOIN asset_edits ed ON ed.asset_id = a.id
+                 WHERE a.id = ?1",
+                params![asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        };
+
+        let Ok((fp, fname, mtype, orient, edit_json)) = row else {
+            errors.push(format!("Asset not found: {}", asset_id));
+            continue;
+        };
+        if mtype == "video" {
+            continue;
+        }
+
+        let (raw_img, _) = match media::decode_image_with_raw_fallback(Path::new(&fp), &mtype) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{}: {}", fname, e));
+                continue;
+            }
+        };
+        let mut img = media::apply_orientation(raw_img, orient);
+        if let Some(ej) = edit_json {
+            if let Ok(ed) = serde_json::from_str::<AssetEdit>(&ej) {
+                img = media::apply_non_destructive_edits(img, &ed);
+            }
+        }
+
+        let (w, h) = (img.width(), img.height());
+        let target_edge = if let Some(max_e) = req.max_longest_edge {
+            if req.prevent_upscale && w.max(h) <= max_e {
+                w.max(h)
+            } else {
+                max_e
+            }
+        } else if let Some(pct) = req.scale_percent {
+            ((w.max(h) as f64) * (pct / 100.0)).round().max(16.0) as u32
+        } else {
+            w.max(h)
+        };
+
+        if target_edge < w.max(h) || (!req.prevent_upscale && target_edge != w.max(h)) {
+            img = img.resize(target_edge, target_edge, FilterType::Lanczos3);
+        }
+
+        let stem = Path::new(&fname)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("photo");
+        let suffix = req.filename_suffix.as_deref().unwrap_or("");
+        let (ext, fmt) = match req.format.as_str() {
+            "png" => ("png", ImageFormat::Png),
+            "webp" => ("webp", ImageFormat::WebP),
+            _ => ("jpg", ImageFormat::Jpeg),
+        };
+        let out_path = dest.join(format!("{}{}.{}", stem, suffix, ext));
+        if let Err(e) = img.save_with_format(&out_path, fmt) {
+            errors.push(format!("Save {:?}: {}", out_path, e));
+            continue;
+        }
+        output_files.push(out_path.to_string_lossy().to_string());
+        exported_count += 1;
+    }
+
+    Ok(ExportResizeResult {
+        exported_count,
+        destination_dir: req.destination_dir,
+        output_files,
+        errors,
+    })
+}
+
+/// F14 / F19 / F16: Batch update culling, canonical quality tier (protecting user overrides), or location.
+#[tauri::command]
+pub fn assets_batch_update(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    is_favorite: Option<bool>,
+    rating: Option<i32>,
+    flag: Option<String>,
+    color_label: Option<String>,
+    quality_tier: Option<String>,
+    location_lat: Option<f64>,
+    location_lon: Option<f64>,
+    location_place_name: Option<String>,
+) -> Result<usize, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut updated = 0usize;
+    for id in &asset_ids {
+        if let Some(fav) = is_favorite {
+            let _ = conn.execute(
+                "UPDATE assets SET is_favorite = ?1 WHERE id = ?2",
+                params![fav as i32, id],
+            );
+        }
+        if let Some(r) = rating {
+            let _ = conn.execute(
+                "UPDATE assets SET rating = ?1 WHERE id = ?2",
+                params![r.clamp(0, 5), id],
+            );
+        }
+        if let Some(ref f) = flag {
+            let _ = conn.execute("UPDATE assets SET flag = ?1 WHERE id = ?2", params![f, id]);
+        }
+        if let Some(ref cl) = color_label {
+            let _ = conn.execute(
+                "UPDATE assets SET color_label = ?1 WHERE id = ?2",
+                params![cl, id],
+            );
+        }
+        if let Some(ref qt) = quality_tier {
+            let _ = conn.execute(
+                "UPDATE assets SET quality_tier = ?1, quality_source = 'user' WHERE id = ?2",
+                params![qt, id],
+            );
+        }
+        if let (Some(lat), Some(lon)) = (location_lat, location_lon) {
+            let _ = conn.execute(
+                "UPDATE assets SET location_lat = ?1, location_lon = ?2, location_source = 'user', location_place_name = ?3 WHERE id = ?4",
+                params![lat, lon, location_place_name, id],
+            );
+        }
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+/// F18: Save non-destructive quick edits.
+#[tauri::command]
+pub fn assets_save_edit(
+    state: State<'_, AppState>,
+    asset_id: String,
+    edit: AssetEdit,
+) -> Result<(), String> {
+    let json = serde_json::to_string(&edit).map_err(|e| e.to_string())?;
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO asset_edits (asset_id, edit_json, updated_at) VALUES (?1, ?2, ?3)",
+        params![asset_id, json, Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// F22: Non-destructive EXIF date/timezone shifting.
+#[tauri::command]
+pub fn assets_shift_date(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    offset_seconds: i64,
+) -> Result<usize, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut updated = 0usize;
+    for id in &asset_ids {
+        let eff: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(effective_date_override, effective_date) FROM assets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ts) = eff {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
+                let shifted = (dt.with_timezone(&Utc) + Duration::seconds(offset_seconds)).to_rfc3339();
+                let _ = conn.execute(
+                    "UPDATE assets SET effective_date_override = ?1, effective_date_source = 'user_shift' WHERE id = ?2",
+                    params![shifted, id],
+                );
+                updated += 1;
+            }
+        }
+    }
+    Ok(updated)
+}
+
+/// F23 Step 1: Mandatory Deletion Preview before user approves any deletion.
+#[tauri::command]
+pub fn assets_trash_preview(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+) -> Result<TrashPreview, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut total_bytes = 0i64;
+    let mut sample_names = Vec::new();
+    let mut q_counts: HashMap<String, i64> = HashMap::new();
+
+    for id in &asset_ids {
+        if let Ok((name, sz, qt)) = conn.query_row(
+            "SELECT file_name, file_size_bytes, quality_tier FROM assets WHERE id = ?1 AND is_trashed = 0",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        ) {
+            total_bytes += sz;
+            if sample_names.len() < 6 {
+                sample_names.push(name);
+            }
+            *q_counts.entry(qt).or_insert(0) += 1;
+        }
+    }
+
+    Ok(TrashPreview {
+        total_files: asset_ids.len(),
+        asset_ids,
+        total_bytes,
+        destination_kind: "in_app_trash_or_recycle_bin".to_string(),
+        sample_names,
+        quality_breakdown: serde_json::to_value(q_counts).unwrap_or_default(),
+    })
+}
+
+/// F23 Step 2: Execute deletion ONLY when `confirmed_by_user == true`.
+/// Uses In-App Trash staging so files on NAS/USB/local drives can always be restored cleanly.
+#[tauri::command]
+pub fn assets_trash_execute(
+    state: State<'_, AppState>,
+    req: TrashExecuteRequest,
+) -> Result<TrashExecuteResult, String> {
+    if !req.confirmed_by_user {
+        return Err("Deletion blocked: explicit user approval is required.".to_string());
+    }
+
+    let mut trashed_count = 0usize;
+    let mut reclaimed_bytes = 0i64;
+    let mut used_in_app_trash = 0usize;
+    let mut used_os_recycle_bin = 0usize;
+
+    for id in &req.asset_ids {
+        let row: Result<(String, String, i64), _> = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, file_name, file_size_bytes FROM assets WHERE id = ?1 AND is_trashed = 0",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        };
+
+        let Ok((fp, fname, sz)) = row else {
+            continue;
+        };
+        let src = Path::new(&fp);
+        if !src.exists() {
+            continue;
+        }
+
+        // Move to In-App Trash staging directory first for guaranteed Undo across local/USB/NAS
+        let staged_path = state.db.trash_dir.join(format!("{}_{}", id, fname));
+        let moved_to_in_app = fs::rename(src, &staged_path)
+            .or_else(|_| fs::copy(src, &staged_path).and_then(|_| fs::remove_file(src)))
+            .is_ok();
+
+        if moved_to_in_app {
+            used_in_app_trash += 1;
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE assets SET is_trashed = 1, trashed_from_path = ?1, file_path = ?2, trashed_at = ?3 WHERE id = ?4",
+                params![
+                    fp,
+                    staged_path.to_string_lossy().to_string(),
+                    Utc::now().to_rfc3339(),
+                    id
+                ],
+            );
+            trashed_count += 1;
+            reclaimed_bytes += sz;
+        } else if trash::delete(src).is_ok() {
+            used_os_recycle_bin += 1;
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+            trashed_count += 1;
+            reclaimed_bytes += sz;
+        }
+    }
+
+    Ok(TrashExecuteResult {
+        trashed_count,
+        reclaimed_bytes,
+        used_in_app_trash,
+        used_os_recycle_bin,
+    })
+}
+
+/// F23: Restore items from In-App Trash back to their original paths.
+#[tauri::command]
+pub fn trash_restore(state: State<'_, AppState>, asset_ids: Vec<String>) -> Result<usize, String> {
+    let mut restored = 0usize;
+    for id in &asset_ids {
+        let row: Result<(String, Option<String>), _> = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, trashed_from_path FROM assets WHERE id = ?1 AND is_trashed = 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
+        if let Ok((staged, Some(orig))) = row {
+            let dst = Path::new(&orig);
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let ok = fs::rename(&staged, dst)
+                .or_else(|_| fs::copy(&staged, dst).and_then(|_| fs::remove_file(&staged)))
+                .is_ok();
+            if ok {
+                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+                let _ = conn.execute(
+                    "UPDATE assets SET is_trashed = 0, file_path = ?1, trashed_from_path = NULL, trashed_at = NULL WHERE id = ?2",
+                    params![orig, id],
+                );
+                restored += 1;
+            }
+        }
+    }
+    Ok(restored)
+}
+
+/// F23: Permanently empty In-App Trash (requires explicit secondary user approval).
+#[tauri::command]
+pub fn trash_empty(state: State<'_, AppState>, confirmed_by_user: bool) -> Result<usize, String> {
+    if !confirmed_by_user {
+        return Err("Permanent purge blocked: explicit user approval required.".to_string());
+    }
+    let rows: Vec<(String, String)> = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, file_path FROM assets WHERE is_trashed = 1")
+            .map_err(|e| e.to_string())?;
+        let collected = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        collected
+    };
+
+    let mut purged = 0usize;
+    for (id, fp) in rows {
+        let _ = fs::remove_file(&fp);
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+        purged += 1;
+    }
+    Ok(purged)
+}
+
+/// F15: Reveal photo in native OS file manager (Windows Explorer /select, macOS Finder -R, Linux xdg-open).
+#[tauri::command]
+pub fn assets_reveal(state: State<'_, AppState>, asset_id: String) -> Result<(), String> {
+    let file_path: String = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT file_path FROM assets WHERE id = ?1",
+            params![asset_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    if !Path::new(&file_path).exists() {
+        return Err(format!("File is offline or missing: {}", file_path));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .args(["/select,", &file_path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &file_path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(parent) = Path::new(&file_path).parent() {
+            Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// F15: Copy selected photos into a new folder without modifying originals.
+#[tauri::command]
+pub fn assets_copy_to_folder(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    parent_dir: String,
+    new_folder_name: Option<String>,
+) -> Result<String, String> {
+    let target = match new_folder_name {
+        Some(ref name) if !name.trim().is_empty() => Path::new(&parent_dir).join(name.trim()),
+        _ => PathBuf::from(&parent_dir),
+    };
+    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+
+    for id in &asset_ids {
+        let row: Result<(String, String), _> = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, file_name FROM assets WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
+        if let Ok((fp, fname)) = row {
+            let dst = target.join(fname);
+            let _ = fs::copy(&fp, &dst);
+        }
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// F8: Library Statistics Dashboard.
+#[tauri::command]
+pub fn stats_get(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    let (total_assets, total_bytes, raw_count, jpeg_count, video_count, by_camera, by_lens, by_year, by_quality) = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let (total_assets, total_bytes, raw_count, jpeg_count, video_count): (i64, i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(file_size_bytes), 0),
+                        SUM(CASE WHEN media_type = 'raw' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN media_type IN ('jpeg', 'image') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END)
+                 FROM assets WHERE is_trashed = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut cam_stmt = conn
+            .prepare(
+                "SELECT COALESCE(e.camera_model, 'Unknown Camera'), COUNT(*), COALESCE(SUM(a.file_size_bytes), 0)
+                 FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id
+                 WHERE a.is_trashed = 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
+            )
+            .map_err(|e| e.to_string())?;
+        let by_camera: Vec<StatBucket> = cam_stmt
+            .query_map([], |r| {
+                Ok(StatBucket {
+                    label: r.get(0)?,
+                    count: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut lens_stmt = conn
+            .prepare(
+                "SELECT COALESCE(e.lens_model, 'Unknown Lens'), COUNT(*), COALESCE(SUM(a.file_size_bytes), 0)
+                 FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id
+                 WHERE a.is_trashed = 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
+            )
+            .map_err(|e| e.to_string())?;
+        let by_lens: Vec<StatBucket> = lens_stmt
+            .query_map([], |r| {
+                Ok(StatBucket {
+                    label: r.get(0)?,
+                    count: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut year_stmt = conn
+            .prepare(
+                "SELECT substr(COALESCE(effective_date_override, effective_date), 1, 4), COUNT(*), COALESCE(SUM(file_size_bytes), 0)
+                 FROM assets WHERE is_trashed = 0 GROUP BY 1 ORDER BY 1 DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let by_year: Vec<StatBucket> = year_stmt
+            .query_map([], |r| {
+                Ok(StatBucket {
+                    label: r.get(0)?,
+                    count: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut q_stmt = conn
+            .prepare(
+                "SELECT quality_tier, COUNT(*), COALESCE(SUM(file_size_bytes), 0)
+                 FROM assets WHERE is_trashed = 0 GROUP BY 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let by_quality: Vec<StatBucket> = q_stmt
+            .query_map([], |r| {
+                Ok(StatBucket {
+                    label: r.get(0)?,
+                    count: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        (total_assets, total_bytes, raw_count, jpeg_count, video_count, by_camera, by_lens, by_year, by_quality)
+    };
+
+    let cache_bytes = state.db.get_cache_size_bytes();
+
+    Ok(LibraryStats {
+        total_assets,
+        total_bytes,
+        raw_count,
+        jpeg_count,
+        video_count,
+        duplicate_groups: 0,
+        reclaimable_duplicate_bytes: 0,
+        by_camera,
+        by_lens,
+        by_year,
+        by_quality,
+        cache_bytes,
+        cache_limit_bytes: 10 * 1024 * 1024 * 1024,
+    })
+}
+
+/// F10: External Program Launch (FastStone-style Open/Edit With).
+#[tauri::command]
+pub fn external_program_launch(
+    executable_path: String,
+    file_paths: Vec<String>,
+) -> Result<(), String> {
+    if !Path::new(&executable_path).exists() {
+        return Err(format!("External program not found: {}", executable_path));
+    }
+    Command::new(&executable_path)
+        .args(&file_paths)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// F23: Configure cache quota and run LRU eviction or export SQLite catalog backup.
+#[tauri::command]
+pub fn maintenance_enforce_cache(
+    state: State<'_, AppState>,
+    max_cache_gb: f64,
+) -> Result<i64, String> {
+    let max_bytes = (max_cache_gb.max(0.5) * 1024.0 * 1024.0 * 1024.0) as i64;
+    state.db.enforce_cache_quota(max_bytes)
+}
+
+#[tauri::command]
+pub fn maintenance_backup_catalog(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<String, String> {
+    state.db.export_catalog_backup(Path::new(&dest_path))
+}

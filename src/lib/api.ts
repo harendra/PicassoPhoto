@@ -1,0 +1,202 @@
+import { Asset, AssetEdit, ExportResizeRequest, ImportRequest, LibraryFolder, TrashPreview } from "../types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Resolve the zero-copy media:// URL in native Tauri mode, or SVG preview in browser mode. */
+export function getAssetMediaUrl(asset: Asset, variant: "thumb" | "preview" | "original" = "thumb"): string {
+  if (isTauriRuntime()) {
+    return `media://localhost/asset/${encodeURIComponent(asset.id)}?variant=${variant}`;
+  }
+  return asset.previewUrl || "";
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+export async function pickNativeFolder(title = "Select Photo Folder"): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({ directory: true, multiple: false, title });
+    return typeof selected === "string" ? selected : null;
+  }
+  return window.prompt(title, "D:\\Photos\\NewFolder");
+}
+
+export async function pickNativeSaveFile(defaultName: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    return save({ defaultPath: defaultName });
+  }
+  return window.prompt("Backup destination file path:", `C:\\Backups\\${defaultName}`);
+}
+
+export async function subscribeFsDeltas(onDelta: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen("library://fs-delta", () => {
+    onDelta();
+  });
+  return unlisten;
+}
+
+export const desktopApi = {
+  async listFolders(): Promise<LibraryFolder[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<LibraryFolder[]>("folders_list");
+  },
+
+  async addFolder(rootPath: string, isRecursive = true, watchEnabled = true): Promise<LibraryFolder | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<LibraryFolder>("folders_add", {
+      rootPath,
+      isRecursive,
+      watchEnabled,
+      excludeFromDuplicateAlerts: false,
+    });
+  },
+
+  async removeFolder(folderId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("folders_remove", { folderId });
+  },
+
+  async rescanFolder(folderId: string): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke<number>("folders_rescan", { folderId });
+  },
+
+  async queryAssets(includeTrashed = false): Promise<Asset[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<Asset[]>("assets_query", {
+      params: {
+        includeTrashed,
+        dateGroupOrder: "desc",
+        intraDayOrder: "asc",
+        limit: 10000,
+        offset: 0,
+      },
+    });
+  },
+
+  async runImport(req: ImportRequest): Promise<{ importedCount: number; skippedDuplicates: number; geotaggedCount: number } | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke("imports_run", { req });
+  },
+
+  async exportResize(req: ExportResizeRequest): Promise<{ exportedCount: number; destinationDir: string } | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke("assets_export_resize", { req });
+  },
+
+  async batchUpdate(payload: {
+    assetIds: string[];
+    isFavorite?: boolean;
+    rating?: number;
+    flag?: string;
+    colorLabel?: string;
+    qualityTier?: string;
+    locationLat?: number;
+    locationLon?: number;
+    locationPlaceName?: string;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("assets_batch_update", payload);
+  },
+
+  async saveEdit(assetId: string, edit: AssetEdit): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("assets_save_edit", { assetId, edit });
+  },
+
+  async shiftDate(assetIds: string[], offsetSeconds: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("assets_shift_date", { assetIds, offsetSeconds });
+  },
+
+  async trashPreview(assetIds: string[]): Promise<TrashPreview | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<TrashPreview>("assets_trash_preview", { assetIds });
+  },
+
+  async trashExecute(assetIds: string[], confirmedByUser: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("assets_trash_execute", {
+      req: { assetIds, includeRawJpegPairs: true, confirmedByUser },
+    });
+  },
+
+  async trashRestore(assetIds: string[]): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("trash_restore", { assetIds });
+  },
+
+  async trashEmpty(confirmedByUser: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("trash_empty", { confirmedByUser });
+  },
+
+  async revealInFileManager(assetId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("assets_reveal", { assetId });
+  },
+
+  async copyToFolder(assetIds: string[], parentDir: string, newFolderName?: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<string>("assets_copy_to_folder", { assetIds, parentDir, newFolderName });
+  },
+
+  async launchExternalProgram(executablePath: string, filePaths: string[]): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("external_program_launch", { executablePath, filePaths });
+  },
+
+  async enforceCacheQuota(maxCacheGb: number): Promise<number | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<number>("maintenance_enforce_cache", { maxCacheGb });
+  },
+
+  async backupCatalog(destPath: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<string>("maintenance_backup_catalog", { destPath });
+  },
+};
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return `${(bytes / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatDuration(ms?: number): string {
+  if (!ms) return "00:00";
+  const totalSec = Math.floor(ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+/** Query OpenStreetMap Nominatim for place name -> coordinates (F16). */
+export async function searchOpenStreetMap(query: string): Promise<Array<{ lat: number; lon: number; displayName: string }>> {
+  const q = query.trim();
+  if (!q) return [];
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(q)}`,
+      { headers: { Accept: "application/json" } }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as Array<{ lat: string; lon: string; display_name: string }>;
+    return data.map((d) => ({
+      lat: parseFloat(d.lat),
+      lon: parseFloat(d.lon),
+      displayName: d.display_name,
+    }));
+  } catch {
+    return [];
+  }
+}

@@ -1,0 +1,323 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFolder {
+    pub id: String,
+    pub root_path: String,
+    pub name: String,
+    pub is_recursive: bool,
+    pub watch_enabled: bool,
+    pub exclude_from_duplicate_alerts: bool,
+    pub last_scanned_at: Option<String>,
+    pub status: String, // active | offline | scanning
+    pub asset_count: i64,
+    pub cover_asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubfolderSummary {
+    pub path: String,
+    pub name: String,
+    pub asset_count: i64,
+    pub cover_asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetEdit {
+    pub rotate_deg: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub straighten_deg: f64,
+    pub crop_x: Option<f64>,
+    pub crop_y: Option<f64>,
+    pub crop_w: Option<f64>,
+    pub crop_h: Option<f64>,
+    pub exposure: f64,
+    pub contrast: f64,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub temperature: f64,
+    pub auto_tone: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetExif {
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub focal_length_mm: Option<f64>,
+    pub aperture_f: Option<f64>,
+    pub shutter_speed: Option<String>,
+    pub iso: Option<i32>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub color_space: Option<String>,
+    pub icc_profile_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub folder_id: String,
+    pub stack_id: Option<String>,
+    pub paired_raw_path: Option<String>,
+    pub burst_group_id: Option<String>,
+    pub burst_count: Option<i64>,
+    pub derived_from_asset_id: Option<String>,
+    pub file_path: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub media_type: String, // raw | jpeg | image | video
+    pub is_embedded_jpeg_fallback: bool,
+    pub duration_ms: Option<i64>,
+    pub file_size_bytes: i64,
+    pub sha256_hash: String,
+    pub perceptual_hash: Option<String>,
+    pub quality_tier: String,   // hi | mid | low | unrated
+    pub quality_source: String, // ai | local | user
+    pub width: i32,
+    pub height: i32,
+    pub orientation: i32,
+    pub captured_at: Option<String>,
+    pub file_created_at: Option<String>,
+    pub file_modified_at: Option<String>,
+    pub effective_date: String,
+    pub effective_date_override: Option<String>,
+    pub effective_date_source: String, // exif | created | modified | user_shift
+    pub location_lat: Option<f64>,
+    pub location_lon: Option<f64>,
+    pub location_source: Option<String>, // exif | user
+    pub location_place_name: Option<String>,
+    pub is_favorite: bool,
+    pub rating: i32,
+    pub flag: String, // none | pick | reject
+    pub color_label: Option<String>,
+    pub is_trashed: bool,
+    pub trashed_from_path: Option<String>,
+    pub trashed_at: Option<String>,
+    pub duplicate_count: i64,
+    pub backup_status: Option<String>,
+    pub exif: Option<AssetExif>,
+    pub edit: Option<AssetEdit>,
+    pub ai_subject: Option<String>,
+    pub ai_caption: Option<String>,
+    pub ai_keywords: Vec<String>,
+    pub ai_focus_reason: Option<String>,
+    pub people_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineBucket {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetQueryParams {
+    pub folder_id: Option<String>,
+    pub subfolder_path: Option<String>,
+    pub album_id: Option<String>,
+    pub person_id: Option<String>,
+    pub search_query: Option<String>,
+    pub quality_tier: Option<String>,
+    pub favorite_only: Option<bool>,
+    pub min_rating: Option<i32>,
+    pub flag: Option<String>,
+    pub media_type: Option<String>,
+    pub group_bursts: Option<bool>,
+    pub date_group_order: Option<String>, // desc | asc
+    pub intra_day_order: Option<String>,  // asc | desc
+    pub include_trashed: Option<bool>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRequest {
+    pub source_drive: String,
+    pub target_root_path: String,
+    pub folder_structure: String, // YYYY/MM/DD | album/YYYYMMDD | album/YYYY/MM/DD
+    pub album_name: Option<String>,
+    pub media_types: Vec<String>,
+    pub skip_duplicates: bool,
+    pub fallback_lat: Option<f64>,
+    pub fallback_lon: Option<f64>,
+    pub fallback_place_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub imported_count: usize,
+    pub skipped_duplicates: usize,
+    pub geotagged_count: usize,
+    pub target_folder: String,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResizeRequest {
+    pub asset_ids: Vec<String>,
+    pub destination_dir: String,
+    pub max_longest_edge: Option<u32>,
+    pub scale_percent: Option<f64>,
+    pub format: String, // jpeg | webp | png
+    pub quality: u8,
+    pub target_max_kb: Option<u64>,
+    pub watermark_text: Option<String>,
+    pub filename_suffix: Option<String>,
+    pub prevent_upscale: bool,
+    pub preserve_exif: bool,
+    pub strip_gps_only: bool,
+    pub suppress_duplicate_alerts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResizeResult {
+    pub exported_count: usize,
+    pub destination_dir: String,
+    pub output_files: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashPreview {
+    pub asset_ids: Vec<String>,
+    pub total_files: usize,
+    pub total_bytes: i64,
+    pub destination_kind: String, // os_recycle_bin | in_app_trash | mixed
+    pub sample_names: Vec<String>,
+    pub quality_breakdown: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashExecuteRequest {
+    pub asset_ids: Vec<String>,
+    pub include_raw_jpeg_pairs: bool,
+    pub confirmed_by_user: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashExecuteResult {
+    pub trashed_count: usize,
+    pub reclaimed_bytes: i64,
+    pub used_in_app_trash: usize,
+    pub used_os_recycle_bin: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryStats {
+    pub total_assets: i64,
+    pub total_bytes: i64,
+    pub raw_count: i64,
+    pub jpeg_count: i64,
+    pub video_count: i64,
+    pub duplicate_groups: i64,
+    pub reclaimable_duplicate_bytes: i64,
+    pub by_camera: Vec<StatBucket>,
+    pub by_lens: Vec<StatBucket>,
+    pub by_year: Vec<StatBucket>,
+    pub by_quality: Vec<StatBucket>,
+    pub cache_bytes: i64,
+    pub cache_limit_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatBucket {
+    pub label: String,
+    pub count: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub group_id: String,
+    pub match_type: String,
+    pub similarity_score: f64,
+    pub status: String,
+    pub members: Vec<Asset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalProgram {
+    pub id: String,
+    pub name: String,
+    pub executable_path: String,
+    pub cli_args_template: Option<String>,
+    pub shortcut_key: Option<String>,
+    pub is_default: bool,
+    pub stack_file_preference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub is_smart: bool,
+    pub smart_rules_json: Option<String>,
+    pub asset_count: i64,
+    pub cover_asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonCluster {
+    pub id: String,
+    pub name: String,
+    pub asset_count: i64,
+    pub cover_asset_id: Option<String>,
+    pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupTarget {
+    pub id: String,
+    pub name: String,
+    pub target_type: String, // local_disk | nas | s3 | gcs | gdrive | onedrive | dropbox
+    pub destination_uri: String,
+    pub encryption_enabled: bool,
+    pub preserve_structure: bool,
+    pub last_backup_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AIProviderConfig {
+    pub id: String,
+    pub provider_type: String, // gemini | openai | claude
+    pub display_name: String,
+    pub model_name: String,
+    pub is_default: bool,
+    pub write_xmp_sidecar: bool,
+    pub has_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsDeltaEvent {
+    pub event_type: String, // added | modified | deleted | rescan
+    pub folder_id: String,
+    pub paths: Vec<String>,
+}

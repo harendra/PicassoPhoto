@@ -1,0 +1,966 @@
+use crate::media;
+use crate::models::*;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+pub struct Database {
+    pub conn: Mutex<Connection>,
+    pub db_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub trash_dir: PathBuf,
+}
+
+impl Database {
+    pub fn open(app_data_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
+        let db_path = app_data_dir.join("picasso_catalog.db");
+        let cache_dir = app_data_dir.join("derivatives_cache");
+        let trash_dir = app_data_dir.join("in_app_trash");
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
+
+        let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            db_path,
+            cache_dir,
+            trash_dir,
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS library_folders (
+                id TEXT PRIMARY KEY,
+                root_path TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                is_recursive INTEGER NOT NULL DEFAULT 1,
+                watch_enabled INTEGER NOT NULL DEFAULT 1,
+                exclude_from_duplicate_alerts INTEGER NOT NULL DEFAULT 0,
+                last_scanned_at TEXT,
+                status TEXT NOT NULL DEFAULT 'active'
+            );
+
+            CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                stack_id TEXT,
+                paired_raw_path TEXT,
+                burst_group_id TEXT,
+                derived_from_asset_id TEXT,
+                file_path TEXT NOT NULL UNIQUE,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                is_embedded_jpeg_fallback INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER,
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256_hash TEXT NOT NULL DEFAULT '',
+                perceptual_hash TEXT,
+                quality_tier TEXT NOT NULL DEFAULT 'unrated',
+                quality_source TEXT NOT NULL DEFAULT 'local',
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                orientation INTEGER NOT NULL DEFAULT 1,
+                captured_at TEXT,
+                file_created_at TEXT,
+                file_modified_at TEXT,
+                effective_date TEXT NOT NULL,
+                effective_date_override TEXT,
+                effective_date_source TEXT NOT NULL DEFAULT 'modified',
+                location_lat REAL,
+                location_lon REAL,
+                location_source TEXT,
+                location_place_name TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                rating INTEGER NOT NULL DEFAULT 0,
+                flag TEXT NOT NULL DEFAULT 'none',
+                color_label TEXT,
+                is_trashed INTEGER NOT NULL DEFAULT 0,
+                trashed_from_path TEXT,
+                trashed_at TEXT,
+                imported_at TEXT NOT NULL,
+                FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assets_effective_date ON assets(effective_date);
+            CREATE INDEX IF NOT EXISTS idx_assets_folder ON assets(folder_id);
+            CREATE INDEX IF NOT EXISTS idx_assets_sha256 ON assets(sha256_hash);
+            CREATE INDEX IF NOT EXISTS idx_assets_burst ON assets(burst_group_id);
+            CREATE INDEX IF NOT EXISTS idx_assets_quality ON assets(quality_tier);
+
+            CREATE TABLE IF NOT EXISTS asset_exif (
+                asset_id TEXT PRIMARY KEY,
+                camera_make TEXT,
+                camera_model TEXT,
+                lens_model TEXT,
+                focal_length_mm REAL,
+                aperture_f REAL,
+                shutter_speed TEXT,
+                iso INTEGER,
+                gps_lat REAL,
+                gps_lon REAL,
+                color_space TEXT,
+                icc_profile_name TEXT,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS asset_edits (
+                asset_id TEXT PRIMARY KEY,
+                edit_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS burst_groups (
+                id TEXT PRIMARY KEY,
+                logical_parent_path TEXT NOT NULL,
+                camera_model TEXT,
+                cover_asset_id TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL,
+                threshold_ms INTEGER NOT NULL DEFAULT 2000,
+                asset_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS albums (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                is_smart INTEGER NOT NULL DEFAULT 0,
+                smart_rules_json TEXT,
+                cover_asset_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS album_assets (
+                album_id TEXT NOT NULL,
+                asset_id TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (album_id, asset_id),
+                FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS people (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cover_asset_id TEXT,
+                is_hidden INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS face_detections (
+                id TEXT PRIMARY KEY,
+                person_id TEXT NOT NULL,
+                asset_id TEXT NOT NULL,
+                bbox_json TEXT,
+                FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE CASCADE,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS external_programs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                executable_path TEXT NOT NULL,
+                cli_args_template TEXT,
+                shortcut_key TEXT,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                stack_file_preference TEXT NOT NULL DEFAULT 'raw'
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_targets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                destination_uri TEXT NOT NULL,
+                encryption_enabled INTEGER NOT NULL DEFAULT 0,
+                preserve_structure INTEGER NOT NULL DEFAULT 1,
+                last_backup_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_providers (
+                id TEXT PRIMARY KEY,
+                provider_type TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                write_xmp_sidecar INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS asset_ai_analysis (
+                asset_id TEXT PRIMARY KEY,
+                provider_id TEXT,
+                primary_subject TEXT,
+                caption TEXT,
+                keywords_json TEXT,
+                ai_suggested_tier TEXT,
+                focus_score REAL,
+                focus_reason TEXT,
+                analyzed_at TEXT NOT NULL,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn add_folder(
+        &self,
+        root_path: &str,
+        is_recursive: bool,
+        watch_enabled: bool,
+        exclude_from_duplicate_alerts: bool,
+    ) -> Result<LibraryFolder, String> {
+        let path = Path::new(root_path);
+        if !path.exists() {
+            return Err(format!("Folder does not exist: {}", root_path));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(root_path)
+            .to_string();
+        let id = Uuid::new_v4().to_string();
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO library_folders (id, root_path, name, is_recursive, watch_enabled, exclude_from_duplicate_alerts, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active')
+                 ON CONFLICT(root_path) DO UPDATE SET
+                   is_recursive = excluded.is_recursive,
+                   watch_enabled = excluded.watch_enabled,
+                   exclude_from_duplicate_alerts = excluded.exclude_from_duplicate_alerts",
+                params![
+                    id,
+                    root_path,
+                    name,
+                    is_recursive as i32,
+                    watch_enabled as i32,
+                    exclude_from_duplicate_alerts as i32
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let folder_id = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT id FROM library_folders WHERE root_path = ?1",
+                params![root_path],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        self.scan_folder(&folder_id)?;
+        self.list_folders()?
+            .into_iter()
+            .find(|f| f.id == folder_id)
+            .ok_or_else(|| "Folder not found after insert".to_string())
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<LibraryFolder>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.id, f.root_path, f.name, f.is_recursive, f.watch_enabled,
+                        f.exclude_from_duplicate_alerts, f.last_scanned_at, f.status,
+                        (SELECT COUNT(*) FROM assets a WHERE a.folder_id = f.id AND a.is_trashed = 0) AS cnt,
+                        (SELECT a.id FROM assets a WHERE a.folder_id = f.id AND a.is_trashed = 0 ORDER BY a.effective_date DESC LIMIT 1) AS cover_id
+                 FROM library_folders f
+                 ORDER BY f.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let root_path: String = r.get(1)?;
+                let exists = Path::new(&root_path).exists();
+                Ok(LibraryFolder {
+                    id: r.get(0)?,
+                    root_path,
+                    name: r.get(2)?,
+                    is_recursive: r.get::<_, i32>(3)? != 0,
+                    watch_enabled: r.get::<_, i32>(4)? != 0,
+                    exclude_from_duplicate_alerts: r.get::<_, i32>(5)? != 0,
+                    last_scanned_at: r.get(6)?,
+                    status: if exists {
+                        r.get::<_, String>(7)?
+                    } else {
+                        "offline".to_string()
+                    },
+                    asset_count: r.get(8)?,
+                    cover_asset_id: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn remove_folder(&self, folder_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM library_folders WHERE id = ?1", params![folder_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn scan_folder(&self, folder_id: &str) -> Result<usize, String> {
+        let (root_path, is_recursive) = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT root_path, is_recursive FROM library_folders WHERE id = ?1",
+                params![folder_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0)),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let root = Path::new(&root_path);
+        if !root.exists() {
+            return Ok(0);
+        }
+
+        let walker = if is_recursive {
+            WalkDir::new(root)
+        } else {
+            WalkDir::new(root).max_depth(1)
+        };
+
+        let mut indexed = 0usize;
+        let mut seen_paths = HashSet::new();
+
+        for entry in walker.into_iter().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.to_string_lossy().contains(".photoapp_trash") {
+                continue;
+            }
+            let Some((media_type, mime_type)) = media::classify_media(path) else {
+                continue;
+            };
+
+            let path_str = path.to_string_lossy().to_string();
+            seen_paths.insert(path_str.clone());
+
+            if self.index_single_file(folder_id, path, media_type, mime_type, None)? {
+                indexed += 1;
+            }
+        }
+
+        // Remove deleted files that no longer exist on disk
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT id, file_path FROM assets WHERE folder_id = ?1 AND is_trashed = 0")
+                .map_err(|e| e.to_string())?;
+            let existing: Vec<(String, String)> = stmt
+                .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, fp) in existing {
+                if !seen_paths.contains(&fp) && !Path::new(&fp).exists() {
+                    let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+                }
+            }
+            let _ = conn.execute(
+                "UPDATE library_folders SET last_scanned_at = ?1, status = 'active' WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), folder_id],
+            );
+        }
+
+        self.recompute_burst_groups(2000, 30_000, 50)?;
+        Ok(indexed)
+    }
+
+    pub fn index_single_file(
+        &self,
+        folder_id: &str,
+        path: &Path,
+        media_type: &str,
+        mime_type: &str,
+        fallback_location: Option<(f64, f64, Option<String>)>,
+    ) -> Result<bool, String> {
+        let path_str = path.to_string_lossy().to_string();
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        let file_size = meta.len() as i64;
+        let file_modified_at: Option<String> = meta
+            .modified()
+            .ok()
+            .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+        let file_created_at: Option<String> = meta
+            .created()
+            .ok()
+            .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+
+        // Skip if already indexed with same size & modified timestamp
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let existing: Option<(i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT file_size_bytes, file_modified_at FROM assets WHERE file_path = ?1",
+                    params![path_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((sz, mtime)) = existing {
+                if sz == file_size && mtime == file_modified_at {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let sha256 = media::compute_sha256(path).unwrap_or_default();
+        let (exif_opt, captured_at, orientation) = if media_type != "video" {
+            media::parse_exif(path)
+        } else {
+            (None, None, 1)
+        };
+
+        // Strict F5 timestamp priority: EXIF Taken -> File Created -> File Modified
+        let (effective_date, effective_date_source) = if let Some(ref c) = captured_at {
+            (c.clone(), "exif")
+        } else if let Some(ref cr) = file_created_at {
+            (cr.clone(), "created")
+        } else if let Some(ref m) = file_modified_at {
+            (m.clone(), "modified")
+        } else {
+            (Utc::now().to_rfc3339(), "modified")
+        };
+
+        let (mut width, mut height) = (0i32, 0i32);
+        let mut phash: Option<String> = None;
+        let mut used_raw_fallback = false;
+
+        if media_type != "video" {
+            if let Ok((img, fallback)) = media::decode_image_with_raw_fallback(path, media_type) {
+                used_raw_fallback = fallback;
+                let oriented = media::apply_orientation(img, orientation);
+                width = oriented.width() as i32;
+                height = oriented.height() as i32;
+                phash = Some(media::compute_dhash(&oriented));
+            }
+        }
+
+        // Resolve GPS: EXIF takes precedence, otherwise optional import fallback location
+        let (loc_lat, loc_lon, loc_src, loc_place) = match (&exif_opt, fallback_location) {
+            (Some(ex), _) if ex.gps_lat.is_some() && ex.gps_lon.is_some() => (
+                ex.gps_lat,
+                ex.gps_lon,
+                Some("exif".to_string()),
+                None,
+            ),
+            (_, Some((lat, lon, place))) => {
+                (Some(lat), Some(lon), Some("user".to_string()), place)
+            }
+            _ => (None, None, None, None),
+        };
+
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO assets (
+                id, folder_id, file_path, file_name, mime_type, media_type, is_embedded_jpeg_fallback,
+                file_size_bytes, sha256_hash, perceptual_hash, width, height, orientation,
+                captured_at, file_created_at, file_modified_at, effective_date, effective_date_source,
+                location_lat, location_lon, location_source, location_place_name, imported_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+             ON CONFLICT(file_path) DO UPDATE SET
+                file_size_bytes = excluded.file_size_bytes,
+                sha256_hash = excluded.sha256_hash,
+                perceptual_hash = excluded.perceptual_hash,
+                width = excluded.width,
+                height = excluded.height,
+                file_modified_at = excluded.file_modified_at",
+            params![
+                id,
+                folder_id,
+                path_str,
+                file_name,
+                mime_type,
+                media_type,
+                used_raw_fallback as i32,
+                file_size,
+                sha256,
+                phash,
+                width,
+                height,
+                orientation,
+                captured_at,
+                file_created_at,
+                file_modified_at,
+                effective_date,
+                effective_date_source,
+                loc_lat,
+                loc_lon,
+                loc_src,
+                loc_place,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(ex) = exif_opt {
+            let actual_id: String = conn
+                .query_row(
+                    "SELECT id FROM assets WHERE file_path = ?1",
+                    params![path_str],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO asset_exif (
+                    asset_id, camera_make, camera_model, lens_model, focal_length_mm,
+                    aperture_f, shutter_speed, iso, gps_lat, gps_lon, color_space, icc_profile_name
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    actual_id,
+                    ex.camera_make,
+                    ex.camera_model,
+                    ex.lens_model,
+                    ex.focal_length_mm,
+                    ex.aperture_f,
+                    ex.shutter_speed,
+                    ex.iso,
+                    ex.gps_lat,
+                    ex.gps_lon,
+                    ex.color_space,
+                    ex.icc_profile_name
+                ],
+            );
+        }
+
+        Ok(true)
+    }
+
+    /// Logical parent folder treats sibling RAW/ and JPEG/ subfolders under the same date/album directory as one scope (F4, F13).
+    fn logical_parent_scope(file_path: &str) -> String {
+        let p = Path::new(file_path);
+        let Some(parent) = p.parent() else {
+            return String::new();
+        };
+        if let Some(name) = parent.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower == "raw" || lower == "jpeg" || lower == "jpg" {
+                if let Some(grand) = parent.parent() {
+                    return grand.to_string_lossy().to_string();
+                }
+            }
+        }
+        parent.to_string_lossy().to_string()
+    }
+
+    /// F13 Continuous Shutter Detection with sibling RAW/JPEG awareness & runaway-chain cap.
+    pub fn recompute_burst_groups(
+        &self,
+        threshold_ms: i64,
+        max_duration_ms: i64,
+        max_frames: usize,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("UPDATE assets SET burst_group_id = NULL", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM burst_groups", [])
+            .map_err(|e| e.to_string())?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.file_path, COALESCE(a.effective_date_override, a.effective_date) AS ts,
+                        COALESCE(e.camera_model, '') AS cam, a.quality_tier
+                 FROM assets a
+                 LEFT JOIN asset_exif e ON e.asset_id = a.id
+                 WHERE a.is_trashed = 0 AND a.media_type != 'video'
+                 ORDER BY ts ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        struct RowItem {
+            id: String,
+            scope: String,
+            ts_ms: i64,
+            ts_str: String,
+            cam: String,
+            quality: String,
+        }
+
+        let mut by_scope: HashMap<(String, String), Vec<RowItem>> = HashMap::new();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for row in rows.flatten() {
+            let (id, fp, ts_str, cam, quality) = row;
+            let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str) else {
+                continue;
+            };
+            let scope = Self::logical_parent_scope(&fp);
+            by_scope
+                .entry((scope.clone(), cam.clone()))
+                .or_default()
+                .push(RowItem {
+                    id,
+                    scope,
+                    ts_ms: dt.timestamp_millis(),
+                    ts_str,
+                    cam,
+                    quality,
+                });
+        }
+
+        for ((scope, cam), items) in by_scope {
+            let mut cluster: Vec<(String, String, String)> = Vec::new();
+            let mut first_ms = 0i64;
+            let mut last_ms = 0i64;
+
+            for item in &items {
+                let can_join = if cluster.is_empty() {
+                    true
+                } else {
+                    (item.ts_ms - last_ms) <= threshold_ms
+                        && (item.ts_ms - first_ms) <= max_duration_ms
+                        && cluster.len() < max_frames
+                };
+
+                if can_join {
+                    if cluster.is_empty() {
+                        first_ms = item.ts_ms;
+                    }
+                    last_ms = item.ts_ms;
+                    cluster.push((item.id.clone(), item.ts_str.clone(), item.quality.clone()));
+                } else {
+                    if cluster.len() >= 2 {
+                        Self::save_burst_cluster(&conn, &scope, &cam, threshold_ms, &cluster)?;
+                    }
+                    cluster.clear();
+                    first_ms = item.ts_ms;
+                    last_ms = item.ts_ms;
+                    cluster.push((item.id.clone(), item.ts_str.clone(), item.quality.clone()));
+                }
+            }
+            if cluster.len() >= 2 {
+                Self::save_burst_cluster(&conn, &scope, &cam, threshold_ms, &cluster)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn save_burst_cluster(
+        conn: &Connection,
+        scope: &str,
+        cam: &str,
+        threshold_ms: i64,
+        cluster: &[(String, String, String)],
+    ) -> Result<(), String> {
+        let group_id = Uuid::new_v4().to_string();
+        let cover_id = cluster
+            .iter()
+            .find(|(_, _, q)| q == "hi")
+            .or_else(|| cluster.first())
+            .map(|(id, _, _)| id.clone())
+            .unwrap_or_default();
+        let started_at = cluster.first().map(|(_, t, _)| t.clone()).unwrap_or_default();
+        let ended_at = cluster.last().map(|(_, t, _)| t.clone()).unwrap_or_default();
+
+        conn.execute(
+            "INSERT INTO burst_groups (id, logical_parent_path, camera_model, cover_asset_id, started_at, ended_at, threshold_ms, asset_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                group_id,
+                scope,
+                cam,
+                cover_id,
+                started_at,
+                ended_at,
+                threshold_ms,
+                cluster.len() as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        for (asset_id, _, _) in cluster {
+            conn.execute(
+                "UPDATE assets SET burst_group_id = ?1 WHERE id = ?2",
+                params![group_id, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn query_assets(&self, q: &AssetQueryParams) -> Result<Vec<Asset>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let trashed_flag = if q.include_trashed.unwrap_or(false) { 1 } else { 0 };
+        let date_group_desc = q.date_group_order.as_deref().unwrap_or("desc") != "asc";
+        let intra_day_asc = q.intra_day_order.as_deref().unwrap_or("asc") != "desc";
+
+        let group_dir = if date_group_desc { "DESC" } else { "ASC" };
+        let day_dir = if intra_day_asc { "ASC" } else { "DESC" };
+
+        let sql = format!(
+            "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
+                    (SELECT bg.asset_count FROM burst_groups bg WHERE bg.id = a.burst_group_id) AS burst_count,
+                    a.derived_from_asset_id, a.file_path, a.file_name, a.mime_type, a.media_type,
+                    a.is_embedded_jpeg_fallback, a.duration_ms, a.file_size_bytes, a.sha256_hash,
+                    a.perceptual_hash, a.quality_tier, a.quality_source, a.width, a.height, a.orientation,
+                    a.captured_at, a.file_created_at, a.file_modified_at,
+                    COALESCE(a.effective_date_override, a.effective_date) AS eff_date,
+                    a.effective_date_override, a.effective_date_source,
+                    a.location_lat, a.location_lon, a.location_source, a.location_place_name,
+                    a.is_favorite, a.rating, a.flag, a.color_label,
+                    a.is_trashed, a.trashed_from_path, a.trashed_at,
+                    e.camera_make, e.camera_model, e.lens_model, e.focal_length_mm,
+                    e.aperture_f, e.shutter_speed, e.iso, e.gps_lat, e.gps_lon, e.color_space, e.icc_profile_name,
+                    ed.edit_json,
+                    ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason
+             FROM assets a
+             LEFT JOIN asset_exif e ON e.asset_id = a.id
+             LEFT JOIN asset_edits ed ON ed.asset_id = a.id
+             LEFT JOIN asset_ai_analysis ai ON ai.asset_id = a.id
+             WHERE a.is_trashed = ?1
+             ORDER BY substr(eff_date, 1, 10) {group_dir}, eff_date {day_dir}
+             LIMIT ?2 OFFSET ?3"
+        );
+
+        let limit = q.limit.unwrap_or(5000);
+        let offset = q.offset.unwrap_or(0);
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![trashed_flag, limit, offset], |r| {
+                let edit_json: Option<String> = r.get(49)?;
+                let edit = edit_json.and_then(|s| serde_json::from_str::<AssetEdit>(&s).ok());
+                let kw_json: Option<String> = r.get(52)?;
+                let ai_keywords = kw_json
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                    .unwrap_or_default();
+
+                let cam_model: Option<String> = r.get(39)?;
+                let exif = if cam_model.is_some() || r.get::<_, Option<String>>(40)?.is_some() {
+                    Some(AssetExif {
+                        camera_make: r.get(38)?,
+                        camera_model: cam_model,
+                        lens_model: r.get(40)?,
+                        focal_length_mm: r.get(41)?,
+                        aperture_f: r.get(42)?,
+                        shutter_speed: r.get(43)?,
+                        iso: r.get(44)?,
+                        gps_lat: r.get(45)?,
+                        gps_lon: r.get(46)?,
+                        color_space: r.get(47)?,
+                        icc_profile_name: r.get(48)?,
+                    })
+                } else {
+                    None
+                };
+
+                Ok(Asset {
+                    id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    stack_id: r.get(2)?,
+                    paired_raw_path: r.get(3)?,
+                    burst_group_id: r.get(4)?,
+                    burst_count: r.get(5)?,
+                    derived_from_asset_id: r.get(6)?,
+                    file_path: r.get(7)?,
+                    file_name: r.get(8)?,
+                    mime_type: r.get(9)?,
+                    media_type: r.get(10)?,
+                    is_embedded_jpeg_fallback: r.get::<_, i32>(11)? != 0,
+                    duration_ms: r.get(12)?,
+                    file_size_bytes: r.get(13)?,
+                    sha256_hash: r.get(14)?,
+                    perceptual_hash: r.get(15)?,
+                    quality_tier: r.get(16)?,
+                    quality_source: r.get(17)?,
+                    width: r.get(18)?,
+                    height: r.get(19)?,
+                    orientation: r.get(20)?,
+                    captured_at: r.get(21)?,
+                    file_created_at: r.get(22)?,
+                    file_modified_at: r.get(23)?,
+                    effective_date: r.get(24)?,
+                    effective_date_override: r.get(25)?,
+                    effective_date_source: r.get(26)?,
+                    location_lat: r.get(27)?,
+                    location_lon: r.get(28)?,
+                    location_source: r.get(29)?,
+                    location_place_name: r.get(30)?,
+                    is_favorite: r.get::<_, i32>(31)? != 0,
+                    rating: r.get(32)?,
+                    flag: r.get(33)?,
+                    color_label: r.get(34)?,
+                    is_trashed: r.get::<_, i32>(35)? != 0,
+                    trashed_from_path: r.get(36)?,
+                    trashed_at: r.get(37)?,
+                    duplicate_count: 0,
+                    backup_status: None,
+                    exif,
+                    edit,
+                    ai_subject: r.get(50)?,
+                    ai_caption: r.get(51)?,
+                    ai_keywords,
+                    ai_focus_reason: r.get(53)?,
+                    people_names: vec![],
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut results: Vec<Asset> = rows.filter_map(|r| r.ok()).collect();
+
+        // Apply optional in-memory filters cleanly
+        if let Some(ref fid) = q.folder_id {
+            results.retain(|a| &a.folder_id == fid);
+        }
+        if let Some(ref sub) = q.subfolder_path {
+            let norm = sub.to_ascii_lowercase();
+            results.retain(|a| a.file_path.to_ascii_lowercase().starts_with(&norm));
+        }
+        if let Some(ref qt) = q.quality_tier {
+            results.retain(|a| &a.quality_tier == qt);
+        }
+        if q.favorite_only.unwrap_or(false) {
+            results.retain(|a| a.is_favorite);
+        }
+        if let Some(min_r) = q.min_rating {
+            results.retain(|a| a.rating >= min_r);
+        }
+        if let Some(ref fl) = q.flag {
+            results.retain(|a| &a.flag == fl);
+        }
+        if let Some(ref mt) = q.media_type {
+            results.retain(|a| &a.media_type == mt);
+        }
+        if let Some(ref sq) = q.search_query {
+            let needle = sq.trim().to_ascii_lowercase();
+            if !needle.is_empty() {
+                results.retain(|a| {
+                    a.file_name.to_ascii_lowercase().contains(&needle)
+                        || a.location_place_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || a.ai_subject
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || a.ai_caption
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || a.ai_keywords
+                            .iter()
+                            .any(|k| k.to_ascii_lowercase().contains(&needle))
+                        || a.exif
+                            .as_ref()
+                            .and_then(|e| e.camera_model.as_deref())
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || a.exif
+                            .as_ref()
+                            .and_then(|e| e.lens_model.as_deref())
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub fn get_cache_size_bytes(&self) -> i64 {
+        WalkDir::new(&self.cache_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len() as i64)
+            .sum()
+    }
+
+    /// Enforce derivative cache LRU quota (F23), evicting oldest large previews first.
+    pub fn enforce_cache_quota(&self, max_bytes: i64) -> Result<i64, String> {
+        let mut current = self.get_cache_size_bytes();
+        if current <= max_bytes {
+            return Ok(current);
+        }
+        let preview_dir = self.cache_dir.join("preview");
+        let mut files: Vec<(PathBuf, std::time::SystemTime, i64)> = WalkDir::new(&preview_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let t = meta.accessed().or_else(|_| meta.modified()).ok()?;
+                Some((e.into_path(), t, meta.len() as i64))
+            })
+            .collect();
+        files.sort_by_key(|f| f.1);
+        for (path, _, sz) in files {
+            if current <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                current -= sz;
+            }
+        }
+        Ok(current)
+    }
+
+    pub fn export_catalog_backup(&self, dest_path: &Path) -> Result<String, String> {
+        let _guard = self.conn.lock().map_err(|e| e.to_string())?;
+        fs::copy(&self.db_path, dest_path).map_err(|e| e.to_string())?;
+        Ok(dest_path.to_string_lossy().to_string())
+    }
+}
