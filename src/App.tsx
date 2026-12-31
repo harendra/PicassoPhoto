@@ -55,6 +55,7 @@ import {
   formatBytes,
   formatDuration,
   getAssetMediaUrl,
+  getAssetMediaUrlById,
   isTauriRuntime,
   pickNativeFolder,
   pickNativeSaveFile,
@@ -1110,13 +1111,13 @@ export default function App() {
 
       {/* Classic Google Picasa-Style Live Indexing Animation Card */}
       {scanProgress && (
-        <div className="fixed bottom-14 right-4 z-[65] w-80 rounded-2xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl overflow-hidden">
+        <div className="fixed bottom-14 right-4 z-[65] w-84 rounded-2xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl overflow-hidden">
           <div className="p-3 flex items-center gap-3">
             <div className="w-16 h-12 rounded-lg overflow-hidden bg-black/50 border border-[var(--border-subtle)] shrink-0 flex items-center justify-center">
               {scanProgress.lastAssetId ? (
                 <img
                   key={scanProgress.lastAssetId}
-                  src={`media://localhost/asset/${encodeURIComponent(scanProgress.lastAssetId)}?variant=thumb`}
+                  src={getAssetMediaUrlById(scanProgress.lastAssetId, "thumb")}
                   alt=""
                   className="w-full h-full object-cover animate-picasa-flip"
                 />
@@ -1128,7 +1129,11 @@ export default function App() {
               <div className="flex items-center justify-between gap-2 text-xs font-semibold">
                 <span className="truncate flex items-center gap-1.5">
                   {!scanProgress.done && <RefreshCw className="w-3 h-3 text-blue-400 animate-spin shrink-0" />}
-                  {scanProgress.done ? `Indexed ${scanProgress.folderName}` : `Indexing ${scanProgress.folderName}...`}
+                  {scanProgress.cancelled
+                    ? `Cancelled ${scanProgress.folderName}`
+                    : scanProgress.done
+                    ? `Indexed ${scanProgress.folderName}`
+                    : `Indexing ${scanProgress.folderName}...`}
                 </span>
                 <span className="text-[10px] font-mono text-blue-300 shrink-0">
                   {scanProgress.scannedCount}/{scanProgress.totalDiscovered}
@@ -1136,7 +1141,11 @@ export default function App() {
               </div>
               <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-indigo-400 transition-all duration-150"
+                  className={`h-full transition-all duration-150 ${
+                    scanProgress.cancelled
+                      ? "bg-amber-500"
+                      : "bg-gradient-to-r from-blue-500 to-indigo-400"
+                  }`}
                   style={{
                     width: `${
                       scanProgress.totalDiscovered > 0
@@ -1148,10 +1157,25 @@ export default function App() {
                   }}
                 />
               </div>
-              <div className="text-[10px] text-[var(--text-muted)] truncate">
-                {scanProgress.done
-                  ? "Library up to date · Live watcher active"
-                  : scanProgress.currentFile || "Scanning folders..."}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-[var(--text-muted)] truncate">
+                  {scanProgress.cancelled
+                    ? "Stopped — indexed photos kept"
+                    : scanProgress.done
+                    ? "Library up to date · Live watcher active"
+                    : scanProgress.currentFile || "Scanning folders..."}
+                </span>
+                {!scanProgress.done && (
+                  <button
+                    onClick={() => {
+                      desktopApi.cancelScan(scanProgress.folderId);
+                      notify(`Cancelling scan of ${scanProgress.folderName}...`);
+                    }}
+                    className="shrink-0 px-2 py-0.5 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 text-[10px] font-semibold border border-rose-500/30 transition"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
             </div>
           </div>

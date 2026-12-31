@@ -332,4 +332,5 @@ pub struct ScanProgressEvent {
     pub current_file: String,
     pub last_asset_id: Option<String>,
     pub done: bool,
+    pub cancelled: bool,
 }

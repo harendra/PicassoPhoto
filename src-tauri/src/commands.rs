@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -17,6 +20,7 @@ use walkdir::WalkDir;
 pub struct AppState {
     pub db: Arc<Database>,
     pub watcher: Arc<LibraryWatcher>,
+    pub scan_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 #[tauri::command]
@@ -50,11 +54,16 @@ pub fn folders_add(
         );
     }
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.scan_cancellations.lock() {
+        map.insert(folder.id.clone(), Arc::clone(&cancel_flag));
+    }
+
     let db = Arc::clone(&state.db);
     let fid = folder.id.clone();
     let app_bg = app.clone();
     std::thread::spawn(move || {
-        let _ = db.scan_folder_with_progress(&fid, |progress| {
+        let _ = db.scan_folder_with_progress(&fid, cancel_flag, |progress| {
             let _ = app_bg.emit("library://scan-progress", progress);
         });
     });
@@ -64,6 +73,11 @@ pub fn folders_add(
 
 #[tauri::command]
 pub fn folders_remove(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
+    if let Ok(map) = state.scan_cancellations.lock() {
+        if let Some(flag) = map.get(&folder_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
     state.watcher.unwatch_folder(&folder_id);
     state.db.remove_folder(&folder_id)
 }
@@ -74,13 +88,27 @@ pub fn folders_rescan(
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<usize, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.scan_cancellations.lock() {
+        map.insert(folder_id.clone(), Arc::clone(&cancel_flag));
+    }
     let db = Arc::clone(&state.db);
     std::thread::spawn(move || {
-        let _ = db.scan_folder_with_progress(&folder_id, |progress| {
+        let _ = db.scan_folder_with_progress(&folder_id, cancel_flag, |progress| {
             let _ = app.emit("library://scan-progress", progress);
         });
     });
     Ok(0)
+}
+
+#[tauri::command]
+pub fn folders_cancel_scan(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
+    if let Ok(map) = state.scan_cancellations.lock() {
+        if let Some(flag) = map.get(&folder_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

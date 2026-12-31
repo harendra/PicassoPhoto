@@ -5,7 +5,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -352,13 +355,15 @@ impl Database {
     }
 
     pub fn scan_folder(&self, folder_id: &str) -> Result<usize, String> {
-        self.scan_folder_with_progress(folder_id, |_| {})
+        let never_cancel = Arc::new(AtomicBool::new(false));
+        self.scan_folder_with_progress(folder_id, never_cancel, |_| {})
     }
 
-    /// Background-friendly recursive scan that streams Picasa-like progress callbacks as each photo is indexed.
+    /// Background-friendly recursive scan that streams Picasa-like progress callbacks and supports instant cancellation.
     pub fn scan_folder_with_progress<F>(
         &self,
         folder_id: &str,
+        cancel_flag: Arc<AtomicBool>,
         mut on_progress: F,
     ) -> Result<usize, String>
     where
@@ -398,6 +403,9 @@ impl Database {
         // Fast discovery pass so we can report accurate total_discovered for the progress bar
         let mut discovered: Vec<(PathBuf, &'static str, &'static str)> = Vec::new();
         for entry in walker.into_iter().filter_map(|e| e.ok()) {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -411,6 +419,26 @@ impl Database {
         }
 
         let total_discovered = discovered.len();
+        if cancel_flag.load(Ordering::Relaxed) {
+            if let Ok(conn) = self.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE library_folders SET status = 'active' WHERE id = ?1",
+                    params![folder_id],
+                );
+            }
+            on_progress(ScanProgressEvent {
+                folder_id: folder_id.to_string(),
+                folder_name,
+                scanned_count: 0,
+                total_discovered,
+                current_file: "Scan cancelled".to_string(),
+                last_asset_id: None,
+                done: true,
+                cancelled: true,
+            });
+            return Ok(0);
+        }
+
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
             folder_name: folder_name.clone(),
@@ -419,14 +447,21 @@ impl Database {
             current_file: "Discovering photos...".to_string(),
             last_asset_id: None,
             done: false,
+            cancelled: false,
         });
 
         let mut indexed = 0usize;
+        let mut scanned_count = 0usize;
         let mut seen_paths = HashSet::with_capacity(total_discovered);
         let mut last_emit = std::time::Instant::now();
         let mut last_asset_id: Option<String> = None;
+        let mut was_cancelled = false;
 
         for (idx, (path, media_type, mime_type)) in discovered.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
             let path_str = path.to_string_lossy().to_string();
             let file_name = path
                 .file_name()
@@ -442,7 +477,7 @@ impl Database {
                 last_asset_id = Some(asset_id);
             }
 
-            let scanned_count = idx + 1;
+            scanned_count = idx + 1;
             // Emit smoothly (~8-10 times/sec, and always on first few photos) for Picasa-like flipbook animation
             if scanned_count <= 5
                 || scanned_count == total_discovered
@@ -457,24 +492,27 @@ impl Database {
                     current_file: file_name,
                     last_asset_id: last_asset_id.clone(),
                     done: false,
+                    cancelled: false,
                 });
             }
         }
 
-        // Remove deleted files that no longer exist on disk
+        // Remove deleted files only if full scan completed (don't prune on cancel)
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare("SELECT id, file_path FROM assets WHERE folder_id = ?1 AND is_trashed = 0")
-                .map_err(|e| e.to_string())?;
-            let existing: Vec<(String, String)> = stmt
-                .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| e.to_string())?
-                .filter_map(|r| r.ok())
-                .collect();
-            for (id, fp) in existing {
-                if !seen_paths.contains(&fp) && !Path::new(&fp).exists() {
-                    let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+            if !was_cancelled {
+                let mut stmt = conn
+                    .prepare("SELECT id, file_path FROM assets WHERE folder_id = ?1 AND is_trashed = 0")
+                    .map_err(|e| e.to_string())?;
+                let existing: Vec<(String, String)> = stmt
+                    .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                for (id, fp) in existing {
+                    if !seen_paths.contains(&fp) && !Path::new(&fp).exists() {
+                        let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+                    }
                 }
             }
             let _ = conn.execute(
@@ -483,16 +521,21 @@ impl Database {
             );
         }
 
-        self.recompute_burst_groups(2000, 30_000, 50)?;
+        let _ = self.recompute_burst_groups(2000, 30_000, 50);
 
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
             folder_name,
-            scanned_count: total_discovered,
+            scanned_count,
             total_discovered,
-            current_file: String::new(),
+            current_file: if was_cancelled {
+                "Scan cancelled".to_string()
+            } else {
+                String::new()
+            },
             last_asset_id,
             done: true,
+            cancelled: was_cancelled,
         });
 
         Ok(indexed)

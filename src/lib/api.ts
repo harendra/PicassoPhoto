@@ -4,10 +4,23 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Resolve the zero-copy media:// URL in native Tauri mode, or SVG preview in browser mode. */
+export function isWindowsWebView(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}
+
+/** Resolve zero-copy local media URL (http://media.localhost on Windows WebView2, media://localhost on macOS/Linux). */
+export function getAssetMediaUrlById(assetId: string, variant: "thumb" | "preview" | "original" = "thumb"): string {
+  const encoded = encodeURIComponent(assetId);
+  if (isWindowsWebView()) {
+    return `http://media.localhost/asset/${encoded}?variant=${variant}`;
+  }
+  return `media://localhost/asset/${encoded}?variant=${variant}`;
+}
+
+/** Resolve the zero-copy media URL in native Tauri mode, or SVG preview in browser mode. */
 export function getAssetMediaUrl(asset: Asset, variant: "thumb" | "preview" | "original" = "thumb"): string {
   if (isTauriRuntime()) {
-    return `media://localhost/asset/${encodeURIComponent(asset.id)}?variant=${variant}`;
+    return getAssetMediaUrlById(asset.id, variant);
   }
   return asset.previewUrl || "";
 }
@@ -42,6 +55,7 @@ export interface ScanProgressEvent {
   currentFile: string;
   lastAssetId?: string | null;
   done: boolean;
+  cancelled?: boolean;
 }
 
 export async function subscribeFsDeltas(onDelta: () => void): Promise<() => void> {
@@ -88,6 +102,11 @@ export const desktopApi = {
   async rescanFolder(folderId: string): Promise<number> {
     if (!isTauriRuntime()) return 0;
     return tauriInvoke<number>("folders_rescan", { folderId });
+  },
+
+  async cancelScan(folderId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("folders_cancel_scan", { folderId });
   },
 
   async queryAssets(includeTrashed = false): Promise<Asset[] | null> {
