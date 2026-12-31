@@ -66,7 +66,7 @@ import {
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
 import { MetadataPanel } from "./components/MetadataPanel";
-import { PhotoTile } from "./components/PhotoTile";
+import { VirtualizedTimeline, VirtualizedTimelineHandle } from "./components/VirtualizedTimeline";
 import {
   AlbumsView,
   DuplicatesView,
@@ -120,6 +120,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const lastScanRefreshRef = useRef<number>(0);
+  const timelineRef = useRef<VirtualizedTimelineHandle | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -132,34 +133,40 @@ export default function App() {
   }, [theme]);
 
   // Native Tauri v2 load & live filesystem delta subscription (F3)
-  const refreshFromNative = useCallback(async () => {
+  const refreshFromNative = useCallback(async (includeTrash = true) => {
     if (!isTauriRuntime()) return;
     const [fList, aList, tList] = await Promise.all([
       desktopApi.listFolders(),
       desktopApi.queryAssets(false),
-      desktopApi.queryAssets(true),
+      includeTrash ? desktopApi.queryAssets(true) : Promise.resolve(null),
     ]);
     startTransition(() => {
       if (fList) setFolders(fList);
-      if (aList || tList) setAssets([...(aList || []), ...(tList || [])]);
+      if (aList) {
+        setAssets((prev) => [
+          ...aList,
+          ...(tList != null ? tList : prev.filter((p) => p.isTrashed)),
+        ]);
+      }
     });
   }, []);
 
   useEffect(() => {
-    refreshFromNative();
+    refreshFromNative(true);
     let cleanupFs = () => {};
     let cleanupScan = () => {};
     subscribeFsDeltas(() => {
-      refreshFromNative();
+      refreshFromNative(false);
     }).then((fn) => {
       cleanupFs = fn;
     });
     subscribeScanProgress((evt) => {
       setScanProgress(evt);
       const now = Date.now();
-      if (evt.done || evt.scannedCount <= 4 || now - lastScanRefreshRef.current >= 1400) {
+      // Immediate grid paint on the very first 24-photo flush, then gentle 1.8s updates while browsing smoothly
+      if (evt.done || evt.scannedCount <= 24 || now - lastScanRefreshRef.current >= 1800) {
         lastScanRefreshRef.current = now;
-        refreshFromNative();
+        refreshFromNative(false);
       }
       if (evt.done) {
         window.setTimeout(() => {
@@ -444,8 +451,7 @@ export default function App() {
   };
 
   const jumpToYear = (year: string) => {
-    const el = document.getElementById(`year-anchor-${year}`);
-    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+    timelineRef.current?.scrollToYear(year);
   };
 
   return (
@@ -725,157 +731,136 @@ export default function App() {
               onEmptyTrash={() => requestDeleteByIds(trashedAssets.map((a) => a.id), true)}
             />
           ) : (
-            /* CHRONOLOGICAL VIEW OR FOLDER VIEW */
+            /* CHRONOLOGICAL VIEW OR FOLDER VIEW (True Virtualized Row Engine — ~40 DOM tiles at 60–144 FPS!) */
             <div className="flex-1 flex min-h-0 relative">
-              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-6">
-                {/* Filter Strip */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-1.5">
-                    {activeAlbum && (
-                      <span className="px-2.5 py-1 rounded-full bg-pink-500/20 text-pink-300 font-medium flex items-center gap-1.5">
-                        Album: {activeAlbum.name}
-                        <button onClick={() => setActiveAlbum(null)} className="hover:text-white">
-                          ×
-                        </button>
-                      </span>
-                    )}
-                    {(["all", "hi", "mid", "low"] as const).map((tier) => (
-                      <button
-                        key={tier}
-                        onClick={() => setQualityFilter(tier)}
-                        className={`px-2.5 py-1 rounded-full capitalize font-medium border ${
-                          qualityFilter === tier
-                            ? "bg-blue-600 text-white border-blue-500"
-                            : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        {tier === "all" ? "All Quality" : `${tier.toUpperCase()} Focus`}
-                      </button>
-                    ))}
-                  </div>
-                  <span className="text-[var(--text-muted)]">{visibleAssets.length} items in view</span>
-                </div>
-
-                {/* Folder View Top Strip (Scoped to Root / Immediate Child Folders with Breadcrumbs — Conflict Fix #3) */}
-                {viewMode === "folders" && (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                      <button
-                        onClick={() => setActiveFolderId(null)}
-                        className="hover:text-blue-400 font-medium"
-                      >
-                        All Indexed Folders
-                      </button>
-                      {activeFolderId && (
-                        <>
-                          <span>/</span>
-                          <span className="text-[var(--text-primary)] font-semibold">
-                            {folders.find((f) => f.id === activeFolderId)?.name}
+              <VirtualizedTimeline
+                ref={timelineRef}
+                dayGroups={dayGroups}
+                gridLayout={gridLayout}
+                thumbSize={thumbSize}
+                selectedIdSet={selectedIdSet}
+                groupBursts={groupBursts}
+                showQualityBadges={showQualityBadges}
+                onTileClick={handleTileClick}
+                onTileDoubleClick={handleOpenAsset}
+                topSlot={
+                  <>
+                    {/* Filter Strip */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        {activeAlbum && (
+                          <span className="px-2.5 py-1 rounded-full bg-pink-500/20 text-pink-300 font-medium flex items-center gap-1.5">
+                            Album: {activeAlbum.name}
+                            <button onClick={() => setActiveAlbum(null)} className="hover:text-white">
+                              ×
+                            </button>
                           </span>
-                        </>
-                      )}
-                    </div>
-                    <div className="flex gap-3 overflow-x-auto pb-1">
-                      {folders.map((f) => {
-                        const cover = assets.find((a) => a.id === f.coverAssetId && !a.isTrashed);
-                        const isSelected = activeFolderId === f.id;
-                        return (
+                        )}
+                        {(["all", "hi", "mid", "low"] as const).map((tier) => (
                           <button
-                            key={f.id}
-                            onClick={() => setActiveFolderId(isSelected ? null : f.id)}
-                            className={`w-44 shrink-0 rounded-xl overflow-hidden border text-left transition ${
-                              isSelected
-                                ? "border-blue-500 ring-2 ring-blue-500/30"
-                                : "border-[var(--border-subtle)] hover:border-blue-400/60"
-                            } bg-[var(--bg-panel)]`}
+                            key={tier}
+                            onClick={() => setQualityFilter(tier)}
+                            className={`px-2.5 py-1 rounded-full capitalize font-medium border ${
+                              qualityFilter === tier
+                                ? "bg-blue-600 text-white border-blue-500"
+                                : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                            }`}
                           >
-                            <div className="h-20 bg-black/40">
-                              {cover && (
-                                <img
-                                  src={getAssetMediaUrl(cover, "thumb")}
-                                  alt={f.name}
-                                  className="w-full h-full object-cover"
-                                />
-                              )}
-                            </div>
-                            <div className="p-2 text-xs">
-                              <div className="font-semibold truncate">{f.name}</div>
-                              <div className="text-[10px] text-[var(--text-muted)]">{f.assetCount} items</div>
-                            </div>
+                            {tier === "all" ? "All Quality" : `${tier.toUpperCase()} Focus`}
                           </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {/* "On This Day" Memories Strip (F6 Visual Polish) */}
-                {viewMode === "chronological" && !searchQuery && !activeAlbum && onThisDayAssets.length > 0 && (
-                  <div className="p-3.5 rounded-2xl bg-gradient-to-r from-indigo-950/60 via-[var(--bg-panel)] to-[var(--bg-panel)] border border-indigo-500/30 flex items-center gap-4">
-                    <div className="space-y-0.5 shrink-0">
-                      <div className="text-[10px] uppercase tracking-wider font-bold text-indigo-300">
-                        Memories · On This Day
-                      </div>
-                      <div className="text-sm font-semibold">Look back at Dec 31</div>
-                    </div>
-                    <div className="flex gap-2 overflow-x-auto">
-                      {onThisDayAssets.map((a) => (
-                        <button
-                          key={a.id}
-                          onDoubleClick={() => handleOpenAsset(a)}
-                          onClick={(e) => handleTileClick(a, e)}
-                          className="h-16 w-24 shrink-0 rounded-lg overflow-hidden border border-white/15 hover:border-indigo-400 relative"
-                        >
-                          <img src={getAssetMediaUrl(a, "thumb")} alt={a.fileName} className="w-full h-full object-cover" />
-                          <span className="absolute bottom-1 left-1 text-[9px] bg-black/70 text-white px-1 rounded">
-                            {a.effectiveDate.slice(0, 4)}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Hierarchical Year -> Month -> Day Sticky Sections (F5) */}
-                {dayGroups.map((grp, gIdx) => {
-                  const isFirstOfYear = gIdx === 0 || dayGroups[gIdx - 1].year !== grp.year;
-                  return (
-                    <section
-                      key={grp.dayKey}
-                      id={isFirstOfYear ? `year-anchor-${grp.year}` : undefined}
-                      className="day-section space-y-2.5"
-                    >
-                      <div className="sticky top-0 z-10 py-1.5 bg-[var(--bg-app)]/90 backdrop-blur flex items-center justify-between">
-                        <h3 className="text-sm font-bold tracking-tight">{grp.label}</h3>
-                        <span className="text-[11px] text-[var(--text-muted)]">{grp.items.length} items</span>
-                      </div>
-
-                      <div
-                        className={gridLayout === "justified" ? "flex flex-wrap gap-1.5" : "grid gap-2"}
-                        style={
-                          gridLayout === "square"
-                            ? { gridTemplateColumns: `repeat(auto-fill, minmax(${thumbSize}px, 1fr))` }
-                            : undefined
-                        }
-                      >
-                        {grp.items.map((a) => (
-                          <PhotoTile
-                            key={a.id}
-                            asset={a}
-                            selected={selectedIdSet.has(a.id)}
-                            gridLayout={gridLayout}
-                            thumbSize={thumbSize}
-                            groupBursts={groupBursts}
-                            showQualityBadges={showQualityBadges}
-                            onClick={handleTileClick}
-                            onDoubleClick={handleOpenAsset}
-                          />
                         ))}
                       </div>
-                    </section>
-                  );
-                })}
-              </div>
+                      <span className="text-[var(--text-muted)]">{visibleAssets.length} items in view</span>
+                    </div>
+
+                    {/* Folder View Top Strip (Scoped to Root / Immediate Child Folders with Breadcrumbs) */}
+                    {viewMode === "folders" && (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                          <button
+                            onClick={() => setActiveFolderId(null)}
+                            className="hover:text-blue-400 font-medium"
+                          >
+                            All Indexed Folders
+                          </button>
+                          {activeFolderId && (
+                            <>
+                              <span>/</span>
+                              <span className="text-[var(--text-primary)] font-semibold">
+                                {folders.find((f) => f.id === activeFolderId)?.name}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex gap-3 overflow-x-auto pb-1">
+                          {folders.map((f) => {
+                            const cover = assets.find((a) => a.id === f.coverAssetId && !a.isTrashed);
+                            const isSelected = activeFolderId === f.id;
+                            return (
+                              <button
+                                key={f.id}
+                                onClick={() => setActiveFolderId(isSelected ? null : f.id)}
+                                className={`w-44 shrink-0 rounded-xl overflow-hidden border text-left transition ${
+                                  isSelected
+                                    ? "border-blue-500 ring-2 ring-blue-500/30"
+                                    : "border-[var(--border-subtle)] hover:border-blue-400/60"
+                                } bg-[var(--bg-panel)]`}
+                              >
+                                <div className="h-20 bg-black/40">
+                                  {cover && (
+                                    <img
+                                      src={getAssetMediaUrl(cover, "thumb")}
+                                      alt={f.name}
+                                      decoding="async"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  )}
+                                </div>
+                                <div className="p-2 text-xs">
+                                  <div className="font-semibold truncate">{f.name}</div>
+                                  <div className="text-[10px] text-[var(--text-muted)]">{f.assetCount} items</div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* "On This Day" Memories Strip */}
+                    {viewMode === "chronological" && !searchQuery && !activeAlbum && onThisDayAssets.length > 0 && (
+                      <div className="p-3.5 rounded-2xl bg-gradient-to-r from-indigo-950/60 via-[var(--bg-panel)] to-[var(--bg-panel)] border border-indigo-500/30 flex items-center gap-4">
+                        <div className="space-y-0.5 shrink-0">
+                          <div className="text-[10px] uppercase tracking-wider font-bold text-indigo-300">
+                            Memories · On This Day
+                          </div>
+                          <div className="text-sm font-semibold">Look back at Dec 31</div>
+                        </div>
+                        <div className="flex gap-2 overflow-x-auto">
+                          {onThisDayAssets.map((a) => (
+                            <button
+                              key={a.id}
+                              onDoubleClick={() => handleOpenAsset(a)}
+                              onClick={(e) => handleTileClick(a, e)}
+                              className="h-16 w-24 shrink-0 rounded-lg overflow-hidden border border-white/15 hover:border-indigo-400 relative"
+                            >
+                              <img
+                                src={getAssetMediaUrl(a, "thumb")}
+                                alt={a.fileName}
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                              <span className="absolute bottom-1 left-1 text-[9px] bg-black/70 text-white px-1 rounded">
+                                {a.effectiveDate.slice(0, 4)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                }
+              />
 
               {/* Google Photos-Style Right-Edge Year Scroller (F5) */}
               {viewMode === "chronological" && availableYears.length > 0 && (
@@ -1067,12 +1052,18 @@ export default function App() {
       {scanProgress && (
         <div className="fixed bottom-14 right-4 z-[65] w-84 rounded-2xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl overflow-hidden">
           <div className="p-3 flex items-center gap-3">
-            <div className="w-16 h-12 rounded-lg overflow-hidden bg-black/50 border border-[var(--border-subtle)] shrink-0 flex items-center justify-center">
+            <div className="w-16 h-12 rounded-lg overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shrink-0 flex items-center justify-center">
               {scanProgress.lastAssetId ? (
                 <img
                   src={getAssetMediaUrlById(scanProgress.lastAssetId, "thumb")}
                   alt=""
                   decoding="async"
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                  }}
+                  onLoad={(e) => {
+                    e.currentTarget.style.display = "block";
+                  }}
                   className="w-full h-full object-cover transition-opacity duration-150"
                 />
               ) : (

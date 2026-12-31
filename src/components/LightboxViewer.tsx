@@ -70,6 +70,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   onOpenExternal,
 }) => {
   const [index, setIndex] = useState(initialIndex);
+  const [previewReadyId, setPreviewReadyId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [loupeActive, setLoupeActive] = useState(false);
@@ -303,19 +304,38 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
             className="w-screen h-screen object-contain bg-black"
           />
         ) : (
-          <img
-            src={getAssetMediaUrl(current, "preview")}
-            alt={current.fileName}
-            draggable={false}
-            decoding="async"
-            style={{
-              filter: cssFilter,
-              transform: cssTransform,
-              transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
-              transition: loupeActive ? "none" : "transform 160ms ease-out",
-            }}
-            className="w-screen h-screen object-contain"
-          />
+          <div className="relative w-screen h-screen flex items-center justify-center">
+            {/* Instant Zero-Flash Stage 1: Already-cached thumbnail appears in 0ms while crisp high-res preview loads */}
+            {previewReadyId !== current.id && (
+              <img
+                src={getAssetMediaUrl(current, "thumb")}
+                alt=""
+                draggable={false}
+                style={{
+                  filter: cssFilter,
+                  transform: cssTransform,
+                  transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
+                }}
+                className="absolute inset-0 w-screen h-screen object-contain"
+              />
+            )}
+            {/* Stage 2: High-resolution preview swaps in seamlessly once decoded */}
+            <img
+              src={getAssetMediaUrl(current, "preview")}
+              alt={current.fileName}
+              draggable={false}
+              decoding="async"
+              onLoad={() => setPreviewReadyId(current.id)}
+              style={{
+                filter: cssFilter,
+                transform: cssTransform,
+                transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
+                transition: loupeActive ? "none" : "transform 160ms ease-out, opacity 90ms ease-out",
+                opacity: previewReadyId === current.id ? 1 : 0,
+              }}
+              className="relative w-screen h-screen object-contain"
+            />
+          </div>
         )}
 
         {/* Rule of Thirds Grid Overlay (only if toggled on) */}

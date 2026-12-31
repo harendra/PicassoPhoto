@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   X,
   FolderOpen,
@@ -11,6 +11,7 @@ import {
   Star,
   Heart,
   Users,
+  Image as ImageIcon,
 } from "lucide-react";
 import { Asset, QualityTier } from "../types";
 import { formatBytes, getAssetMediaUrl } from "../lib/api";
@@ -34,6 +35,11 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onJumpToDuplicates,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
+  const [previewErr, setPreviewErr] = useState(false);
+
+  useEffect(() => {
+    setPreviewErr(false);
+  }, [asset?.id]);
 
   if (!asset) return null;
 
@@ -55,8 +61,21 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
         {/* Preview & File Name */}
         <div className="space-y-2">
-          <div className="aspect-[3/2] w-full rounded-lg overflow-hidden bg-black/40 border border-[var(--border-subtle)]">
-            <img src={getAssetMediaUrl(asset, "thumb")} alt={asset.fileName} className="w-full h-full object-cover" />
+          <div className="aspect-[3/2] w-full rounded-lg overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center">
+            {asset.mediaType !== "video" && !previewErr ? (
+              <img
+                src={getAssetMediaUrl(asset, "thumb")}
+                alt=""
+                decoding="async"
+                onError={() => setPreviewErr(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <div className="flex flex-col items-center gap-1 text-[var(--text-muted)]">
+                <ImageIcon className="w-6 h-6 opacity-60" />
+                <span className="text-[10px] uppercase tracking-wider">{asset.mediaType}</span>
+              </div>
+            )}
           </div>
           <div className="font-semibold text-sm truncate" title={asset.fileName}>
             {asset.fileName}

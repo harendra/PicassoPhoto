@@ -1,13 +1,13 @@
-import React from "react";
-import { Heart, Layers, Play, Star } from "lucide-react";
-import { Asset, GridLayout } from "../types";
+import React, { useEffect, useState } from "react";
+import { Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
+import { Asset } from "../types";
 import { formatBytes, formatDuration, getAssetMediaUrl } from "../lib/api";
 
 interface PhotoTileProps {
   asset: Asset;
   selected: boolean;
-  gridLayout: GridLayout;
-  thumbSize: number;
+  width: number;
+  height: number;
   groupBursts: boolean;
   showQualityBadges: boolean;
   onClick: (asset: Asset, e: React.MouseEvent) => void;
@@ -18,38 +18,74 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
   ({
     asset: a,
     selected,
-    gridLayout,
-    thumbSize,
+    width,
+    height,
     groupBursts,
     showQualityBadges,
     onClick,
     onDoubleClick,
   }) => {
-    const ratio = a.width && a.height ? a.width / a.height : 1.5;
-    const justifiedHeight = Math.round(thumbSize * 0.72);
-    const justifiedWidth = Math.round(justifiedHeight * ratio);
+    const isVideo = a.mediaType === "video";
+    const src = isVideo ? "" : getAssetMediaUrl(a, "thumb");
+    const [status, setStatus] = useState<"loading" | "loaded" | "error">(isVideo || !src ? "error" : "loading");
+
+    useEffect(() => {
+      setStatus(isVideo || !src ? "error" : "loading");
+    }, [a.id, isVideo, src]);
+
+    const ext = a.fileName.split(".").pop()?.toUpperCase() || a.mediaType.toUpperCase();
 
     return (
       <div
         onClick={(e) => onClick(a, e)}
         onDoubleClick={() => onDoubleClick(a)}
-        style={
-          gridLayout === "justified"
-            ? { height: `${justifiedHeight}px`, width: `${justifiedWidth}px`, flexGrow: ratio }
-            : { aspectRatio: "1 / 1" }
-        }
-        className={`photo-tile group relative rounded-lg overflow-hidden bg-black/40 cursor-pointer border-2 ${
+        style={{ width: `${width}px`, height: `${height}px` }}
+        className={`photo-tile group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 ${
           selected ? "border-blue-500 ring-2 ring-blue-500/30" : "border-transparent hover:border-white/30"
         }`}
       >
-        <img
-          src={getAssetMediaUrl(a, "thumb")}
-          alt={a.fileName}
-          loading="lazy"
-          decoding="async"
-          draggable={false}
-          className="w-full h-full object-cover"
-        />
+        {/* Subtle shimmer skeleton while thumbnail loads (never shows broken-link icon) */}
+        {status === "loading" && (
+          <div className="absolute inset-0 bg-gradient-to-br from-zinc-800/70 via-zinc-900/80 to-zinc-800/70 animate-pulse" />
+        )}
+
+        {/* Styled fallback card for Videos or unsupported/offline images (zero ugly browser broken-image icon!) */}
+        {status === "error" && (
+          <div
+            className={`absolute inset-0 flex flex-col items-center justify-center p-2 text-center ${
+              isVideo
+                ? "bg-gradient-to-br from-slate-900 via-teal-950/80 to-slate-950"
+                : "bg-gradient-to-br from-zinc-800/90 via-zinc-900 to-zinc-950"
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-full flex items-center justify-center mb-1.5 border ${
+                isVideo
+                  ? "bg-teal-500/20 border-teal-400/40 text-teal-300"
+                  : "bg-white/5 border-white/10 text-zinc-400"
+              }`}
+            >
+              {isVideo ? <Film className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
+            </div>
+            <span className="text-[10px] font-bold tracking-wider uppercase text-zinc-300">{ext}</span>
+            <span className="text-[9px] text-zinc-500 truncate max-w-full px-1 mt-0.5">{a.fileName}</span>
+          </div>
+        )}
+
+        {/* Actual Thumbnail Image — hidden until decoded, fades in smoothly */}
+        {!isVideo && src && status !== "error" && (
+          <img
+            src={src}
+            alt=""
+            decoding="async"
+            draggable={false}
+            onLoad={() => setStatus("loaded")}
+            onError={() => setStatus("error")}
+            className={`w-full h-full object-cover transition-opacity duration-150 ${
+              status === "loaded" ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        )}
 
         {/* Burst Count Badge (F13) */}
         {groupBursts && a.burstGroupId && (a.burstCount || 0) > 1 && (
@@ -59,7 +95,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         )}
 
         {/* Video Duration Badge (F21) */}
-        {a.mediaType === "video" && (
+        {isVideo && (
           <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold flex items-center gap-1">
             <Play className="w-2.5 h-2.5 fill-current" /> {formatDuration(a.durationMs)}
           </span>
@@ -94,7 +130,8 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-100 absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent text-white text-[10px] leading-snug">
           <div className="font-semibold truncate">{a.fileName}</div>
           <div className="text-zinc-300 truncate">
-            {formatBytes(a.fileSizeBytes)} · {a.width}×{a.height}
+            {formatBytes(a.fileSizeBytes)}
+            {a.width > 0 && a.height > 0 ? ` · ${a.width}×${a.height}` : ""}
           </div>
           <div className="text-zinc-400 truncate">
             {a.exif?.cameraModel || a.mediaType.toUpperCase()}
@@ -107,8 +144,8 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
   (prev, next) =>
     prev.asset === next.asset &&
     prev.selected === next.selected &&
-    prev.gridLayout === next.gridLayout &&
-    prev.thumbSize === next.thumbSize &&
+    prev.width === next.width &&
+    prev.height === next.height &&
     prev.groupBursts === next.groupBursts &&
     prev.showQualityBadges === next.showQualityBadges
 );
