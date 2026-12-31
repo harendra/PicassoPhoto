@@ -440,15 +440,22 @@ impl Database {
             return Ok(0);
         }
 
-        // Pre-load existing files in ONE fast SQLite query so parallel workers skip unchanged files with zero DB lock
-        let existing_map: HashMap<String, (i64, Option<String>)> = {
+        // Pre-load existing files (including id) in ONE fast SQLite query so parallel workers skip unchanged files AND still show flipbook thumbnails
+        let existing_map: HashMap<String, (String, i64, Option<String>)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT file_path, file_size_bytes, file_modified_at FROM assets WHERE folder_id = ?1")
+                .prepare("SELECT file_path, id, file_size_bytes, file_modified_at FROM assets WHERE folder_id = ?1")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![folder_id], |r| {
-                    Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ),
+                    ))
                 })
                 .map_err(|e| e.to_string())?
                 .filter_map(|r| r.ok())
@@ -493,19 +500,23 @@ impl Database {
                 .unwrap_or("")
                 .to_string();
 
-            // Zero-lock skip check for unchanged files
+            // Zero-lock skip check for unchanged files (still report existing_id for the Picasa flipbook thumbnail!)
             let mut skip = false;
-            if let Some((old_sz, old_mtime)) = existing_map.get(&path_str) {
+            let mut newest_id: Option<String> = None;
+            if let Some((existing_id, old_sz, old_mtime)) = existing_map.get(&path_str) {
                 if let Ok(meta) = fs::metadata(path) {
                     let sz = meta.len() as i64;
                     let mtime = meta.modified().ok().map(|t| DateTime::<Utc>::from(t).to_rfc3339());
                     if *old_sz == sz && *old_mtime == mtime {
                         skip = true;
+                        newest_id = Some(existing_id.clone());
+                        if let Ok(mut guard) = last_asset_shared.lock() {
+                            *guard = Some(existing_id.clone());
+                        }
                     }
                 }
             }
 
-            let mut newest_id: Option<String> = None;
             if !skip {
                 if let Ok(Some(asset_id)) =
                     self.index_single_file(folder_id, path, media_type, mime_type, None)

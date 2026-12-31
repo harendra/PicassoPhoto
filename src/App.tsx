@@ -1070,10 +1070,10 @@ export default function App() {
             <div className="w-16 h-12 rounded-lg overflow-hidden bg-black/50 border border-[var(--border-subtle)] shrink-0 flex items-center justify-center">
               {scanProgress.lastAssetId ? (
                 <img
-                  key={scanProgress.lastAssetId}
                   src={getAssetMediaUrlById(scanProgress.lastAssetId, "thumb")}
                   alt=""
-                  className="w-full h-full object-cover animate-picasa-flip"
+                  decoding="async"
+                  className="w-full h-full object-cover transition-opacity duration-150"
                 />
               ) : (
                 <RefreshCw className="w-5 h-5 text-blue-400 animate-spin" />
