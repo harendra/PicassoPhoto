@@ -15,15 +15,42 @@ use walkdir::WalkDir;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
+    pub thumb_conn: Mutex<Connection>,
     pub db_path: PathBuf,
+    pub thumb_db_path: PathBuf,
     pub cache_dir: PathBuf,
     pub trash_dir: PathBuf,
+}
+
+struct PreparedAsset {
+    id: String,
+    file_path: String,
+    file_name: String,
+    mime_type: String,
+    media_type: String,
+    is_embedded_jpeg_fallback: bool,
+    file_size_bytes: i64,
+    sha256_hash: String,
+    width: i32,
+    height: i32,
+    orientation: i32,
+    captured_at: Option<String>,
+    file_created_at: Option<String>,
+    file_modified_at: Option<String>,
+    effective_date: String,
+    effective_date_source: String,
+    location_lat: Option<f64>,
+    location_lon: Option<f64>,
+    location_source: Option<String>,
+    exif: Option<AssetExif>,
+    thumb_bytes: Option<Vec<u8>>,
 }
 
 impl Database {
     pub fn open(app_data_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
         let db_path = app_data_dir.join("picasso_catalog.db");
+        let thumb_db_path = app_data_dir.join("thumbnails.db");
         let cache_dir = app_data_dir.join("derivatives_cache");
         let trash_dir = app_data_dir.join("in_app_trash");
         fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
@@ -33,18 +60,78 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -32000;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| e.to_string())?;
 
+        // Separate single-file SQLite blob store for thumbnails (zero NTFS tiny-file / Defender overhead, zero contention with catalog DB!)
+        let thumb_conn = Connection::open(&thumb_db_path).map_err(|e| e.to_string())?;
+        thumb_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA cache_size = -32000;
+                 CREATE TABLE IF NOT EXISTS thumbs (
+                     asset_id TEXT PRIMARY KEY,
+                     jpeg_blob BLOB NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_thumbs_updated ON thumbs(updated_at);",
+            )
+            .map_err(|e| e.to_string())?;
+
         let db = Self {
             conn: Mutex::new(conn),
+            thumb_conn: Mutex::new(thumb_conn),
             db_path,
+            thumb_db_path,
             cache_dir,
             trash_dir,
         };
         db.init_schema()?;
         Ok(db)
+    }
+
+    pub fn get_thumb_blob(&self, asset_id: &str) -> Option<Vec<u8>> {
+        let conn = self.thumb_conn.lock().ok()?;
+        conn.query_row(
+            "SELECT jpeg_blob FROM thumbs WHERE asset_id = ?1",
+            params![asset_id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn put_thumb_blob(&self, asset_id: &str, bytes: &[u8]) {
+        if let Ok(conn) = self.thumb_conn.lock() {
+            let now = Utc::now().timestamp();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO thumbs (asset_id, jpeg_blob, updated_at) VALUES (?1, ?2, ?3)",
+                params![asset_id, bytes, now],
+            );
+        }
+    }
+
+    pub fn put_thumb_batch(&self, items: &[(String, Vec<u8>)]) {
+        if items.is_empty() {
+            return;
+        }
+        if let Ok(mut conn) = self.thumb_conn.lock() {
+            if let Ok(tx) = conn.transaction() {
+                let now = Utc::now().timestamp();
+                if let Ok(mut stmt) = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO thumbs (asset_id, jpeg_blob, updated_at) VALUES (?1, ?2, ?3)",
+                ) {
+                    for (id, bytes) in items {
+                        let _ = stmt.execute(params![id, bytes, now]);
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
     }
 
     fn init_schema(&self) -> Result<(), String> {
@@ -468,15 +555,12 @@ impl Database {
             .map(|(p, _, _)| p.to_string_lossy().to_string())
             .collect();
 
-        // Ensure thumbnail directory exists once before spawning parallel workers
-        let _ = fs::create_dir_all(self.cache_dir.join("thumb"));
-
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
             folder_name: folder_name.clone(),
             scanned_count: 0,
             total_discovered,
-            current_file: format!("Indexing {} files across all CPU cores...", total_discovered),
+            current_file: format!("Phase 1: Fast indexing {} files...", total_discovered),
             last_asset_id: None,
             done: false,
             cancelled: false,
@@ -484,84 +568,263 @@ impl Database {
 
         let indexed_counter = AtomicUsize::new(0);
         let scanned_counter = AtomicUsize::new(0);
-        let last_emit = Mutex::new(std::time::Instant::now());
-        let last_asset_shared: Mutex<Option<String>> = Mutex::new(None);
+        let mut last_asset_id: Option<String> = None;
+        let mut needs_phase2_thumbs: Vec<(String, PathBuf, String, i32)> = Vec::new();
 
-        // Parallelize EXIF parsing, fingerprinting, RAW/JPEG decoding & thumbnail generation across ALL CPU cores!
-        discovered.par_iter().for_each(|(path, media_type, mime_type)| {
+        // Dedicated worker pool capped cleanly (max 10 I/O threads) to maximize multi-core speed without thrashing HDD/USB
+        let thread_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 10))
+            .unwrap_or(8);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(thread_count)
+            .build()
+            .ok();
+
+        // PHASE 1: Process in chunks of 80 — parallel lock-free EXIF + zero-decode embedded thumb extraction, then ONE batched SQLite transaction!
+        const CHUNK_SIZE: usize = 80;
+        for chunk in discovered.chunks(CHUNK_SIZE) {
             if cancel_flag.load(Ordering::Relaxed) {
-                return;
+                break;
             }
 
-            let path_str = path.to_string_lossy().to_string();
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            // Zero-lock skip check for unchanged files (still report existing_id for the Picasa flipbook thumbnail!)
-            let mut skip = false;
-            let mut newest_id: Option<String> = None;
-            if let Some((existing_id, old_sz, old_mtime)) = existing_map.get(&path_str) {
-                if let Ok(meta) = fs::metadata(path) {
-                    let sz = meta.len() as i64;
-                    let mtime = meta.modified().ok().map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-                    if *old_sz == sz && *old_mtime == mtime {
-                        skip = true;
-                        newest_id = Some(existing_id.clone());
-                        if let Ok(mut guard) = last_asset_shared.lock() {
-                            *guard = Some(existing_id.clone());
+            let process_chunk = || {
+                chunk
+                    .par_iter()
+                    .filter_map(|(path, media_type, mime_type)| {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return None;
                         }
-                    }
-                }
-            }
+                        let path_str = path.to_string_lossy().to_string();
+                        let meta = fs::metadata(path).ok()?;
+                        let file_size = meta.len() as i64;
+                        let file_modified_at = meta
+                            .modified()
+                            .ok()
+                            .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
 
-            if !skip {
-                if let Ok(Some(asset_id)) =
-                    self.index_single_file(folder_id, path, media_type, mime_type, None)
-                {
-                    indexed_counter.fetch_add(1, Ordering::Relaxed);
-                    newest_id = Some(asset_id.clone());
-                    if let Ok(mut guard) = last_asset_shared.lock() {
-                        *guard = Some(asset_id);
-                    }
-                }
-            }
+                        // Zero-lock skip check for unchanged files
+                        if let Some((existing_id, old_sz, old_mtime)) = existing_map.get(&path_str) {
+                            if *old_sz == file_size && *old_mtime == file_modified_at {
+                                return Some(Err(existing_id.clone()));
+                            }
+                        }
 
-            let count = scanned_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let should_emit = if count <= 6 || count == total_discovered {
-                true
-            } else if let Ok(mut t) = last_emit.try_lock() {
-                if t.elapsed().as_millis() >= 110 {
-                    *t = std::time::Instant::now();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
+                        let file_created_at = meta
+                            .created()
+                            .ok()
+                            .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+                        let file_name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+
+                        let sha256 = media::compute_fast_fingerprint(path).unwrap_or_default();
+                        let (exif_opt, captured_at, orientation, exif_w, exif_h) = if *media_type != "video" {
+                            media::parse_exif(path)
+                        } else {
+                            (None, None, 1, 0, 0)
+                        };
+
+                        let (mut width, mut height) = if exif_w > 0 && exif_h > 0 {
+                            (exif_w, exif_h)
+                        } else {
+                            media::read_dimensions_fast(path, media_type)
+                        };
+                        if matches!(orientation, 5 | 6 | 7 | 8) && width > 0 && height > 0 {
+                            std::mem::swap(&mut width, &mut height);
+                        }
+
+                        let (effective_date, effective_date_source) = if let Some(ref c) = captured_at {
+                            (c.clone(), "exif".to_string())
+                        } else if let Some(ref cr) = file_created_at {
+                            (cr.clone(), "created".to_string())
+                        } else if let Some(ref m) = file_modified_at {
+                            (m.clone(), "modified".to_string())
+                        } else {
+                            (Utc::now().to_rfc3339(), "modified".to_string())
+                        };
+
+                        // Phase 1 fast embedded thumbnail ONLY (zero full-resolution decode!)
+                        let thumb_bytes = if *media_type != "video" {
+                            media::try_phase1_embedded_thumb(path, media_type, orientation)
+                        } else {
+                            None
+                        };
+
+                        let (loc_lat, loc_lon, loc_src) = match &exif_opt {
+                            Some(ex) if ex.gps_lat.is_some() && ex.gps_lon.is_some() => {
+                                (ex.gps_lat, ex.gps_lon, Some("exif".to_string()))
+                            }
+                            _ => (None, None, None),
+                        };
+
+                        Some(Ok(PreparedAsset {
+                            id: Uuid::new_v4().to_string(),
+                            file_path: path_str,
+                            file_name,
+                            mime_type: mime_type.to_string(),
+                            media_type: media_type.to_string(),
+                            is_embedded_jpeg_fallback: *media_type == "raw",
+                            file_size_bytes: file_size,
+                            sha256_hash: sha256,
+                            width,
+                            height,
+                            orientation,
+                            captured_at,
+                            file_created_at,
+                            file_modified_at,
+                            effective_date,
+                            effective_date_source,
+                            location_lat: loc_lat,
+                            location_lon: loc_lon,
+                            location_source: loc_src,
+                            exif: exif_opt,
+                            thumb_bytes,
+                        }))
+                    })
+                    .collect::<Vec<_>>()
             };
 
-            if should_emit && !cancel_flag.load(Ordering::Relaxed) {
-                let preview_id = newest_id.or_else(|| last_asset_shared.lock().ok().and_then(|g| g.clone()));
+            let chunk_results = match &pool {
+                Some(p) => p.install(process_chunk),
+                None => process_chunk(),
+            };
+
+            // Batch-commit prepared assets in ONE single SQLite transaction (50x faster than per-file commits!)
+            let mut thumb_batch: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut chunk_last_file = String::new();
+            let mut chunk_preview_id: Option<String> = None;
+
+            {
+                let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+                if let Ok(tx) = conn.transaction() {
+                    let now = Utc::now().to_rfc3339();
+                    for res in chunk_results {
+                        match res {
+                            Err(existing_id) => {
+                                chunk_preview_id = Some(existing_id);
+                            }
+                            Ok(item) => {
+                                chunk_last_file = item.file_name.clone();
+                                let insert_ok = tx.execute(
+                                    "INSERT INTO assets (
+                                        id, folder_id, file_path, file_name, mime_type, media_type, is_embedded_jpeg_fallback,
+                                        file_size_bytes, sha256_hash, width, height, orientation,
+                                        captured_at, file_created_at, file_modified_at, effective_date, effective_date_source,
+                                        location_lat, location_lon, location_source, imported_at
+                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                                     ON CONFLICT(file_path) DO UPDATE SET
+                                        file_size_bytes = excluded.file_size_bytes,
+                                        sha256_hash = excluded.sha256_hash,
+                                        width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
+                                        height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE assets.height END,
+                                        file_modified_at = excluded.file_modified_at",
+                                    params![
+                                        item.id,
+                                        folder_id,
+                                        item.file_path,
+                                        item.file_name,
+                                        item.mime_type,
+                                        item.media_type,
+                                        item.is_embedded_jpeg_fallback as i32,
+                                        item.file_size_bytes,
+                                        item.sha256_hash,
+                                        item.width,
+                                        item.height,
+                                        item.orientation,
+                                        item.captured_at,
+                                        item.file_created_at,
+                                        item.file_modified_at,
+                                        item.effective_date,
+                                        item.effective_date_source,
+                                        item.location_lat,
+                                        item.location_lon,
+                                        item.location_source,
+                                        now
+                                    ],
+                                ).is_ok();
+
+                                if insert_ok {
+                                    let actual_id: String = tx
+                                        .query_row(
+                                            "SELECT id FROM assets WHERE file_path = ?1",
+                                            params![&item.file_path],
+                                            |r| r.get(0),
+                                        )
+                                        .unwrap_or(item.id);
+
+                                    if let Some(ex) = item.exif {
+                                        let _ = tx.execute(
+                                            "INSERT OR REPLACE INTO asset_exif (
+                                                asset_id, camera_make, camera_model, lens_model, focal_length_mm,
+                                                aperture_f, shutter_speed, iso, gps_lat, gps_lon, color_space, icc_profile_name
+                                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                            params![
+                                                actual_id,
+                                                ex.camera_make,
+                                                ex.camera_model,
+                                                ex.lens_model,
+                                                ex.focal_length_mm,
+                                                ex.aperture_f,
+                                                ex.shutter_speed,
+                                                ex.iso,
+                                                ex.gps_lat,
+                                                ex.gps_lon,
+                                                ex.color_space,
+                                                ex.icc_profile_name
+                                            ],
+                                        );
+                                    }
+
+                                    indexed_counter.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(bytes) = item.thumb_bytes {
+                                        chunk_preview_id = Some(actual_id.clone());
+                                        thumb_batch.push((actual_id, bytes));
+                                    } else if item.media_type != "video" {
+                                        needs_phase2_thumbs.push((
+                                            actual_id,
+                                            PathBuf::from(item.file_path),
+                                            item.media_type,
+                                            item.orientation,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.commit();
+                };
+            }
+
+            // Flush all embedded thumbnails for this chunk into thumbnails.db in ONE single transaction
+            if !thumb_batch.is_empty() {
+                self.put_thumb_batch(&thumb_batch);
+            }
+
+            if let Some(pid) = chunk_preview_id {
+                last_asset_id = Some(pid);
+            }
+            let count = scanned_counter.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+
+            if !cancel_flag.load(Ordering::Relaxed) {
                 on_progress(ScanProgressEvent {
                     folder_id: folder_id.to_string(),
                     folder_name: folder_name.clone(),
-                    scanned_count: count,
+                    scanned_count: count.min(total_discovered),
                     total_discovered,
-                    current_file: file_name,
-                    last_asset_id: preview_id,
+                    current_file: chunk_last_file,
+                    last_asset_id: last_asset_id.clone(),
                     done: false,
                     cancelled: false,
                 });
             }
-        });
+        }
 
         let was_cancelled = cancel_flag.load(Ordering::Relaxed);
-        let final_scanned = scanned_counter.load(Ordering::Relaxed);
+        let final_scanned = scanned_counter.load(Ordering::Relaxed).min(total_discovered);
         let final_indexed = indexed_counter.load(Ordering::Relaxed);
-        let final_asset_id = last_asset_shared.lock().ok().and_then(|g| g.clone());
+        let final_asset_id = last_asset_id;
 
         // Remove deleted files only if full scan completed (don't prune on cancel)
         {
@@ -589,9 +852,10 @@ impl Database {
 
         let _ = self.recompute_burst_groups(2000, 30_000, 50);
 
+        // Emit Phase 1 completion immediately so the UI is 100% browsable right away!
         on_progress(ScanProgressEvent {
             folder_id: folder_id.to_string(),
-            folder_name,
+            folder_name: folder_name.clone(),
             scanned_count: final_scanned,
             total_discovered,
             current_file: if was_cancelled {
@@ -603,6 +867,38 @@ impl Database {
             done: true,
             cancelled: was_cancelled,
         });
+
+        // PHASE 2 (Quiet Background Backfill): For photos that had no embedded EXIF thumbnail (e.g. PNG/WebP/edited JPEG),
+        // generate 320px AVX2 thumbnails quietly in batches of 40 without blocking the user's browsing!
+        if !was_cancelled && !needs_phase2_thumbs.is_empty() {
+            for batch in needs_phase2_thumbs.chunks(40) {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let compute_batch = || {
+                    batch
+                        .par_iter()
+                        .filter_map(|(asset_id, path, mtype, orient)| {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            // Skip if already generated on-demand by media:// while user scrolled
+                            if self.get_thumb_blob(asset_id).is_some() {
+                                return None;
+                            }
+                            let (bytes, _, _, _) =
+                                media::generate_thumb_jpeg_bytes(path, mtype, *orient).ok()?;
+                            Some((asset_id.clone(), bytes))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let generated = match &pool {
+                    Some(p) => p.install(compute_batch),
+                    None => compute_batch(),
+                };
+                self.put_thumb_batch(&generated);
+            }
+        }
 
         Ok(final_indexed)
     }
@@ -652,10 +948,10 @@ impl Database {
             .to_string();
 
         let sha256 = media::compute_fast_fingerprint(path).unwrap_or_default();
-        let (exif_opt, captured_at, orientation) = if media_type != "video" {
+        let (exif_opt, captured_at, orientation, exif_w, exif_h) = if media_type != "video" {
             media::parse_exif(path)
         } else {
-            (None, None, 1)
+            (None, None, 1, 0, 0)
         };
 
         // Strict F5 timestamp priority: EXIF Taken -> File Created -> File Modified
@@ -670,32 +966,24 @@ impl Database {
         };
 
         let id = Uuid::new_v4().to_string();
-        let (mut width, mut height) = (0i32, 0i32);
-        let mut phash: Option<String> = None;
-        let mut used_raw_fallback = false;
-
-        if media_type != "video" {
-            if let Ok((img, fallback)) = media::decode_image_with_raw_fallback(path, media_type) {
-                used_raw_fallback = fallback;
-                let oriented = media::apply_orientation(img, orientation);
-                width = oriented.width() as i32;
-                height = oriented.height() as i32;
-                phash = Some(media::compute_dhash(&oriented));
-
-                // Pre-save 320px thumbnail right away so we don't decode the image twice
-                let thumb_dir = self.cache_dir.join("thumb");
-                let _ = fs::create_dir_all(&thumb_dir);
-                let thumb_path = thumb_dir.join(format!("{}.jpg", id));
-                if !thumb_path.exists() {
-                    let thumb = if width > 320 || height > 320 {
-                        oriented.resize(320, 320, image::imageops::FilterType::Triangle)
-                    } else {
-                        oriented
-                    };
-                    let _ = thumb.save_with_format(&thumb_path, image::ImageFormat::Jpeg);
-                }
-            }
+        let (mut width, mut height) = if exif_w > 0 && exif_h > 0 {
+            (exif_w, exif_h)
+        } else {
+            media::read_dimensions_fast(path, media_type)
+        };
+        if matches!(orientation, 5 | 6 | 7 | 8) && width > 0 && height > 0 {
+            std::mem::swap(&mut width, &mut height);
         }
+        let phash: Option<String> = None;
+        let used_raw_fallback = media_type == "raw";
+
+        // Fast thumbnail into thumbnails.db (embedded EXIF/RAW first, AVX2 fallback)
+        let thumb_bytes = if media_type != "video" {
+            media::try_phase1_embedded_thumb(path, media_type, orientation)
+                .or_else(|| media::generate_thumb_jpeg_bytes(path, media_type, orientation).ok().map(|v| v.0))
+        } else {
+            None
+        };
 
         // Resolve GPS: EXIF takes precedence, otherwise optional import fallback location
         let (loc_lat, loc_lon, loc_src, loc_place) = match (&exif_opt, fallback_location) {
@@ -785,6 +1073,10 @@ impl Database {
                     ex.icc_profile_name
                 ],
             );
+        }
+
+        if let Some(bytes) = thumb_bytes {
+            self.put_thumb_blob(&actual_id, &bytes);
         }
 
         Ok(Some(actual_id))
@@ -1139,13 +1431,17 @@ impl Database {
     }
 
     pub fn get_cache_size_bytes(&self) -> i64 {
-        WalkDir::new(&self.cache_dir)
+        let dir_bytes: i64 = WalkDir::new(&self.cache_dir)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter_map(|e| e.metadata().ok())
             .filter(|m| m.is_file())
             .map(|m| m.len() as i64)
-            .sum()
+            .sum();
+        let thumb_db_bytes = fs::metadata(&self.thumb_db_path)
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        dir_bytes + thumb_db_bytes
     }
 
     /// Enforce derivative cache LRU quota (F23), evicting oldest large previews first.

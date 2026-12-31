@@ -55,12 +55,24 @@ pub fn run() {
                     .find_map(|kv| kv.strip_prefix("variant="))
                     .unwrap_or("thumb");
 
-                // FAST PATH (Zero SQLite lock!): If cached thumb or preview exists on disk, serve immediately!
-                if variant == "thumb" || variant == "preview" {
+                // FAST PATH 1 (Zero catalog DB lock!): Serve 320px thumbnails straight from single-file thumbnails.db!
+                if variant == "thumb" {
+                    if let Some(bytes) = state.db.get_thumb_blob(&asset_id) {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/jpeg")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=31536000, immutable")
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    }
+                } else if variant == "preview" {
                     let direct_cache = state
                         .db
                         .cache_dir
-                        .join(variant)
+                        .join("preview")
                         .join(format!("{}.jpg", asset_id));
                     if let Ok(bytes) = fs::read(&direct_cache) {
                         let resp = tauri::http::Response::builder()
@@ -96,6 +108,19 @@ pub fn run() {
                 if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
                     let (bytes, content_type) = if media_type == "video" || variant == "original" {
                         (fs::read(&fp).unwrap_or_default(), mime_type)
+                    } else if variant == "thumb" {
+                        // On-demand fast thumb generation (embedded EXIF/RAW first -> AVX2 SIMD fallback), cached in thumbnails.db
+                        match media::generate_thumb_jpeg_bytes(
+                            std::path::Path::new(&fp),
+                            &media_type,
+                            orientation,
+                        ) {
+                            Ok((thumb_bytes, _, _, _)) => {
+                                state.db.put_thumb_blob(&asset_id, &thumb_bytes);
+                                (thumb_bytes, "image/jpeg".to_string())
+                            }
+                            Err(_) => (fs::read(&fp).unwrap_or_default(), mime_type),
+                        }
                     } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
                         std::path::Path::new(&fp),
                         &media_type,

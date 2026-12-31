@@ -202,10 +202,10 @@ pub fn imports_run(
         }
 
         // Determine capture date for folder naming
-        let (exif_opt, captured_at, _) = if media_type != "video" {
+        let (exif_opt, captured_at, _, _, _) = if media_type != "video" {
             media::parse_exif(path)
         } else {
-            (None, None, 1)
+            (None, None, 1, 0, 0)
         };
         let dt = captured_at
             .as_deref()

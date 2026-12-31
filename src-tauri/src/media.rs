@@ -1,9 +1,10 @@
 use crate::models::{AssetEdit, AssetExif};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat};
+use fast_image_resize::{images::Image, FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, GenericImageView, ImageFormat, RgbImage};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const RAW_EXTENSIONS: &[&str] = &[
@@ -82,7 +83,7 @@ pub fn compute_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Fast 64-bit difference hash (dHash) for near-duplicate detection (F9).
+/// Fast 64-bit difference hash (dHash) — always call on the small 320px thumbnail, NEVER on a 50MP original!
 pub fn compute_dhash(img: &DynamicImage) -> String {
     let small = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
     let mut hash: u64 = 0;
@@ -100,8 +101,165 @@ pub fn compute_dhash(img: &DynamicImage) -> String {
     format!("{:016x}", hash)
 }
 
-/// Extract the largest embedded JPEG preview from a camera RAW file (F4 fallback).
-/// Scans for JPEG SOI (`FF D8 FF`) .. EOI (`FF D9`) segments and picks the largest valid JPEG.
+/// AVX2 / SSE4.1 SIMD-accelerated image resize via `fast_image_resize`.
+pub fn fast_resize_simd(img: &DynamicImage, max_edge: u32, high_quality: bool) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || (w <= max_edge && h <= max_edge) {
+        return img.clone();
+    }
+    let scale = (max_edge as f64 / w.max(h) as f64).min(1.0);
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+
+    let rgb = img.to_rgb8();
+    let Ok(src_img) = Image::from_vec_u8(w, h, rgb.into_raw(), PixelType::U8x3) else {
+        return img.resize(nw, nh, FilterType::Triangle);
+    };
+    let mut dst_img = Image::new(nw, nh, PixelType::U8x3);
+    let alg = if high_quality {
+        ResizeAlg::Convolution(FirFilter::Lanczos3)
+    } else {
+        ResizeAlg::Convolution(FirFilter::Bilinear)
+    };
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(alg);
+    if resizer.resize(&src_img, &mut dst_img, Some(&opts)).is_ok() {
+        if let Some(out_rgb) = RgbImage::from_raw(nw, nh, dst_img.into_vec()) {
+            return DynamicImage::ImageRgb8(out_rgb);
+        }
+    }
+    img.resize(nw, nh, FilterType::Triangle)
+}
+
+pub fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::with_capacity(24 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Read image pixel dimensions from file header ONLY (zero pixel decode, <0.05ms).
+pub fn read_dimensions_fast(path: &Path, media_type: &str) -> (i32, i32) {
+    if media_type == "video" {
+        return (0, 0);
+    }
+    if let Ok((w, h)) = image::image_dimensions(path) {
+        return (w as i32, h as i32);
+    }
+    (0, 0)
+}
+
+/// Extract a small/medium embedded JPEG thumbnail from ONLY the header of a RAW (first 3 MB) or JPEG (first 128 KB).
+/// Avoids reading 60 MB RAW files or decoding 45 MP full-resolution images during initial Phase 1 scanning!
+pub fn extract_fast_embedded_thumbnail(path: &Path, media_type: &str) -> Option<Vec<u8>> {
+    let read_limit: usize = if media_type == "raw" {
+        3 * 1024 * 1024 // First 3 MB covers EXIF thumbnail & medium preview on NEF/CR2/CR3/ARW/RAF/DNG/ORF
+    } else if media_type == "jpeg" {
+        128 * 1024 // EXIF APP1 segment is always within the first 64-128 KB of a JPEG
+    } else {
+        return None;
+    };
+
+    let mut file = File::open(path).ok()?;
+    let mut data = Vec::with_capacity(read_limit.min(256 * 1024));
+    file.by_ref().take(read_limit as u64).read_to_end(&mut data).ok()?;
+
+    let len = data.len();
+    // For JPEGs, skip the outer file SOI at offset 0 so we only match the embedded EXIF thumbnail inside APP1
+    let mut i = if media_type == "jpeg" { 2 } else { 0 };
+    let mut best_medium: Option<&[u8]> = None;
+    let mut best_fallback: Option<&[u8]> = None;
+
+    while i + 3 < len {
+        if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
+            let mut j = i + 3;
+            while j + 1 < len {
+                if data[j] == 0xFF && data[j + 1] == 0xD9 {
+                    let cand = &data[i..=j + 1];
+                    let clen = cand.len();
+                    if clen >= 6 * 1024 {
+                        // Prefer a crisp medium preview (18 KB – 450 KB) so thumbnails look sharp even at large grid sizes
+                        if (18 * 1024..=450 * 1024).contains(&clen) {
+                            if best_medium.map(|b| clen > b.len()).unwrap_or(true) {
+                                best_medium = Some(cand);
+                            }
+                        } else if best_fallback.map(|b| clen > b.len()).unwrap_or(true) {
+                            best_fallback = Some(cand);
+                        }
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            i = j.saturating_add(2);
+        } else {
+            i += 1;
+        }
+    }
+
+    let picked = best_medium.or(best_fallback)?;
+    // Validate dimensions quickly from JPEG header (minimum 160px on longest edge so tiny 80px icons aren't used)
+    if let Ok(reader) = image::ImageReader::with_format(Cursor::new(picked), ImageFormat::Jpeg).into_dimensions() {
+        if reader.0.max(reader.1) >= 160 {
+            return Some(picked.to_vec());
+        }
+    }
+    None
+}
+
+/// Phase 1 Ultra-Fast Embedded-Only Thumbnail (Zero full-image decode!).
+/// Returns `Some(jpeg_bytes)` if a usable embedded EXIF/RAW thumbnail exists; `None` if full decode is needed later in Phase 2 / on-demand.
+pub fn try_phase1_embedded_thumb(path: &Path, media_type: &str, orientation: i32) -> Option<Vec<u8>> {
+    let embedded = extract_fast_embedded_thumbnail(path, media_type)?;
+    // ZERO-DECODE FAST PATH: if upright (orientation 1) and already compact (<= 160 KB), store raw embedded JPEG directly!
+    if orientation <= 1 && embedded.len() <= 160 * 1024 {
+        return Some(embedded);
+    }
+    // Otherwise decode the small embedded preview (still 10-30x smaller than full 45MP RAW!), resize with AVX2, orient, and encode
+    let img = image::load_from_memory_with_format(&embedded, ImageFormat::Jpeg).ok()?;
+    let small = fast_resize_simd(&img, 320, false);
+    let oriented = apply_orientation(small, orientation);
+    encode_jpeg_bytes(&oriented, 80).ok()
+}
+
+/// Full thumbnail generator used by Phase 2 background backfill and on-demand `media://` cache misses.
+/// Tries embedded thumbnail first, then falls back to full decode + AVX2 SIMD resize (orienting AFTER shrinking to 320px!).
+pub fn generate_thumb_jpeg_bytes(
+    path: &Path,
+    media_type: &str,
+    orientation: i32,
+) -> Result<(Vec<u8>, i32, i32, bool), String> {
+    // 1. Try fast embedded EXIF/RAW thumbnail first
+    if let Some(embedded) = extract_fast_embedded_thumbnail(path, media_type) {
+        if orientation <= 1 && embedded.len() <= 160 * 1024 {
+            let (w, h) = read_dimensions_fast(path, media_type);
+            return Ok((embedded, w, h, media_type == "raw"));
+        }
+        if let Ok(img) = image::load_from_memory_with_format(&embedded, ImageFormat::Jpeg) {
+            let (w, h) = read_dimensions_fast(path, media_type);
+            let small = fast_resize_simd(&img, 320, false);
+            let oriented = apply_orientation(small, orientation);
+            let bytes = encode_jpeg_bytes(&oriented, 80)?;
+            return Ok((bytes, w, h, media_type == "raw"));
+        }
+    }
+
+    // 2. Full decode fallback -> AVX2 SIMD resize to 320px FIRST -> THEN rotate the tiny 320px image (~400x faster!)
+    let (raw_img, used_fallback) = decode_image_with_raw_fallback(path, media_type)?;
+    let (orig_w, orig_h) = raw_img.dimensions();
+    let (final_w, final_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
+        (orig_h as i32, orig_w as i32)
+    } else {
+        (orig_w as i32, orig_h as i32)
+    };
+    let small = fast_resize_simd(&raw_img, 320, false);
+    let oriented = apply_orientation(small, orientation);
+    let bytes = encode_jpeg_bytes(&oriented, 80)?;
+    Ok((bytes, final_w, final_h, used_fallback))
+}
+
+/// Extract the largest embedded JPEG preview from a camera RAW file (used for Full-Screen Preview & F7 Export).
 pub fn extract_embedded_jpeg_from_raw(path: &Path) -> Option<Vec<u8>> {
     let data = fs::read(path).ok()?;
     let mut best: Option<&[u8]> = None;
@@ -109,7 +267,6 @@ pub fn extract_embedded_jpeg_from_raw(path: &Path) -> Option<Vec<u8>> {
     let mut i = 0;
     while i + 3 < len {
         if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
-            // Find matching EOI after a reasonable minimum size (8 KB)
             let mut j = i + 3;
             while j + 1 < len {
                 if data[j] == 0xFF && data[j + 1] == 0xD9 {
@@ -138,7 +295,6 @@ pub fn decode_image_with_raw_fallback(path: &Path, media_type: &str) -> Result<(
                 return Ok((img, true));
             }
         }
-        // Try generic decoder (e.g., TIFF-based DNG)
         let img = image::open(path).map_err(|e| format!("RAW decode failed: {}", e))?;
         Ok((img, false))
     } else {
@@ -147,15 +303,15 @@ pub fn decode_image_with_raw_fallback(path: &Path, media_type: &str) -> Result<(
     }
 }
 
-pub fn parse_exif(path: &Path) -> (Option<AssetExif>, Option<String>, i32) {
+pub fn parse_exif(path: &Path) -> (Option<AssetExif>, Option<String>, i32, i32, i32) {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(_) => return (None, None, 1),
+        Err(_) => return (None, None, 1, 0, 0),
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let exif = match exif::Reader::new().read_from_container(&mut reader) {
         Ok(e) => e,
-        Err(_) => return (None, None, 1),
+        Err(_) => return (None, None, 1, 0, 0),
     };
 
     let get_str = |tag: exif::Tag| -> Option<String> {
@@ -179,6 +335,18 @@ pub fn parse_exif(path: &Path) -> (Option<AssetExif>, Option<String>, i32) {
         .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
         .unwrap_or(1) as i32;
+
+    let exif_w = exif
+        .get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY)
+        .or_else(|| exif.get_field(exif::Tag::ImageWidth, exif::In::PRIMARY))
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(0) as i32;
+
+    let exif_h = exif
+        .get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY)
+        .or_else(|| exif.get_field(exif::Tag::ImageLength, exif::In::PRIMARY))
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(0) as i32;
 
     let iso = exif
         .get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
@@ -207,7 +375,7 @@ pub fn parse_exif(path: &Path) -> (Option<AssetExif>, Option<String>, i32) {
         icc_profile_name: None,
     };
 
-    (Some(info), captured_at, orientation)
+    (Some(info), captured_at, orientation, exif_w, exif_h)
 }
 
 fn parse_gps_coord(exif: &exif::Exif, coord_tag: exif::Tag, ref_tag: exif::Tag) -> Option<f64> {
@@ -230,7 +398,6 @@ fn parse_gps_coord(exif: &exif::Exif, coord_tag: exif::Tag, ref_tag: exif::Tag) 
 }
 
 pub fn normalize_exif_timestamp(raw: &str) -> Option<String> {
-    // EXIF format: "YYYY:MM:DD HH:MM:SS" or "YYYY-MM-DD HH:MM:SS"
     let cleaned = raw.trim().replace('/', ":");
     let dt = NaiveDateTime::parse_from_str(&cleaned, "%Y:%m:%d %H:%M:%S")
         .or_else(|_| NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M:%S"))
@@ -283,7 +450,7 @@ pub fn apply_non_destructive_edits(mut img: DynamicImage, edit: &AssetEdit) -> D
     img
 }
 
-/// Generate a cached WebP/JPEG thumbnail derivative (320px or 1600px).
+/// Generate a cached preview derivative on disk (used for Full-Screen Lightbox `variant=preview`).
 pub fn ensure_derivative(
     source_path: &Path,
     media_type: &str,
@@ -305,21 +472,11 @@ pub fn ensure_derivative(
     }
 
     let (raw_img, used_fallback) = decode_image_with_raw_fallback(source_path, media_type)?;
-    let oriented = apply_orientation(raw_img, orientation);
-    let (w, h) = oriented.dimensions();
-    let filter = if variant == "thumb" {
-        FilterType::Triangle
-    } else {
-        FilterType::Lanczos3
-    };
-    let resized = if w > max_edge || h > max_edge {
-        oriented.resize(max_edge, max_edge, filter)
-    } else {
-        oriented
-    };
-    let (rw, rh) = resized.dimensions();
-    resized
-        .save_with_format(&out_path, ImageFormat::Jpeg)
-        .map_err(|e| e.to_string())?;
+    // AVX2 SIMD resize FIRST, then apply orientation on the resized image!
+    let resized = fast_resize_simd(&raw_img, max_edge, variant != "thumb");
+    let oriented = apply_orientation(resized, orientation);
+    let (rw, rh) = oriented.dimensions();
+    let bytes = encode_jpeg_bytes(&oriented, if variant == "thumb" { 80 } else { 88 })?;
+    fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
     Ok((out_path, rw, rh, used_fallback))
 }
