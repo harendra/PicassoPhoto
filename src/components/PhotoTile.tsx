@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
 import { Asset } from "../types";
 import { formatBytes, formatDuration, getAssetMediaUrl, onThumbReady } from "../lib/api";
+
+// Tracks asset IDs whose thumbnail has already loaded once in this session so re-mounted tiles
+// (when scrolling back or switching views) render immediately from cache with zero shimmer/race.
+const renderedThumbIds = new Set<string>();
 
 interface PhotoTileProps {
   asset: Asset;
@@ -27,15 +31,40 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
   }) => {
     const isVideo = a.mediaType === "video";
     const baseSrc = isVideo ? "" : getAssetMediaUrl(a, "thumb");
+    const imgRef = useRef<HTMLImageElement | null>(null);
+    const prevIdRef = useRef<string>(a.id);
+
     const [retryCount, setRetryCount] = useState(0);
     const [backfillBump, setBackfillBump] = useState(0);
-    const [status, setStatus] = useState<"loading" | "loaded" | "error">(isVideo || !baseSrc ? "error" : "loading");
+    const [status, setStatus] = useState<"loading" | "loaded" | "error">(() => {
+      if (isVideo || !baseSrc) return "error";
+      return renderedThumbIds.has(a.id) ? "loaded" : "loading";
+    });
 
+    // Only reset state if this mounted component instance is ever reused for a DIFFERENT asset ID
     useEffect(() => {
-      setRetryCount(0);
-      setBackfillBump(0);
-      setStatus(isVideo || !baseSrc ? "error" : "loading");
+      if (prevIdRef.current !== a.id) {
+        prevIdRef.current = a.id;
+        setRetryCount(0);
+        setBackfillBump(0);
+        if (isVideo || !baseSrc) {
+          setStatus("error");
+        } else {
+          setStatus(renderedThumbIds.has(a.id) ? "loaded" : "loading");
+        }
+      }
     }, [a.id, isVideo, baseSrc]);
+
+    // Immediately detect synchronously cached images (complete && naturalWidth > 0) before paint
+    useLayoutEffect(() => {
+      const img = imgRef.current;
+      if (!isVideo && img && img.complete && img.naturalWidth > 0) {
+        renderedThumbIds.add(a.id);
+        if (status !== "loaded") {
+          setStatus("loaded");
+        }
+      }
+    }, [a.id, isVideo, baseSrc, retryCount, backfillBump, status]);
 
     // Subscribe to background Phase-2 / startup thumbnail backfill ONLY when this tile isn't loaded yet
     useEffect(() => {
@@ -49,7 +78,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     // Bounded automatic retry on transient errors (e.g., during heavy scan I/O contention)
     useEffect(() => {
       if (isVideo || !baseSrc || status !== "error" || retryCount >= 2) return;
-      const delayMs = retryCount === 0 ? 900 : 2500;
+      const delayMs = retryCount === 0 ? 800 : 2200;
       const timer = window.setTimeout(() => {
         setRetryCount((c) => c + 1);
         setStatus("loading");
@@ -73,15 +102,15 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           selected ? "border-blue-500 ring-2 ring-blue-500/30" : "border-transparent hover:border-white/30"
         }`}
       >
-        {/* Subtle shimmer skeleton while thumbnail loads (never shows broken-link icon) */}
+        {/* Subtle shimmer skeleton underneath while thumbnail loads (never covers a decoded image) */}
         {status === "loading" && (
-          <div className="absolute inset-0 bg-gradient-to-br from-zinc-800/70 via-zinc-900/80 to-zinc-800/70 animate-pulse" />
+          <div className="absolute inset-0 z-0 bg-gradient-to-br from-zinc-800/70 via-zinc-900/80 to-zinc-800/70 animate-pulse" />
         )}
 
         {/* Styled fallback card for Videos or unsupported/offline images (zero ugly browser broken-image icon!) */}
         {status === "error" && (
           <div
-            className={`absolute inset-0 flex flex-col items-center justify-center p-2 text-center ${
+            className={`absolute inset-0 z-[1] flex flex-col items-center justify-center p-2 text-center ${
               isVideo
                 ? "bg-gradient-to-br from-slate-900 via-teal-950/80 to-slate-950"
                 : "bg-gradient-to-br from-zinc-800/90 via-zinc-900 to-zinc-950"
@@ -101,31 +130,36 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           </div>
         )}
 
-        {/* Actual Thumbnail Image — hidden until decoded, fades in smoothly */}
+        {/* Actual Thumbnail Image — always visible (never hidden with opacity-0) so cached tiles render on frame 0 */}
         {!isVideo && src && status !== "error" && (
           <img
+            ref={imgRef}
             src={src}
             alt=""
             decoding="async"
             draggable={false}
-            onLoad={() => setStatus("loaded")}
-            onError={() => setStatus("error")}
-            className={`w-full h-full object-cover transition-opacity duration-150 ${
-              status === "loaded" ? "opacity-100" : "opacity-0"
-            }`}
+            onLoad={() => {
+              renderedThumbIds.add(a.id);
+              setStatus("loaded");
+            }}
+            onError={() => {
+              renderedThumbIds.delete(a.id);
+              setStatus("error");
+            }}
+            className="relative z-[1] w-full h-full object-cover"
           />
         )}
 
         {/* Burst Count Badge (F13) */}
         {groupBursts && a.burstGroupId && (a.burstCount || 0) > 1 && (
-          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold flex items-center gap-1">
+          <span className="absolute top-1.5 left-1.5 z-[2] px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold flex items-center gap-1">
             <Layers className="w-3 h-3 text-blue-400" /> {a.burstCount}
           </span>
         )}
 
         {/* Video Duration Badge (F21) */}
         {isVideo && (
-          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold flex items-center gap-1">
+          <span className="absolute top-1.5 left-1.5 z-[2] px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold flex items-center gap-1">
             <Play className="w-2.5 h-2.5 fill-current" /> {formatDuration(a.durationMs)}
           </span>
         )}
@@ -133,7 +167,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         {/* Optional Quality Badge (F14) */}
         {showQualityBadges && a.qualityTier !== "unrated" && (
           <span
-            className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${
+            className={`absolute top-1.5 right-1.5 z-[2] px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${
               a.qualityTier === "hi"
                 ? "bg-emerald-600/90 text-white"
                 : a.qualityTier === "mid"
@@ -146,7 +180,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         )}
 
         {/* Favorite & Rating indicators */}
-        <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
+        <div className="absolute bottom-1.5 right-1.5 z-[2] flex items-center gap-1">
           {a.isFavorite && <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 drop-shadow" />}
           {a.rating > 0 && (
             <span className="px-1 rounded bg-black/65 text-amber-300 text-[9px] font-bold flex items-center gap-0.5">
@@ -156,7 +190,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         </div>
 
         {/* Hover Quick-Info Overlay */}
-        <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-100 absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent text-white text-[10px] leading-snug">
+        <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-100 absolute inset-x-0 bottom-0 z-[3] p-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent text-white text-[10px] leading-snug">
           <div className="font-semibold truncate">{a.fileName}</div>
           <div className="text-zinc-300 truncate">
             {formatBytes(a.fileSizeBytes)}

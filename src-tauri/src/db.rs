@@ -219,9 +219,10 @@ impl Database {
             return 0;
         }
 
+        // Keep startup backfill gentle (max 2 threads) so interactive browsing & media:// always have priority
         let thread_count = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 6))
-            .unwrap_or(4);
+            .map(|n| (n.get() / 4).clamp(1, 2))
+            .unwrap_or(2);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(thread_count)
             .build()

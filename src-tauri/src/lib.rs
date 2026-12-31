@@ -215,10 +215,11 @@ pub fn run() {
                 }
             }
 
-            // Quietly backfill any thumbnails still missing in thumbnails.db (e.g., if app closed during Phase 2)
+            // Quietly backfill any thumbnails still missing in thumbnails.db after initial UI load settles
             let db_backfill = Arc::clone(&db);
             let app_backfill = app.handle().clone();
             std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
                 let cancel = Arc::new(AtomicBool::new(false));
                 let _ = db_backfill.backfill_missing_thumbnails(cancel, |asset_ids| {
                     let _ = app_backfill.emit("library://thumbs-updated", asset_ids);

@@ -11,6 +11,7 @@ export interface DayGroup {
 
 export interface VirtualizedTimelineHandle {
   scrollToYear: (year: string) => void;
+  scrollToTop: () => void;
 }
 
 interface VirtualizedTimelineProps {
@@ -179,6 +180,12 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
               top: targetTop,
               behavior: distance > 4000 ? "auto" : "smooth",
             });
+          }
+        },
+        scrollToTop() {
+          if (scrollRef.current) {
+            scrollRef.current.scrollTop = 0;
+            setScrollTop(0);
           }
         },
       }),

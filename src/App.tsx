@@ -1,7 +1,9 @@
 import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar,
+  CornerLeftUp,
   Folder,
+  FolderOpen,
   Map as MapIcon,
   Users,
   FolderHeart,
@@ -64,6 +66,12 @@ import {
   subscribeScanProgress,
   subscribeThumbsUpdated,
 } from "./lib/api";
+import {
+  buildBreadcrumbs,
+  getImmediateSubfolders,
+  isDirectChildAsset,
+  normalizePath,
+} from "./lib/folderTree";
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
 import { MetadataPanel } from "./components/MetadataPanel";
@@ -96,6 +104,8 @@ export default function App() {
   const [people, setPeople] = useState(DEMO_PEOPLE);
 
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [activeSubfolderPath, setActiveSubfolderPath] = useState<string | null>(null);
+  const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [qualityFilter, setQualityFilter] = useState<QualityTier | "all">("all");
@@ -221,11 +231,68 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxState, showImportModal, showExportModal, showSettingsModal, pendingDelete, selectedIds, assets]);
 
+  // Folder View hierarchy state (scoped strictly to active folder / subfolder)
+  const activeFolder = useMemo(
+    () => (activeFolderId ? folders.find((f) => f.id === activeFolderId) || null : null),
+    [folders, activeFolderId]
+  );
+
+  const currentFolderPath = useMemo(
+    () => (activeFolder ? activeSubfolderPath || normalizePath(activeFolder.rootPath) : null),
+    [activeFolder, activeSubfolderPath]
+  );
+
+  const activeFolderAllAssets = useMemo(
+    () => (activeFolderId ? assets.filter((a) => !a.isTrashed && a.folderId === activeFolderId) : []),
+    [assets, activeFolderId]
+  );
+
+  const immediateSubfolders = useMemo(
+    () => (currentFolderPath ? getImmediateSubfolders(activeFolderAllAssets, currentFolderPath) : []),
+    [activeFolderAllAssets, currentFolderPath]
+  );
+
+  const folderBreadcrumbs = useMemo(
+    () => (activeFolder ? buildBreadcrumbs(activeFolder, currentFolderPath) : []),
+    [activeFolder, currentFolderPath]
+  );
+
+  const openLibraryFolder = useCallback((folder: LibraryFolder) => {
+    setViewMode("folders");
+    setActiveFolderId(folder.id);
+    setActiveSubfolderPath(normalizePath(folder.rootPath));
+    setSelectedFolderCardKey(null);
+    setActiveAlbum(null);
+    timelineRef.current?.scrollToTop();
+  }, []);
+
+  const openSubfolder = useCallback((subPath: string) => {
+    setActiveSubfolderPath(normalizePath(subPath));
+    setSelectedFolderCardKey(null);
+    timelineRef.current?.scrollToTop();
+  }, []);
+
+  const navigateFolderUp = useCallback(() => {
+    if (folderBreadcrumbs.length > 1) {
+      setActiveSubfolderPath(folderBreadcrumbs[folderBreadcrumbs.length - 2].path);
+      setSelectedFolderCardKey(null);
+    } else {
+      setActiveFolderId(null);
+      setActiveSubfolderPath(null);
+      setSelectedFolderCardKey(null);
+    }
+    timelineRef.current?.scrollToTop();
+  }, [folderBreadcrumbs]);
+
   // Filtered active assets
   const visibleAssets = useMemo(() => {
     let list = assets.filter((a) => !a.isTrashed);
-    if (viewMode === "folders" && activeFolderId) {
-      list = list.filter((a) => a.folderId === activeFolderId);
+    if (viewMode === "folders") {
+      // Folder View: ONLY show photos directly inside the active folder/subfolder (never from child subfolders!)
+      if (!activeFolderId || !currentFolderPath) {
+        return [];
+      }
+      list = list.filter((a) => a.folderId === activeFolderId && isDirectChildAsset(a.filePath, currentFolderPath));
     }
     if (activeAlbum) {
       if (!activeAlbum.isSmart) {
@@ -265,7 +332,15 @@ export default function App() {
       });
     }
 
-    // F5: Default sort — latest Day groups first (DESC), ascending time-of-day inside each day (ASC)
+    // Folder View: strictly chronological ASCENDING order (oldest -> newest)
+    if (viewMode === "folders") {
+      return [...list].sort((a, b) => {
+        if (a.effectiveDate === b.effectiveDate) return a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0;
+        return a.effectiveDate < b.effectiveDate ? -1 : 1;
+      });
+    }
+
+    // F5 Timeline: Default sort — latest Day groups first (DESC), ascending time-of-day inside each day (ASC)
     // Uses direct ISO-8601 code-point comparison (< / >) instead of localeCompare (~50x faster on 64k+ photos!)
     return [...list].sort((a, b) => {
       const dayA = a.effectiveDate.slice(0, 10);
@@ -274,7 +349,7 @@ export default function App() {
       if (a.effectiveDate === b.effectiveDate) return 0;
       return a.effectiveDate < b.effectiveDate ? -1 : 1;
     });
-  }, [assets, viewMode, activeFolderId, activeAlbum, qualityFilter, searchQuery, groupBursts]);
+  }, [assets, viewMode, activeFolderId, currentFolderPath, activeAlbum, qualityFilter, searchQuery, groupBursts]);
 
   // Group by Year -> Month -> Day (F5)
   const dayGroups = useMemo(() => {
@@ -663,11 +738,7 @@ export default function App() {
                       ? "bg-[var(--accent-soft)] text-blue-400"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                   }`}
-                  onClick={() => {
-                    setViewMode("folders");
-                    setActiveFolderId(f.id);
-                    setActiveAlbum(null);
-                  }}
+                  onClick={() => openLibraryFolder(f)}
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span
@@ -800,60 +871,153 @@ export default function App() {
                           </button>
                         ))}
                       </div>
-                      <span className="text-[var(--text-muted)]">{visibleAssets.length.toLocaleString()} items in view</span>
+                      <span className="text-[var(--text-muted)]">
+                        {visibleAssets.length.toLocaleString()} items in view
+                        {viewMode === "folders" && visibleAssets.length > 0 ? " · Chronological ↑" : ""}
+                      </span>
                     </div>
 
-                    {/* Folder View Top Strip (Scoped to Root / Immediate Child Folders with Breadcrumbs) */}
+                    {/* Folder View Explorer (Direct photos only + double-click to drill into subfolders) */}
                     {viewMode === "folders" && (
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                          <button
-                            onClick={() => setActiveFolderId(null)}
-                            className="hover:text-blue-400 font-medium"
-                          >
-                            All Indexed Folders
-                          </button>
-                          {activeFolderId && (
-                            <>
-                              <span>/</span>
-                              <span className="text-[var(--text-primary)] font-semibold">
-                                {folders.find((f) => f.id === activeFolderId)?.name}
-                              </span>
-                            </>
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {activeFolder && (
+                              <button
+                                onClick={navigateFolderUp}
+                                title="Go Up One Folder"
+                                className="px-2 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] flex items-center gap-1 mr-1"
+                              >
+                                <CornerLeftUp className="w-3.5 h-3.5" /> Up
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                setActiveFolderId(null);
+                                setActiveSubfolderPath(null);
+                                setSelectedFolderCardKey(null);
+                              }}
+                              className={`hover:text-blue-400 font-medium ${
+                                !activeFolder ? "text-[var(--text-primary)] font-semibold" : ""
+                              }`}
+                            >
+                              All Indexed Folders
+                            </button>
+                            {folderBreadcrumbs.map((crumb, idx) => {
+                              const isLast = idx === folderBreadcrumbs.length - 1;
+                              return (
+                                <React.Fragment key={crumb.path}>
+                                  <span className="text-[var(--text-muted)]">/</span>
+                                  {isLast ? (
+                                    <span className="text-[var(--text-primary)] font-semibold">{crumb.label}</span>
+                                  ) : (
+                                    <button
+                                      onClick={() => openSubfolder(crumb.path)}
+                                      className="hover:text-blue-400 font-medium"
+                                    >
+                                      {crumb.label}
+                                    </button>
+                                  )}
+                                </React.Fragment>
+                              );
+                            })}
+                          </div>
+                          {(!activeFolder || immediateSubfolders.length > 0) && (
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              Double-click a folder to open
+                            </span>
                           )}
                         </div>
-                        <div className="flex gap-3 overflow-x-auto pb-1">
-                          {folders.map((f) => {
-                            const cover = assets.find((a) => a.id === f.coverAssetId && !a.isTrashed);
-                            const isSelected = activeFolderId === f.id;
-                            return (
-                              <button
-                                key={f.id}
-                                onClick={() => setActiveFolderId(isSelected ? null : f.id)}
-                                className={`w-44 shrink-0 rounded-xl overflow-hidden border text-left transition ${
-                                  isSelected
-                                    ? "border-blue-500 ring-2 ring-blue-500/30"
-                                    : "border-[var(--border-subtle)] hover:border-blue-400/60"
-                                } bg-[var(--bg-panel)]`}
-                              >
-                                <div className="h-20 bg-black/40">
-                                  {cover && (
-                                    <img
-                                      src={getAssetMediaUrl(cover, "thumb")}
-                                      alt={f.name}
-                                      decoding="async"
-                                      className="w-full h-full object-cover"
-                                    />
-                                  )}
-                                </div>
-                                <div className="p-2 text-xs">
-                                  <div className="font-semibold truncate">{f.name}</div>
-                                  <div className="text-[10px] text-[var(--text-muted)]">{f.assetCount} items</div>
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
+
+                        {/* Root Library Folders (when at All Indexed Folders) */}
+                        {!activeFolder ? (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                            {folders.map((f) => {
+                              const cover = assets.find((a) => a.id === f.coverAssetId && !a.isTrashed);
+                              const isSelected = selectedFolderCardKey === f.id;
+                              return (
+                                <button
+                                  key={f.id}
+                                  onClick={() => setSelectedFolderCardKey(f.id)}
+                                  onDoubleClick={() => openLibraryFolder(f)}
+                                  className={`rounded-xl overflow-hidden border text-left transition select-none ${
+                                    isSelected
+                                      ? "border-blue-500 ring-2 ring-blue-500/30"
+                                      : "border-[var(--border-subtle)] hover:border-blue-400/60"
+                                  } bg-[var(--bg-panel)]`}
+                                >
+                                  <div className="h-24 bg-black/40 relative flex items-center justify-center">
+                                    {cover ? (
+                                      <img
+                                        src={getAssetMediaUrl(cover, "thumb")}
+                                        alt={f.name}
+                                        decoding="async"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Folder className="w-8 h-8 text-[var(--text-muted)]" />
+                                    )}
+                                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-blue-300 text-[10px] font-semibold flex items-center gap-1">
+                                      <Folder className="w-3 h-3" /> Root
+                                    </span>
+                                  </div>
+                                  <div className="p-2.5 text-xs">
+                                    <div className="font-semibold truncate">{f.name}</div>
+                                    <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                                      {f.assetCount.toLocaleString()} items
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : immediateSubfolders.length > 0 ? (
+                          /* Immediate Child Subfolders inside Active Folder */
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                            {immediateSubfolders.map((sub) => {
+                              const isSelected = selectedFolderCardKey === sub.path;
+                              return (
+                                <button
+                                  key={sub.path}
+                                  onClick={() => setSelectedFolderCardKey(sub.path)}
+                                  onDoubleClick={() => openSubfolder(sub.path)}
+                                  className={`rounded-xl overflow-hidden border text-left transition select-none ${
+                                    isSelected
+                                      ? "border-blue-500 ring-2 ring-blue-500/30"
+                                      : "border-[var(--border-subtle)] hover:border-blue-400/60"
+                                  } bg-[var(--bg-panel)]`}
+                                >
+                                  <div className="h-24 bg-black/40 relative flex items-center justify-center">
+                                    {sub.coverAsset && sub.coverAsset.mediaType !== "video" ? (
+                                      <img
+                                        src={getAssetMediaUrl(sub.coverAsset, "thumb")}
+                                        alt={sub.name}
+                                        decoding="async"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <FolderOpen className="w-8 h-8 text-blue-400/70" />
+                                    )}
+                                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-semibold flex items-center gap-1">
+                                      <Folder className="w-3 h-3 text-blue-400" />
+                                      {sub.subfolderCount > 0 ? `${sub.subfolderCount} sub` : "Folder"}
+                                    </span>
+                                  </div>
+                                  <div className="p-2.5 text-xs">
+                                    <div className="font-semibold truncate">{sub.name}</div>
+                                    <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                                      {sub.assetCount.toLocaleString()} item{sub.assetCount === 1 ? "" : "s"}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : visibleAssets.length === 0 ? (
+                          <div className="p-8 rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-xs text-[var(--text-secondary)]">
+                            No photos directly inside this folder.
+                          </div>
+                        ) : null}
                       </div>
                     )}
 
