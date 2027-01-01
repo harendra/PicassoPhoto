@@ -50,8 +50,62 @@ const DEFAULT_EDIT: AssetEdit = {
   autoTone: false,
 };
 
-// Track previews already decoded in WebView2 cache so revisiting or stepping into a preloaded image is 0ms crisp
-const loadedPreviewIds = new Set<string>();
+// Bounded LRU cache of pre-decoded HTMLImageElements so Chromium keeps their decoded bitmaps hot in memory,
+// enabling zero-blackout, single-frame atomic swaps when cycling images (just like FastStone Image Viewer).
+const DECODED_PREVIEW_CACHE_MAX = 14;
+const decodedPreviewCache = new Map<string, HTMLImageElement>();
+
+function cacheDecodedPreview(assetId: string, img: HTMLImageElement) {
+  if (decodedPreviewCache.has(assetId)) {
+    decodedPreviewCache.delete(assetId);
+  }
+  decodedPreviewCache.set(assetId, img);
+  if (decodedPreviewCache.size > DECODED_PREVIEW_CACHE_MAX) {
+    const oldestKey = decodedPreviewCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      decodedPreviewCache.delete(oldestKey);
+    }
+  }
+}
+
+function loadAndDecodeImage(url: string): { promise: Promise<HTMLImageElement>; cancel: () => void } {
+  const img = new Image();
+  let cancelled = false;
+  const promise = new Promise<HTMLImageElement>((resolve, reject) => {
+    img.onload = () => {
+      if (cancelled) {
+        reject(new Error("cancelled"));
+        return;
+      }
+      if (typeof img.decode === "function") {
+        img
+          .decode()
+          .then(() => {
+            if (!cancelled) resolve(img);
+            else reject(new Error("cancelled"));
+          })
+          .catch(() => {
+            // decode() can reject on some formats even when onload succeeded; still usable
+            if (!cancelled) resolve(img);
+            else reject(new Error("cancelled"));
+          });
+      } else {
+        resolve(img);
+      }
+    };
+    img.onerror = () => reject(new Error("load failed"));
+    img.src = url;
+  });
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+    },
+  };
+}
 
 // Serialize native OS fullscreen toggles so rapid Enter/Esc never races Win32 setFullscreen(true)/(false)
 let fullscreenQueue: Promise<void> = Promise.resolve();
@@ -102,9 +156,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
 }) => {
   const [index, setIndex] = useState(initialIndex);
   const current = assets[index];
-  const [previewReadyId, setPreviewReadyId] = useState<string | null>(() =>
-    current && loadedPreviewIds.has(current.id) ? current.id : null
-  );
+  // Double-buffered display state: keeps the previously decoded image fully painted on screen
+  // until the next image finishes offscreen decode(), guaranteeing ZERO blackout frames or flicker!
+  const [displayed, setDisplayed] = useState<{ assetId: string; src: string; isHighRes: boolean } | null>(() => {
+    if (!current || current.mediaType === "video") return null;
+    if (decodedPreviewCache.has(current.id)) {
+      return { assetId: current.id, src: getAssetMediaUrl(current, "preview"), isHighRes: true };
+    }
+    return { assetId: current.id, src: getAssetMediaUrl(current, "thumb"), isHighRes: false };
+  });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [loupeActive, setLoupeActive] = useState(false);
@@ -122,26 +182,30 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const idleTimerRef = useRef<number | null>(null);
   const lastWheelRef = useRef(0);
   const holdTimerRef = useRef<number | null>(null);
-  const previewImgRef = useRef<HTMLImageElement | null>(null);
-  const preloadImgRef = useRef<HTMLImageElement | null>(null);
+  const cancelActiveDecodeRef = useRef<(() => void) | null>(null);
+  const cancelPreloadRef = useRef<(() => void) | null>(null);
   const closingRef = useRef(false);
 
   const edit: AssetEdit = useMemo(() => ({ ...DEFAULT_EDIT, ...(current?.edit || {}) }), [current]);
-  const isPreviewReady = Boolean(current && (previewReadyId === current.id || loadedPreviewIds.has(current.id)));
+  const isCurrentHighResReady = Boolean(
+    current && displayed?.assetId === current.id && displayed.isHighRes
+  );
 
   const cancelPreload = useCallback(() => {
-    if (preloadImgRef.current) {
-      preloadImgRef.current.onload = null;
-      preloadImgRef.current.onerror = null;
-      preloadImgRef.current.src = "";
-      preloadImgRef.current = null;
+    if (cancelPreloadRef.current) {
+      cancelPreloadRef.current();
+      cancelPreloadRef.current = null;
     }
   }, []);
 
-  // Idempotent instant exit: abort pending preloads, unmount immediately (<16ms), and exit OS fullscreen cleanly
+  // Idempotent instant exit: abort pending decodes/preloads, unmount immediately (<16ms), and exit OS fullscreen cleanly
   const handleClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
+    if (cancelActiveDecodeRef.current) {
+      cancelActiveDecodeRef.current();
+      cancelActiveDecodeRef.current = null;
+    }
     cancelPreload();
     if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
@@ -153,6 +217,10 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   useEffect(() => {
     setNativeFullscreen(true);
     return () => {
+      if (cancelActiveDecodeRef.current) {
+        cancelActiveDecodeRef.current();
+        cancelActiveDecodeRef.current = null;
+      }
       cancelPreload();
       if (!closingRef.current) {
         closingRef.current = true;
@@ -161,28 +229,81 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     };
   }, [cancelPreload]);
 
-  // Synchronously detect already-cached high-res preview images before paint (prevents stuck blurry thumbs)
+  // Double-buffered zero-blackout image loader:
+  // Keeps the previous photo on screen with ZERO black flash while decoding the next photo offscreen via img.decode(),
+  // then performs an atomic single-frame buffer swap onto the single persistent <img decoding="sync" />!
   useLayoutEffect(() => {
+    if (cancelActiveDecodeRef.current) {
+      cancelActiveDecodeRef.current();
+      cancelActiveDecodeRef.current = null;
+    }
     if (!current || current.mediaType === "video") return;
-    if (loadedPreviewIds.has(current.id)) {
-      setPreviewReadyId(current.id);
+
+    const previewUrl = getAssetMediaUrl(current, "preview");
+    // Instant 0ms swap if already decoded in our hot LRU cache!
+    if (decodedPreviewCache.has(current.id)) {
+      setDisplayed({ assetId: current.id, src: previewUrl, isHighRes: true });
       return;
     }
-    const img = previewImgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      loadedPreviewIds.add(current.id);
-      setPreviewReadyId(current.id);
-    }
+
+    let stale = false;
+    const req = loadAndDecodeImage(previewUrl);
+    cancelActiveDecodeRef.current = req.cancel;
+
+    // Only show a decoded thumbnail fallback if high-res takes >90ms (e.g., cold 50MB RAW) —
+    // for fast JPEGs (<40ms) we keep the previous image painted until high-res swaps in atomically!
+    let cancelThumb: (() => void) | null = null;
+    const thumbTimer = window.setTimeout(() => {
+      if (stale || closingRef.current) return;
+      const thumbUrl = getAssetMediaUrl(current, "thumb");
+      const thumbReq = loadAndDecodeImage(thumbUrl);
+      cancelThumb = thumbReq.cancel;
+      thumbReq.promise
+        .then(() => {
+          if (!stale && !closingRef.current) {
+            setDisplayed((prev) =>
+              prev && prev.assetId === current.id && prev.isHighRes
+                ? prev
+                : { assetId: current.id, src: thumbUrl, isHighRes: false }
+            );
+          }
+        })
+        .catch(() => {});
+    }, 90);
+
+    req.promise
+      .then((img) => {
+        window.clearTimeout(thumbTimer);
+        if (cancelThumb) cancelThumb();
+        cacheDecodedPreview(current.id, img);
+        if (!stale && !closingRef.current) {
+          setDisplayed({ assetId: current.id, src: previewUrl, isHighRes: true });
+        }
+      })
+      .catch(() => {
+        // On preview failure, fall back to thumbnail if not already shown
+        if (!stale && !closingRef.current) {
+          const thumbUrl = getAssetMediaUrl(current, "thumb");
+          setDisplayed({ assetId: current.id, src: thumbUrl, isHighRes: false });
+        }
+      });
+
+    return () => {
+      stale = true;
+      window.clearTimeout(thumbTimer);
+      req.cancel();
+      if (cancelThumb) cancelThumb();
+    };
   }, [current]);
 
   // Gentle, cancelable sequential look-ahead preloader: ONLY starts AFTER current high-res photo finishes,
-  // preloading index+1 then index-1 one at a time so Chromium's 6-connection pool is NEVER saturated!
+  // pre-decoding index+1 then index-1 into decodedPreviewCache so arrow-key stepping is 0ms & zero-blackout!
   useEffect(() => {
     cancelPreload();
-    if (!current || !isPreviewReady || closingRef.current) return;
+    if (!current || !isCurrentHighResReady || closingRef.current) return;
 
     const queue = [assets[index + 1], assets[index - 1]].filter(
-      (a): a is Asset => Boolean(a && a.mediaType !== "video" && !loadedPreviewIds.has(a.id))
+      (a): a is Asset => Boolean(a && a.mediaType !== "video" && !decodedPreviewCache.has(a.id))
     );
     if (queue.length === 0) return;
 
@@ -190,25 +311,25 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     const loadNext = (pos: number) => {
       if (cancelled || closingRef.current || pos >= queue.length) return;
       const target = queue[pos];
-      const img = new Image();
-      preloadImgRef.current = img;
-      img.onload = () => {
-        loadedPreviewIds.add(target.id);
-        if (!cancelled) loadNext(pos + 1);
-      };
-      img.onerror = () => {
-        if (!cancelled) loadNext(pos + 1);
-      };
-      img.src = getAssetMediaUrl(target, "preview");
+      const req = loadAndDecodeImage(getAssetMediaUrl(target, "preview"));
+      cancelPreloadRef.current = req.cancel;
+      req.promise
+        .then((img) => {
+          cacheDecodedPreview(target.id, img);
+          if (!cancelled) loadNext(pos + 1);
+        })
+        .catch(() => {
+          if (!cancelled) loadNext(pos + 1);
+        });
     };
 
-    const timer = window.setTimeout(() => loadNext(0), 60);
+    const timer = window.setTimeout(() => loadNext(0), 50);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       cancelPreload();
     };
-  }, [assets, index, current, isPreviewReady, cancelPreload]);
+  }, [assets, index, current, isCurrentHighResReady, cancelPreload]);
 
   // Slideshow timer (F20)
   useEffect(() => {
@@ -379,43 +500,23 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           />
         ) : (
           <div className="relative w-screen h-screen flex items-center justify-center">
-            {/* Instant Zero-Flash Stage 1: Cached thumbnail stays underneath ONLY until crisp high-res preview paints */}
-            {!isPreviewReady && (
+            {/* Single persistent double-buffered <img> with decoding="sync" on pre-decoded URLs:
+                swaps directly from Image A -> Image B in ONE atomic frame with ZERO black flash or flicker! */}
+            {displayed && (
               <img
-                key={`thumb-${current.id}`}
-                src={getAssetMediaUrl(current, "thumb")}
-                alt=""
+                src={displayed.src}
+                alt={current.fileName}
                 draggable={false}
+                decoding="sync"
                 style={{
                   filter: cssFilter,
                   transform: cssTransform,
                   transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
+                  transition: loupeActive ? "none" : "transform 160ms ease-out",
                 }}
-                className="absolute inset-0 z-0 w-screen h-screen object-contain"
+                className="w-screen h-screen object-contain"
               />
             )}
-            {/* Stage 2: Dedicated keyed high-resolution preview (never recycled across images, paints crisp on frame 0 when cached) */}
-            <img
-              key={`preview-${current.id}`}
-              ref={previewImgRef}
-              src={getAssetMediaUrl(current, "preview")}
-              alt={current.fileName}
-              draggable={false}
-              decoding="async"
-              fetchPriority="high"
-              onLoad={() => {
-                loadedPreviewIds.add(current.id);
-                setPreviewReadyId(current.id);
-              }}
-              style={{
-                filter: cssFilter,
-                transform: cssTransform,
-                transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
-                transition: loupeActive ? "none" : "transform 160ms ease-out",
-                opacity: isPreviewReady ? 1 : 0,
-              }}
-              className="relative z-[1] w-screen h-screen object-contain"
-            />
           </div>
         )}
 

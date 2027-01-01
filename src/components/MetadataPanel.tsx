@@ -36,12 +36,29 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [previewErr, setPreviewErr] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
     setPreviewErr(false);
+    setRetryCount(0);
+    setEditingLocation(false);
   }, [asset?.id]);
 
-  if (!asset) return null;
+  // Retry once on transient thumbnail load failure so sidebar preview stays reliable
+  useEffect(() => {
+    if (!previewErr || retryCount >= 2 || !asset || asset.mediaType === "video") return;
+    const timer = window.setTimeout(() => {
+      setRetryCount((c) => c + 1);
+      setPreviewErr(false);
+    }, retryCount === 0 ? 700 : 1800);
+    return () => window.clearTimeout(timer);
+  }, [previewErr, retryCount, asset]);
+
+  const baseThumbUrl = asset && asset.mediaType !== "video" ? getAssetMediaUrl(asset, "thumb") : "";
+  const thumbUrl =
+    baseThumbUrl && retryCount > 0
+      ? `${baseThumbUrl}${baseThumbUrl.includes("?") ? "&" : "?"}mr=${retryCount}`
+      : baseThumbUrl;
 
   return (
     <aside className="w-80 shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col h-full overflow-hidden">
@@ -58,13 +75,21 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
         </button>
       </div>
 
+      {!asset ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-xs text-[var(--text-muted)] space-y-2">
+          <ImageIcon className="w-8 h-8 opacity-40" />
+          <div className="font-medium text-[var(--text-secondary)]">No photo selected</div>
+          <div>Click any photo in the grid to inspect its EXIF metadata, file path, and location.</div>
+        </div>
+      ) : (
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
         {/* Preview & File Name */}
         <div className="space-y-2">
           <div className="aspect-[3/2] w-full rounded-lg overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center">
-            {asset.mediaType !== "video" && !previewErr ? (
+            {asset.mediaType !== "video" && thumbUrl && !previewErr ? (
               <img
-                src={getAssetMediaUrl(asset, "thumb")}
+                key={`${asset.id}-${retryCount}`}
+                src={thumbUrl}
                 alt=""
                 decoding="async"
                 onError={() => setPreviewErr(true)}
@@ -280,6 +305,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
           </div>
         )}
       </div>
+      )}
     </aside>
   );
 };

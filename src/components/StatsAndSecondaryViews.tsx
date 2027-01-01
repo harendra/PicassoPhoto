@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
   BarChart3,
-  Copy,
   Users,
   FolderHeart,
   Trash2,
@@ -142,92 +141,6 @@ export const StatsDashboard: React.FC<{
           <span className="text-xs font-mono w-14 text-right">{cacheLimitGb} GB</span>
         </div>
       </div>
-    </div>
-  );
-};
-
-/* ================= F9: DUPLICATES REVIEW VIEW ================= */
-export const DuplicatesView: React.FC<{
-  assets: Asset[];
-  onRequestDelete: (assetIds: string[]) => void;
-}> = ({ assets, onRequestDelete }) => {
-  const groups = useMemo(() => {
-    const map = new Map<string, Asset[]>();
-    assets
-      .filter((a) => !a.isTrashed && a.sha256Hash)
-      .forEach((a) => {
-        const arr = map.get(a.sha256Hash) || [];
-        arr.push(a);
-        map.set(a.sha256Hash, arr);
-      });
-    return Array.from(map.values()).filter((g) => g.length > 1);
-  }, [assets]);
-
-  return (
-    <div className="p-6 overflow-y-auto h-full space-y-5">
-      <div>
-        <h2 className="text-xl font-bold flex items-center gap-2">
-          <Copy className="w-5 h-5 text-amber-400" /> Duplicate Image Detection (F9)
-        </h2>
-        <p className="text-xs text-[var(--text-secondary)]">
-          Exact SHA-256 & perceptual duplicates (RAW+JPEG pairs and F7/F15 provenance exports are automatically
-          excluded). Deleting redundant copies always requires explicit user approval.
-        </p>
-      </div>
-
-      {groups.length === 0 ? (
-        <div className="p-10 text-center rounded-xl border border-dashed border-[var(--border-subtle)] text-sm text-[var(--text-secondary)]">
-          No active duplicates detected in your library.
-        </div>
-      ) : (
-        groups.map((grp, idx) => (
-          <div
-            key={idx}
-            className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-3"
-          >
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-amber-300">
-                Exact SHA-256 Match · {grp.length} copies · {formatBytes(grp[0].fileSizeBytes * (grp.length - 1))}{" "}
-                reclaimable
-              </span>
-              <button
-                onClick={() => onRequestDelete(grp.slice(1).map((a) => a.id))}
-                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium flex items-center gap-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Trash Redundant Copy...
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {grp.map((a, i) => (
-                <div
-                  key={a.id}
-                  className="flex gap-3 p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]"
-                >
-                  <img
-                    src={getAssetMediaUrl(a, "thumb")}
-                    alt={a.fileName}
-                    className="w-24 h-20 rounded object-cover shrink-0"
-                  />
-                  <div className="min-w-0 text-xs space-y-1">
-                    <div className="font-semibold flex items-center gap-2">
-                      <span className="truncate">{a.fileName}</span>
-                      {i === 0 && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                          Keep
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)] truncate">{a.filePath}</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      {a.width} × {a.height} · {formatBytes(a.fileSizeBytes)}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ))
-      )}
     </div>
   );
 };

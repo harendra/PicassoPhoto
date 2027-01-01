@@ -80,9 +80,9 @@ import {
   VirtualizedTimelineHandle,
   VisibleDateInfo,
 } from "./components/VirtualizedTimeline";
+import { DuplicatesView } from "./components/DuplicatesView";
 import {
   AlbumsView,
-  DuplicatesView,
   PeopleView,
   StatsDashboard,
   TrashView,
@@ -120,7 +120,7 @@ export default function App() {
   const [cacheLimitGb, setCacheLimitGb] = useState(10);
 
   // Selection & Photo Tray
-  const [selectedIds, setSelectedIds] = useState<string[]>(["a-1"]);
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => (isTauriRuntime() ? [] : ["a-1"]));
   const [trayIds, setTrayIds] = useState<string[]>([]);
   // F6 Conflict Fix: Side Panel remembers explicit closed state across single & multi-select clicks
   const [metadataPanelOpen, setMetadataPanelOpen] = useState(true);
@@ -707,7 +707,15 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setMetadataPanelOpen((v) => !v)}
+            onClick={() => {
+              setMetadataPanelOpen((v) => {
+                const next = !v;
+                if (next && !primarySelected && visibleAssets.length > 0) {
+                  setSelectedIds([visibleAssets[0].id]);
+                }
+                return next;
+              });
+            }}
             title="Toggle Metadata Side Panel (I)"
             className={`p-1.5 rounded-lg border ${
               metadataPanelOpen
@@ -833,7 +841,16 @@ export default function App() {
               }}
             />
           ) : viewMode === "duplicates" ? (
-            <DuplicatesView assets={assets} onRequestDelete={(ids) => requestDeleteByIds(ids)} />
+            <DuplicatesView
+              assets={assets}
+              thumbSize={thumbSize}
+              onRequestDelete={(ids) => requestDeleteByIds(ids)}
+              onReveal={async (id) => {
+                await desktopApi.revealInFileManager(id);
+                notify("Revealed in OS File Manager");
+              }}
+              onOpenAsset={(a) => handleOpenAsset(a)}
+            />
           ) : viewMode === "people" ? (
             <PeopleView
               people={people}
@@ -1160,8 +1177,8 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT METADATA SIDE PANEL (Respects explicit user close state) */}
-        {metadataPanelOpen && primarySelected && viewMode !== "stats" && viewMode !== "trash" && (
+        {/* RIGHT METADATA SIDE PANEL (Always mounts when open; respects explicit user close state) */}
+        {metadataPanelOpen && viewMode !== "stats" && viewMode !== "trash" && viewMode !== "duplicates" && (
           <MetadataPanel
             asset={primarySelected}
             selectedCount={selectedIds.length}
