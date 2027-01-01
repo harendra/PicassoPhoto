@@ -204,6 +204,7 @@ pub struct ImportProgressEvent {
     pub target_root_path: String,
     pub album_name: Option<String>,
     pub add_to_library: bool,
+    pub phase: String, // scanning | copying | indexing | done | cancelled
     pub total_files: usize,
     pub processed_files: usize,
     pub remaining_files: usize,
@@ -213,6 +214,9 @@ pub struct ImportProgressEvent {
     pub error_count: usize,
     pub total_bytes: u64,
     pub copied_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+    pub elapsed_seconds: u64,
     pub current_file: String,
     pub current_dest_path: String,
     pub current_media_type: String,

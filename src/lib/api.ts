@@ -518,6 +518,18 @@ export function formatDuration(ms?: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+export function formatEta(seconds?: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "Calculating...";
+  if (seconds === 0) return "< 1s";
+  const total = Math.ceil(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
 /** Query OpenStreetMap Nominatim for place name -> coordinates (F16). */
 export async function searchOpenStreetMap(query: string): Promise<Array<{ lat: number; lon: number; displayName: string }>> {
   const q = query.trim();

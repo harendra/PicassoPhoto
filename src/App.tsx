@@ -59,6 +59,7 @@ import {
   deriveProgramName,
   desktopApi,
   ExportProgressEvent,
+  formatEta,
   getAssetMediaUrl,
   getAssetMediaUrlById,
   isTauriRuntime,
@@ -1426,6 +1427,7 @@ export default function App() {
           targetRootPath: req.targetRootPath,
           albumName: req.albumName || null,
           addToLibrary: req.addToLibrary !== false,
+          phase: "done",
           totalFiles: 0,
           processedFiles: 0,
           remainingFiles: 0,
@@ -1435,6 +1437,9 @@ export default function App() {
           errorCount: 0,
           totalBytes: 0,
           copiedBytes: 0,
+          bytesPerSec: 0,
+          etaSeconds: 0,
+          elapsedSeconds: 0,
           currentFile: "Preview mode complete",
           currentDestPath: req.targetRootPath,
           currentMediaType: "",
@@ -1762,6 +1767,10 @@ export default function App() {
                     ? "Stopped"
                     : importProgress.done
                     ? "Done"
+                    : importProgress.phase === "indexing"
+                    ? "Indexing"
+                    : importProgress.etaSeconds != null
+                    ? `~${formatEta(importProgress.etaSeconds)}`
                     : `${importProgress.remainingFiles} left`}
                 </span>
               </button>

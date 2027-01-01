@@ -42,6 +42,7 @@ import {
 import {
   desktopApi,
   formatBytes,
+  formatEta,
   getAssetMediaUrl,
   isTauriRuntime,
   pickNativeFolder,
@@ -353,6 +354,14 @@ export const ImportModal: React.FC<{
                     <span className="px-2 py-0.5 rounded bg-blue-600/20 text-blue-300 font-semibold">
                       ~{formatBytes(sourcePreview.newBytes)} to import
                     </span>
+                    {sourcePreview.newBytes > 0 && (
+                      <span
+                        className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-medium flex items-center gap-1"
+                        title="Rough estimate assuming ~100 MB/s UHS-II / USB 3.0 card reader; live ETA updates automatically from actual card speed once copying starts"
+                      >
+                        <Clock className="w-3 h-3" /> Est. ~{formatEta(Math.max(1, sourcePreview.newBytes / (100 * 1024 * 1024)))}
+                      </span>
+                    )}
                   </div>
                   {skipDuplicates && sourcePreview.duplicateCount > 0 && (
                     <span className="text-[10px] text-[var(--text-muted)]">
@@ -563,7 +572,7 @@ export const ImportModal: React.FC<{
 
         <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
           <span className="text-[11px] text-[var(--text-muted)]">
-            Copies in background so you can keep browsing PicassoPhoto.
+            High-speed background copy (2 parallel streams, 4 MB buffers; indexing runs after copy).
           </span>
           <div className="flex gap-2">
             <button onClick={onClose} className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs">
@@ -592,12 +601,17 @@ export const CopyInProgressView: React.FC<{
   onOpenDestination: (destDir: string) => void;
   onDismiss: () => void;
 }> = ({ status, onCancelCopy, onOpenDestination, onDismiss }) => {
+  const isIndexingPhase = status.phase === "indexing" && !status.done;
   const pct =
-    status.totalFiles > 0
+    status.totalBytes > 0
+      ? Math.min(100, Math.round((status.copiedBytes / status.totalBytes) * 100))
+      : status.totalFiles > 0
       ? Math.min(100, Math.round((status.processedFiles / status.totalFiles) * 100))
       : status.done
       ? 100
       : 0;
+  const speedLabel =
+    status.bytesPerSec > 0 ? `${(status.bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s` : "Measuring...";
 
   return (
     <div className="flex-1 overflow-y-auto p-6">
@@ -612,6 +626,8 @@ export const CopyInProgressView: React.FC<{
                     ? "bg-amber-500/20 text-amber-400"
                     : status.done
                     ? "bg-emerald-500/20 text-emerald-400"
+                    : isIndexingPhase
+                    ? "bg-indigo-500/20 text-indigo-300"
                     : "bg-blue-500/20 text-blue-400"
                 }`}
               >
@@ -629,12 +645,16 @@ export const CopyInProgressView: React.FC<{
                     ? "Camera Import Cancelled"
                     : status.done
                     ? "Camera Import Complete"
-                    : "Camera Import — Copy in Progress"}
+                    : isIndexingPhase
+                    ? "Card Copy Complete — Indexing on Destination Drive"
+                    : "Camera Import — High-Speed Copy in Progress"}
                 </h2>
                 <p className="text-xs text-[var(--text-secondary)]">
                   {status.done
-                    ? `Finished processing ${status.processedFiles.toLocaleString()} of ${status.totalFiles.toLocaleString()} files.`
-                    : "You can continue browsing, viewing, and organizing photos while copying runs in the background."}
+                    ? `Finished processing ${status.processedFiles.toLocaleString()} of ${status.totalFiles.toLocaleString()} files in ${formatEta(status.elapsedSeconds)} (${speedLabel} avg).`
+                    : isIndexingPhase
+                    ? "All files are copied — you can safely eject your camera card while thumbnails & EXIF index on your drive."
+                    : "Using 2 parallel sequential streams with 4 MB buffers. You can keep browsing PicassoPhoto while copying runs."}
                 </p>
               </div>
             </div>
@@ -647,7 +667,7 @@ export const CopyInProgressView: React.FC<{
               >
                 <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Open Destination
               </button>
-              {!status.done ? (
+              {!status.done && !isIndexingPhase ? (
                 <button
                   type="button"
                   onClick={() => onCancelCopy(status.jobId)}
@@ -655,7 +675,7 @@ export const CopyInProgressView: React.FC<{
                 >
                   Cancel Copy
                 </button>
-              ) : (
+              ) : status.done ? (
                 <button
                   type="button"
                   onClick={onDismiss}
@@ -663,14 +683,32 @@ export const CopyInProgressView: React.FC<{
                 >
                   Dismiss
                 </button>
-              )}
+              ) : null}
             </div>
           </div>
 
-          {/* Progress Bar */}
+          {/* Safe-to-eject banner during post-copy SSD indexing */}
+          {isIndexingPhase && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-xs flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Safe to eject camera card.</strong> Raw copy completed at {speedLabel}; indexing photos in the
+                background on your destination drive now.
+              </span>
+            </div>
+          )}
+
+          {/* Byte-Accurate Progress Bar + Live ETA & Speed */}
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[var(--text-primary)]">{pct}% complete</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <span>{pct}% complete</span>
+                {!status.done && !isIndexingPhase && (
+                  <span className="px-2 py-0.5 rounded bg-blue-600/20 text-blue-300 font-mono text-[11px]">
+                    Est. {formatEta(status.etaSeconds)} left · {speedLabel}
+                  </span>
+                )}
+              </span>
               <span className="font-mono text-[var(--text-secondary)]">
                 {status.processedFiles.toLocaleString()} / {status.totalFiles.toLocaleString()} files ·{" "}
                 {formatBytes(status.copiedBytes)} / {formatBytes(status.totalBytes)}
@@ -678,11 +716,13 @@ export const CopyInProgressView: React.FC<{
             </div>
             <div className="h-2.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
               <div
-                className={`h-full transition-all duration-200 ${
+                className={`h-full transition-all duration-150 ${
                   status.cancelled
                     ? "bg-amber-500"
                     : status.done
                     ? "bg-emerald-500"
+                    : isIndexingPhase
+                    ? "bg-indigo-500 animate-pulse"
                     : "bg-gradient-to-r from-blue-500 to-indigo-400"
                 }`}
                 style={{ width: `${pct}%` }}
@@ -695,7 +735,7 @@ export const CopyInProgressView: React.FC<{
             <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-1 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] uppercase tracking-wider font-semibold text-[var(--text-muted)]">
-                  Currently Copying
+                  {isIndexingPhase ? "Post-Copy Indexing" : "Currently Copying"}
                 </span>
                 {status.currentMediaType && (
                   <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono text-[10px] uppercase">
@@ -714,30 +754,33 @@ export const CopyInProgressView: React.FC<{
             </div>
           )}
 
-          {/* Metric Breakdown Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+          {/* Metric Breakdown Grid (includes Estimated Time Remaining & Transfer Speed) */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
             <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Copied</div>
-              <div className="text-lg font-bold text-emerald-400 mt-0.5">{status.copiedCount.toLocaleString()}</div>
-            </div>
-            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Remaining</div>
-              <div className="text-lg font-bold text-blue-400 mt-0.5">{status.remainingFiles.toLocaleString()}</div>
-            </div>
-            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Duplicates Skipped</div>
-              <div className="text-lg font-bold text-[var(--text-secondary)] mt-0.5">
-                {status.skippedDuplicates.toLocaleString()}
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Est. Time Left</div>
+              <div className="text-base font-bold text-indigo-300 mt-0.5">
+                {status.done ? "Done" : isIndexingPhase ? "Indexing" : formatEta(status.etaSeconds)}
               </div>
             </div>
             <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Errors</div>
-              <div
-                className={`text-lg font-bold mt-0.5 ${
-                  status.errorCount > 0 ? "text-rose-400" : "text-[var(--text-muted)]"
-                }`}
-              >
-                {status.errorCount.toLocaleString()}
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Speed</div>
+              <div className="text-base font-bold text-cyan-300 mt-0.5">{speedLabel}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Copied</div>
+              <div className="text-base font-bold text-emerald-400 mt-0.5">{status.copiedCount.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Remaining</div>
+              <div className="text-base font-bold text-blue-400 mt-0.5">{status.remainingFiles.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Skipped / Errors</div>
+              <div className="text-base font-bold text-[var(--text-secondary)] mt-0.5">
+                {status.skippedDuplicates.toLocaleString()}
+                {status.errorCount > 0 && (
+                  <span className="text-rose-400 ml-1">/ {status.errorCount} err</span>
+                )}
               </div>
             </div>
           </div>

@@ -204,6 +204,7 @@ export interface ImportProgressEvent {
   targetRootPath: string;
   albumName?: string | null;
   addToLibrary: boolean;
+  phase: "scanning" | "copying" | "indexing" | "done" | "cancelled";
   totalFiles: number;
   processedFiles: number;
   remainingFiles: number;
@@ -213,6 +214,9 @@ export interface ImportProgressEvent {
   errorCount: number;
   totalBytes: number;
   copiedBytes: number;
+  bytesPerSec: number;
+  etaSeconds?: number | null;
+  elapsedSeconds: number;
   currentFile: string;
   currentDestPath: string;
   currentMediaType: string;
