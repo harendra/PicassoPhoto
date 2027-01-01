@@ -572,7 +572,7 @@ export const ImportModal: React.FC<{
 
         <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
           <span className="text-[11px] text-[var(--text-muted)]">
-            High-speed background copy (2 parallel streams, 4 MB buffers; indexing runs after copy).
+            Copies in background so you can keep browsing.
           </span>
           <div className="flex gap-2">
             <button onClick={onClose} className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs">
@@ -647,15 +647,19 @@ export const CopyInProgressView: React.FC<{
                     ? "Camera Import Complete"
                     : isIndexingPhase
                     ? "Card Copy Complete — Indexing on Destination Drive"
-                    : "Camera Import — High-Speed Copy in Progress"}
+                    : "Camera Import - Copy in Progress"}
                 </h2>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  {status.done
-                    ? `Finished processing ${status.processedFiles.toLocaleString()} of ${status.totalFiles.toLocaleString()} files in ${formatEta(status.elapsedSeconds)} (${speedLabel} avg).`
-                    : isIndexingPhase
-                    ? "All files are copied — you can safely eject your camera card while thumbnails & EXIF index on your drive."
-                    : "Using 2 parallel sequential streams with 4 MB buffers. You can keep browsing PicassoPhoto while copying runs."}
-                </p>
+                {status.done ? (
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Finished processing {status.processedFiles.toLocaleString()} of {status.totalFiles.toLocaleString()}{" "}
+                    files in {formatEta(status.elapsedSeconds)} ({speedLabel} avg).
+                  </p>
+                ) : isIndexingPhase ? (
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    All files are copied — you can safely eject your camera card while thumbnails &amp; EXIF index on
+                    your drive.
+                  </p>
+                ) : null}
               </div>
             </div>
 
