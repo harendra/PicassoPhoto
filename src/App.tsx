@@ -191,6 +191,16 @@ export default function App() {
   const lastScanRefreshRef = useRef<number>(0);
   const refreshSeqRef = useRef<number>(0);
   const timelineRef = useRef<VirtualizedTimelineHandle | null>(null);
+  const selectedIdsRef = useRef<string[]>(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const assetsRef = useRef<Asset[]>(assets);
+  assetsRef.current = assets;
+  const groupBurstsRef = useRef<boolean>(groupBursts);
+  groupBurstsRef.current = groupBursts;
+  const contextMenuRef = useRef(contextMenu);
+  contextMenuRef.current = contextMenu;
+  const folderContextMenuRef = useRef(folderContextMenu);
+  folderContextMenuRef.current = folderContextMenu;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -617,8 +627,10 @@ export default function App() {
     searchQuery,
     groupBursts,
   ]);
+  const visibleAssetsRef = useRef<Asset[]>(visibleAssets);
+  visibleAssetsRef.current = visibleAssets;
 
-  // Global keyboard shortcuts (I for Info Panel, Ctrl+A to select all in view, Delete for Approved Trash)
+  // Global keyboard shortcuts (I for Info Panel, Ctrl+A to select all in view, Esc to deselect, Delete for Trash)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -643,7 +655,10 @@ export default function App() {
           setSelectedIds(visibleAssets.map((a) => a.id));
         }
       } else if (e.key.toLowerCase() === "i") setMetadataPanelOpen((v) => !v);
-      else if (e.key === "Delete" && selectedIds.length > 0) {
+      else if (e.key === "Escape" && !contextMenu && !folderContextMenu && selectedIds.length > 0) {
+        setSelectedIds([]);
+        setSelectedFolderCardKey(null);
+      } else if (e.key === "Delete" && selectedIds.length > 0) {
         const targets = assets.filter((a) => selectedIds.includes(a.id) && !a.isTrashed);
         if (targets.length > 0) setPendingDelete({ assets: targets });
       }
@@ -659,6 +674,8 @@ export default function App() {
     locationTargetIds,
     pendingDelete,
     pendingRemoveFolder,
+    contextMenu,
+    folderContextMenu,
     selectedIds,
     assets,
     viewMode,
@@ -724,18 +741,41 @@ export default function App() {
     ) {
       return;
     }
-    await desktopApi.batchUpdate({
-      assetIds: [assetId],
-      isFavorite: patch.isFavorite,
-      rating: patch.rating,
-      flag: patch.flag,
-      colorLabel: patch.colorLabel,
-      qualityTier: patch.qualityTier,
-      locationLat: patch.locationLat,
-      locationLon: patch.locationLon,
-      locationPlaceName: patch.locationPlaceName,
-    });
+    try {
+      await desktopApi.batchUpdate({
+        assetIds: [assetId],
+        isFavorite: patch.isFavorite,
+        rating: patch.rating,
+        flag: patch.flag,
+        colorLabel: patch.colorLabel,
+        qualityTier: patch.qualityTier,
+        locationLat: patch.locationLat,
+        locationLon: patch.locationLon,
+        locationPlaceName: patch.locationPlaceName,
+      });
+    } catch (e) {
+      notify(`Failed to save changes: ${String(e)}`);
+    }
   };
+
+  const expandTargetIdsWithBursts = useCallback((ids: string[]): string[] => {
+    if (!groupBurstsRef.current || ids.length === 0) return ids;
+    const all = assetsRef.current;
+    const idSet = new Set(ids);
+    const burstGroups = new Set<string>();
+    for (const a of all) {
+      if (!a.isTrashed && idSet.has(a.id) && a.burstGroupId) {
+        burstGroups.add(a.burstGroupId);
+      }
+    }
+    if (burstGroups.size === 0) return ids;
+    for (const a of all) {
+      if (!a.isTrashed && a.burstGroupId && burstGroups.has(a.burstGroupId)) {
+        idSet.add(a.id);
+      }
+    }
+    return Array.from(idSet);
+  }, []);
 
   const handleBatchAssignLocation = async (payload: {
     assetIds: string[];
@@ -758,13 +798,17 @@ export default function App() {
           : a
       )
     );
-    await desktopApi.batchUpdate({
-      assetIds: payload.assetIds,
-      locationLat: payload.lat,
-      locationLon: payload.lon,
-      locationPlaceName: payload.placeName,
-    });
-    notify(`Assigned location "${payload.placeName}" to ${payload.assetIds.length.toLocaleString()} photo(s).`);
+    try {
+      await desktopApi.batchUpdate({
+        assetIds: payload.assetIds,
+        locationLat: payload.lat,
+        locationLon: payload.lon,
+        locationPlaceName: payload.placeName,
+      });
+      notify(`Assigned location "${payload.placeName}" to ${payload.assetIds.length.toLocaleString()} photo(s).`);
+    } catch (e) {
+      notify(`Failed to save location: ${String(e)}`);
+    }
   };
 
   const handleBatchClearLocation = async (assetIds: string[]) => {
@@ -783,8 +827,12 @@ export default function App() {
           : a
       )
     );
-    await desktopApi.batchUpdate({ assetIds, clearLocation: true });
-    notify(`Cleared location from ${assetIds.length.toLocaleString()} photo(s).`);
+    try {
+      await desktopApi.batchUpdate({ assetIds, clearLocation: true });
+      notify(`Cleared location from ${assetIds.length.toLocaleString()} photo(s).`);
+    } catch (e) {
+      notify(`Failed to clear location: ${String(e)}`);
+    }
   };
 
   const handleSaveEdit = async (assetId: string, edit: AssetEdit) => {
@@ -792,65 +840,75 @@ export default function App() {
     await desktopApi.saveEdit(assetId, edit);
   };
 
-  const handleOpenAsset = useCallback(
-    (asset: Asset, slideshow = false) => {
-      // F13: Double-clicking a grouped burst thumbnail opens ALL frames in that burst sequence
-      if (groupBursts && asset.burstGroupId && !slideshow) {
-        const burstFrames = assets
-          .filter((a) => !a.isTrashed && a.burstGroupId === asset.burstGroupId)
-          .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
-        setLightboxState({ assets: burstFrames, index: 0 });
-        return;
-      }
-      const idx = Math.max(0, visibleAssets.findIndex((a) => a.id === asset.id));
-      setLightboxState({ assets: visibleAssets, index: idx, slideshow });
-    },
-    [groupBursts, assets, visibleAssets]
-  );
+  const handleOpenAsset = useCallback((asset: Asset, slideshow = false) => {
+    const allAssets = assetsRef.current;
+    const currentVisible = visibleAssetsRef.current;
+    // Double-clicking a grouped burst thumbnail opens ALL frames in that burst sequence
+    if (groupBurstsRef.current && asset.burstGroupId && !slideshow) {
+      const burstFrames = allAssets
+        .filter((a) => !a.isTrashed && a.burstGroupId === asset.burstGroupId)
+        .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+      setLightboxState({ assets: burstFrames, index: 0 });
+      return;
+    }
+    const idx = Math.max(0, currentVisible.findIndex((a) => a.id === asset.id));
+    setLightboxState({ assets: currentVisible, index: idx, slideshow });
+  }, []);
 
-  const handleTileClick = useCallback(
-    (asset: Asset, e: React.MouseEvent) => {
+  const handleTileClick = useCallback((asset: Asset, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setContextMenu(null);
+    setFolderContextMenu(null);
+    const currentVisible = visibleAssetsRef.current;
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedIds((prev) =>
+        prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
+      );
+    } else if (e.shiftKey) {
+      setSelectedIds((prev) => {
+        if (prev.length === 0) return [asset.id];
+        const lastIdx = currentVisible.findIndex((a) => a.id === prev[prev.length - 1]);
+        const curIdx = currentVisible.findIndex((a) => a.id === asset.id);
+        if (lastIdx >= 0 && curIdx >= 0) {
+          const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
+          return currentVisible.slice(lo, hi + 1).map((a) => a.id);
+        }
+        return [asset.id];
+      });
+    } else {
+      setSelectedIds([asset.id]);
+    }
+    // Make Photo Details sidebar immediately available when clicking on a photo (still toggleable via Info button / I)
+    setMetadataPanelOpen(true);
+  }, []);
+
+  const handleBackgroundClick = useCallback(() => {
+    if (contextMenuRef.current || folderContextMenuRef.current) {
       setContextMenu(null);
-      if (e.ctrlKey || e.metaKey) {
-        setSelectedIds((prev) =>
-          prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
-        );
-      } else if (e.shiftKey) {
-        setSelectedIds((prev) => {
-          if (prev.length === 0) return [asset.id];
-          const lastIdx = visibleAssets.findIndex((a) => a.id === prev[prev.length - 1]);
-          const curIdx = visibleAssets.findIndex((a) => a.id === asset.id);
-          if (lastIdx >= 0 && curIdx >= 0) {
-            const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
-            return visibleAssets.slice(lo, hi + 1).map((a) => a.id);
-          }
-          return [asset.id];
-        });
-      } else {
-        setSelectedIds([asset.id]);
-      }
-      // Make Photo Details sidebar immediately available when clicking on a photo (still toggleable via Info button / I)
-      setMetadataPanelOpen(true);
-    },
-    [visibleAssets]
-  );
+      setFolderContextMenu(null);
+      return;
+    }
+    setSelectedIds((prev) => (prev.length === 0 ? prev : []));
+    setSelectedFolderCardKey((prev) => (prev === null ? prev : null));
+  }, []);
 
-  const handleTileContextMenu = useCallback(
-    (asset: Asset, e: React.MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const targetIds = selectedIds.includes(asset.id) && selectedIds.length > 0 ? selectedIds : [asset.id];
-      if (!selectedIds.includes(asset.id)) {
-        setSelectedIds([asset.id]);
-      }
-      const menuW = 240;
-      const menuH = 330;
-      const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
-      const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
-      setContextMenu({ x, y, asset, targetIds });
-    },
-    [selectedIds]
-  );
+  const handleTileContextMenu = useCallback((asset: Asset, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const currentSelected = selectedIdsRef.current;
+    const targetIds =
+      currentSelected.includes(asset.id) && currentSelected.length > 0
+        ? [...currentSelected]
+        : [asset.id];
+    if (!currentSelected.includes(asset.id)) {
+      setSelectedIds([asset.id]);
+    }
+    const menuW = 240;
+    const menuH = 360;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setContextMenu({ x, y, asset, targetIds });
+  }, []);
 
   const handleRevealAsset = useCallback(
     async (assetId: string) => {
@@ -1503,6 +1561,7 @@ export default function App() {
                 onTileClick={handleTileClick}
                 onTileDoubleClick={handleOpenAsset}
                 onTileContextMenu={handleTileContextMenu}
+                onBackgroundClick={handleBackgroundClick}
                 onVisibleDateChange={setActiveScrollDate}
                 topSlot={
                   <>
@@ -1836,7 +1895,7 @@ export default function App() {
             onReveal={handleRevealAsset}
             onUpdateAsset={handleUpdateAsset}
             onJumpToDuplicates={() => setViewMode("duplicates")}
-            onOpenBatchLocation={() => setLocationTargetIds(selectedIds)}
+            onOpenBatchLocation={() => setLocationTargetIds(expandTargetIdsWithBursts(selectedIdsRef.current))}
           />
         )}
       </div>
@@ -2163,7 +2222,7 @@ export default function App() {
           </button>
           <button
             onClick={() => {
-              const ids = contextMenu.targetIds;
+              const ids = expandTargetIdsWithBursts(contextMenu.targetIds);
               setContextMenu(null);
               setLocationTargetIds(ids);
             }}

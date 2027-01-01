@@ -44,6 +44,12 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
     setEditingLocation(false);
   }, [asset?.id]);
 
+  useEffect(() => {
+    if (selectedCount > 1) {
+      setEditingLocation(false);
+    }
+  }, [selectedCount]);
+
   // Retry once on transient thumbnail load failure so sidebar preview stays reliable
   useEffect(() => {
     if (!previewErr || retryCount >= 2 || !asset || asset.mediaType === "video") return;
@@ -233,7 +239,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
           </div>
 
           {!editingLocation ? (
-            <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] text-[11px]">
+            <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] text-[11px] space-y-2">
               {asset.locationLat != null && asset.locationLon != null ? (
                 <div>
                   <div className="font-medium">{asset.locationPlaceName || "Pinned Location"}</div>
@@ -242,7 +248,20 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
                   </div>
                 </div>
               ) : (
-                <span className="text-[var(--text-muted)]">No location set. Click &quot;Assign Location&quot; to place it on the map.</span>
+                <span className="text-[var(--text-muted)]">
+                  {selectedCount > 1
+                    ? `${selectedCount} photos selected. Assign one location to all of them at once.`
+                    : 'No location set. Click "Assign Location" to place it on the map.'}
+                </span>
+              )}
+              {selectedCount > 1 && onOpenBatchLocation && (
+                <button
+                  type="button"
+                  onClick={onOpenBatchLocation}
+                  className="w-full py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 transition"
+                >
+                  <MapPin className="w-3.5 h-3.5" /> Assign Location to All {selectedCount} Photos
+                </button>
               )}
             </div>
           ) : (

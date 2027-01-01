@@ -469,6 +469,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           <div
             ref={scrollRef}
             onScroll={handleScroll}
+            onClick={(e) => {
+              if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+              const target = e.target as HTMLElement | null;
+              if (!target) return;
+              if (target.closest(".duplicate-tile, button, input, select, textarea, a, [role='button']")) return;
+              clearSelection();
+            }}
             className="flex-1 overflow-y-auto px-4 py-4"
             style={{ willChange: "scroll-position" }}
           >
@@ -500,7 +507,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           onDoubleClick={() => onOpenAsset(g.cover)}
                           onContextMenu={(e) => onContextMenuAsset?.(g.cover, e)}
                           style={{ width: `${tileSize}px`, height: `${tileSize}px` }}
-                          className={`group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 transition ${
+                          className={`duplicate-tile group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 transition ${
                             isActive
                               ? "border-blue-400 ring-2 ring-blue-500/35"
                               : isSelected

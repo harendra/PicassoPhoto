@@ -33,6 +33,7 @@ interface VirtualizedTimelineProps {
   onTileClick: (asset: Asset, e: React.MouseEvent) => void;
   onTileDoubleClick: (asset: Asset) => void;
   onTileContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
+  onBackgroundClick?: () => void;
   onVisibleDateChange?: (info: VisibleDateInfo | null) => void;
 }
 
@@ -81,6 +82,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       onTileClick,
       onTileDoubleClick,
       onTileContextMenu,
+      onBackgroundClick,
       onVisibleDateChange,
     },
     ref
@@ -300,6 +302,13 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onClick={(e) => {
+          if (!onBackgroundClick || e.ctrlKey || e.metaKey || e.shiftKey) return;
+          const target = e.target as HTMLElement | null;
+          if (!target) return;
+          if (target.closest(".photo-tile, button, input, select, textarea, a, [role='button']")) return;
+          onBackgroundClick();
+        }}
         className="flex-1 overflow-y-auto px-5 py-4"
         style={{ willChange: "scroll-position" }}
       >

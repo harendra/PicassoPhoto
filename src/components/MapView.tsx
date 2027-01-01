@@ -182,6 +182,18 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
   const [query, setQuery] = useState(placeName || "");
   const [results, setResults] = useState<Array<{ lat: number; lon: number; displayName: string }>>([]);
   const [searching, setSearching] = useState(false);
+  const [noResults, setNoResults] = useState(false);
+
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  useEffect(() => {
+    if (placeName != null && placeName !== queryRef.current) {
+      setQuery(placeName);
+    }
+  }, [placeName]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -198,8 +210,12 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
 
     map.on("click", (e: L.LeafletMouseEvent) => {
       const { lat: cLat, lng: cLon } = e.latlng;
-      const label = query.trim() || `${cLat.toFixed(4)}, ${cLon.toFixed(4)}`;
-      onChange(cLat, cLon, label);
+      const curQuery = queryRef.current.trim();
+      const isRawCoords = /^-?\d+\.\d+,\s*-?\d+\.\d+$/.test(curQuery);
+      const label = curQuery && !isRawCoords ? curQuery : `${cLat.toFixed(4)}, ${cLon.toFixed(4)}`;
+      setResults([]);
+      setNoResults(false);
+      onChangeRef.current(cLat, cLon, label);
     });
 
     mapRef.current = map;
@@ -223,9 +239,17 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
   const handleSearch = async () => {
     if (!query.trim()) return;
     setSearching(true);
+    setNoResults(false);
     const hits = await searchOpenStreetMap(query);
     setResults(hits);
     setSearching(false);
+    if (hits.length === 0) {
+      setNoResults(true);
+    } else {
+      // Immediately pin & center the top match so Apply is ready right away;
+      // user can still click any other result in the dropdown below.
+      onChangeRef.current(hits[0].lat, hits[0].lon, hits[0].displayName);
+    }
   };
 
   return (
@@ -247,6 +271,12 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
           {searching ? "..." : "Find"}
         </button>
       </div>
+
+      {noResults && (
+        <div className="text-[11px] text-amber-300/90 px-1">
+          No matching places found — click anywhere on the map to drop a pin.
+        </div>
+      )}
 
       {results.length > 0 && (
         <div className="max-h-28 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] divide-y divide-[var(--border-subtle)]">

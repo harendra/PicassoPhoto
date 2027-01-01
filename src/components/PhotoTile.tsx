@@ -222,5 +222,8 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     prev.width === next.width &&
     prev.height === next.height &&
     prev.groupBursts === next.groupBursts &&
-    prev.showQualityBadges === next.showQualityBadges
+    prev.showQualityBadges === next.showQualityBadges &&
+    prev.onClick === next.onClick &&
+    prev.onDoubleClick === next.onDoubleClick &&
+    prev.onContextMenu === next.onContextMenu
 );

@@ -573,42 +573,49 @@ pub fn assets_batch_update(
     let mut updated = 0usize;
     for id in &asset_ids {
         if let Some(fav) = is_favorite {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET is_favorite = ?1 WHERE id = ?2",
                 params![fav as i32, id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         if let Some(r) = rating {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET rating = ?1 WHERE id = ?2",
                 params![r.clamp(0, 5), id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         if let Some(ref f) = flag {
-            let _ = tx.execute("UPDATE assets SET flag = ?1 WHERE id = ?2", params![f, id]);
+            tx.execute("UPDATE assets SET flag = ?1 WHERE id = ?2", params![f, id])
+                .map_err(|e| e.to_string())?;
         }
         if let Some(ref cl) = color_label {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET color_label = ?1 WHERE id = ?2",
                 params![cl, id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         if let Some(ref qt) = quality_tier {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET quality_tier = ?1, quality_source = 'user' WHERE id = ?2",
                 params![qt, id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         if clear_location.unwrap_or(false) {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET location_lat = NULL, location_lon = NULL, location_source = NULL, location_place_name = NULL WHERE id = ?1",
                 params![id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         } else if let (Some(lat), Some(lon)) = (location_lat, location_lon) {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE assets SET location_lat = ?1, location_lon = ?2, location_source = 'user', location_place_name = ?3 WHERE id = ?4",
-                params![lat, lon, location_place_name, id],
-            );
+                params![lat, lon, location_place_name.as_deref(), id],
+            )
+            .map_err(|e| e.to_string())?;
         }
         updated += 1;
     }

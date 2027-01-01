@@ -1649,7 +1649,10 @@ export const BatchLocationModal: React.FC<{
             onChange={(nextLat, nextLon, nextPlace) => {
               setLat(nextLat);
               setLon(nextLon);
-              setPlaceName(nextPlace);
+              const isRawCoords = /^-?\d+\.\d+,\s*-?\d+\.\d+$/.test(nextPlace.trim());
+              if (!isRawCoords || !placeName.trim()) {
+                setPlaceName(nextPlace);
+              }
             }}
           />
 
