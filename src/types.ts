@@ -7,7 +7,8 @@ export type ViewMode =
   | "albums"
   | "stats"
   | "duplicates"
-  | "trash";
+  | "trash"
+  | "copying";
 export type GridLayout = "justified" | "square";
 export type QualityTier = "hi" | "mid" | "low" | "unrated";
 export type CullingFlag = "none" | "pick" | "reject";
@@ -162,9 +163,64 @@ export interface ImportRequest {
   albumName?: string;
   mediaTypes: string[];
   skipDuplicates: boolean;
+  addToLibrary?: boolean;
   fallbackLat?: number;
   fallbackLon?: number;
   fallbackPlaceName?: string;
+}
+
+export interface DetectedCameraCard {
+  path: string;
+  label: string;
+  driveRoot: string;
+}
+
+export interface ImportSourcePreview {
+  sourcePath: string;
+  totalPhotos: number;
+  rawCount: number;
+  jpegCount: number;
+  totalVideos: number;
+  totalFiles: number;
+  totalBytes: number;
+  newPhotos: number;
+  newVideos: number;
+  newFiles: number;
+  newBytes: number;
+  duplicateCount: number;
+  duplicateBytes: number;
+}
+
+export interface ImportDestinationCheck {
+  isInLibrary: boolean;
+  coveringFolderName?: string | null;
+  albumExists: boolean;
+  existingAlbumPath?: string | null;
+}
+
+export interface ImportProgressEvent {
+  jobId: string;
+  sourceDrive: string;
+  targetRootPath: string;
+  albumName?: string | null;
+  addToLibrary: boolean;
+  totalFiles: number;
+  processedFiles: number;
+  remainingFiles: number;
+  copiedCount: number;
+  skippedDuplicates: number;
+  geotaggedCount: number;
+  errorCount: number;
+  totalBytes: number;
+  copiedBytes: number;
+  currentFile: string;
+  currentDestPath: string;
+  currentMediaType: string;
+  recentFiles: string[];
+  errors: string[];
+  startedAt: string;
+  done: boolean;
+  cancelled: boolean;
 }
 
 export interface ExportResizeRequest {
@@ -216,6 +272,7 @@ export interface UserSettings {
   pendingAddFolder?: string | null;
   pendingOpenFile?: string | null;
   externalPrograms?: SavedExternalProgram[];
+  lastImportDestDir?: string | null;
 }
 
 export interface OpenMediaFileResult {

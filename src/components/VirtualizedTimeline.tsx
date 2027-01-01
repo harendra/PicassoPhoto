@@ -20,6 +20,7 @@ const MONTH_ABBR = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", 
 export interface VirtualizedTimelineHandle {
   scrollToYear: (year: string) => void;
   scrollToTop: () => void;
+  scrollToAsset: (assetId: string) => void;
 }
 
 interface VirtualizedTimelineProps {
@@ -35,7 +36,7 @@ interface VirtualizedTimelineProps {
   onTileClick: (asset: Asset, e: React.MouseEvent) => void;
   onTileDoubleClick: (asset: Asset) => void;
   onTileContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
-  onBackgroundClick?: () => void;
+  onBackgroundClick?: (e: React.MouseEvent) => void;
   onVisibleDateChange?: (info: VisibleDateInfo | null) => void;
 }
 
@@ -97,6 +98,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
     const [scrollTop, setScrollTop] = useState(0);
     const liveScrollTopRef = useRef<number>(0);
     const rafRef = useRef<number | null>(null);
+    const pointerDownOnBackgroundRef = useRef<boolean>(false);
     const lastReportedDateRef = useRef<string>("");
     const anchorAssetIdRef = useRef<string | null | undefined>(anchorAssetId);
     anchorAssetIdRef.current = anchorAssetId;
@@ -348,8 +350,25 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             setScrollTop(0);
           }
         },
+        scrollToAsset(assetId: string) {
+          const pos = assetOffsets.get(assetId);
+          const el = scrollRef.current;
+          if (!pos || !el) return;
+          const topSlotH = contentRef.current?.offsetTop || 0;
+          const itemTop = topSlotH + pos.top;
+          const itemBottom = itemTop + pos.height;
+          const viewTop = el.scrollTop;
+          const viewBottom = viewTop + el.clientHeight;
+          // Only scroll if the asset is not already comfortably inside the viewport
+          if (itemTop < viewTop + 12 || itemBottom > viewBottom - 12) {
+            const targetTop = Math.max(0, Math.round(itemTop - Math.max(24, (el.clientHeight - pos.height) / 3)));
+            el.scrollTop = targetTop;
+            liveScrollTopRef.current = el.scrollTop;
+            setScrollTop(el.scrollTop);
+          }
+        },
       }),
-      [yearOffsets]
+      [yearOffsets, assetOffsets]
     );
 
     // Binary search visible row window [startIdx .. endIdx] in O(log N)
@@ -420,12 +439,21 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onMouseDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          pointerDownOnBackgroundRef.current = Boolean(
+            target && !target.closest(".photo-tile, button, input, select, textarea, a, [role='button']")
+          );
+        }}
         onClick={(e) => {
+          const startedOnBg = pointerDownOnBackgroundRef.current;
+          pointerDownOnBackgroundRef.current = false;
           if (!onBackgroundClick || e.ctrlKey || e.metaKey || e.shiftKey) return;
           const target = e.target as HTMLElement | null;
           if (!target) return;
           if (target.closest(".photo-tile, button, input, select, textarea, a, [role='button']")) return;
-          onBackgroundClick();
+          if (!startedOnBg) return;
+          onBackgroundClick(e);
         }}
         className="flex-1 overflow-y-auto px-5 py-4"
         style={{ willChange: "scroll-position" }}

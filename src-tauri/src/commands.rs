@@ -22,6 +22,8 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub watcher: Arc<LibraryWatcher>,
     pub scan_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub import_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub active_import_status: Arc<Mutex<Option<ImportProgressEvent>>>,
     pub default_data_dir: PathBuf,
     pub is_portable: bool,
     pub pending_data_dir: Mutex<Option<String>>,
@@ -157,6 +159,695 @@ pub fn assets_query(
     state.db.query_assets(&params)
 }
 
+fn sanitize_album_name(raw: &str) -> String {
+    raw.trim()
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+}
+
+fn should_skip_walk_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains(".photoapp_trash")
+        || s.contains("$RECYCLE.BIN")
+        || s.contains("System Volume Information")
+}
+
+fn inspect_camera_mount_root(mount_root: &Path) -> Option<DetectedCameraCard> {
+    let dcim = mount_root.join("DCIM");
+    let has_dcim = dcim.is_dir();
+    let has_sony_m4root = mount_root.join("PRIVATE").join("M4ROOT").is_dir();
+    let has_avchd = mount_root.join("PRIVATE").join("AVCHD").is_dir();
+    let has_mp_root = mount_root.join("MP_ROOT").is_dir();
+    if !has_dcim && !has_sony_m4root && !has_avchd && !has_mp_root {
+        return None;
+    }
+    // If card also stores videos outside DCIM (e.g. Sony M4ROOT/AVCHD/MP_ROOT), select card root so videos are included;
+    // otherwise select DCIM directly for fastest scan.
+    let preferred_path = if has_dcim && !has_sony_m4root && !has_avchd && !has_mp_root {
+        dcim
+    } else {
+        mount_root.to_path_buf()
+    };
+    let drive_root = mount_root.to_string_lossy().to_string();
+    let path_str = preferred_path.to_string_lossy().to_string();
+    let label = format!("Camera Card ({})", path_str);
+    Some(DetectedCameraCard {
+        path: path_str,
+        label,
+        drive_root,
+    })
+}
+
+/// Detect mounted camera SD / CFexpress cards (DCIM, Sony M4ROOT, AVCHD, MP_ROOT).
+#[tauri::command]
+pub fn imports_detect_camera_cards() -> Result<Vec<DetectedCameraCard>, String> {
+    let mut cards = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'D'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.exists() {
+                if let Some(card) = inspect_camera_mount_root(&root) {
+                    cards.push(card);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name == "Macintosh HD" {
+                        continue;
+                    }
+                }
+                if p.is_dir() {
+                    if let Some(card) = inspect_camera_mount_root(&p) {
+                        cards.push(card);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut search_roots = vec![PathBuf::from("/mnt")];
+        if let Ok(user) = std::env::var("USER") {
+            search_roots.push(PathBuf::from(format!("/media/{}", user)));
+            search_roots.push(PathBuf::from(format!("/run/media/{}", user)));
+        }
+        for base in search_roots {
+            if let Ok(entries) = fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Some(card) = inspect_camera_mount_root(&p) {
+                            cards.push(card);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(cards)
+}
+
+/// Preview how many photos & videos (and rough size) are waiting to be imported from `source_drive`.
+#[tauri::command]
+pub async fn imports_preview_source(
+    state: State<'_, AppState>,
+    source_drive: String,
+    skip_duplicates: bool,
+) -> Result<ImportSourcePreview, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = Path::new(&source_drive);
+        if !src.exists() {
+            return Err(format!("Source path does not exist: {}", source_drive));
+        }
+
+        let existing_hashes: std::collections::HashSet<String> = if skip_duplicates {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT sha256_hash FROM assets WHERE sha256_hash != '' AND is_trashed = 0")
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            collected
+        } else {
+            Default::default()
+        };
+
+        let mut total_photos = 0usize;
+        let mut raw_count = 0usize;
+        let mut jpeg_count = 0usize;
+        let mut total_videos = 0usize;
+        let mut total_bytes = 0u64;
+        let mut new_photos = 0usize;
+        let mut new_videos = 0usize;
+        let mut new_bytes = 0u64;
+        let mut duplicate_count = 0usize;
+        let mut duplicate_bytes = 0u64;
+        let mut seen_card_hashes: std::collections::HashSet<String> = Default::default();
+
+        for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if !path.is_file() || should_skip_walk_path(path) {
+                continue;
+            }
+            let Some((media_type, _)) = media::classify_media(path) else {
+                continue;
+            };
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(sz);
+            let is_video = media_type == "video";
+            if is_video {
+                total_videos += 1;
+            } else {
+                total_photos += 1;
+                if media_type == "raw" {
+                    raw_count += 1;
+                } else {
+                    jpeg_count += 1;
+                }
+            }
+
+            let is_dup = if skip_duplicates {
+                if let Ok(fp) = media::compute_fast_fingerprint(path) {
+                    if existing_hashes.contains(&fp) || !seen_card_hashes.insert(fp) {
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if is_dup {
+                duplicate_count += 1;
+                duplicate_bytes = duplicate_bytes.saturating_add(sz);
+            } else {
+                new_bytes = new_bytes.saturating_add(sz);
+                if is_video {
+                    new_videos += 1;
+                } else {
+                    new_photos += 1;
+                }
+            }
+        }
+
+        Ok(ImportSourcePreview {
+            source_path: source_drive,
+            total_photos,
+            raw_count,
+            jpeg_count,
+            total_videos,
+            total_files: total_photos + total_videos,
+            total_bytes,
+            new_photos,
+            new_videos,
+            new_files: new_photos + new_videos,
+            new_bytes,
+            duplicate_count,
+            duplicate_bytes,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Check whether `target_root_path` is already inside the photo library and whether `album_name` already exists.
+#[tauri::command]
+pub fn imports_check_destination(
+    state: State<'_, AppState>,
+    target_root_path: String,
+    album_name: Option<String>,
+) -> Result<ImportDestinationCheck, String> {
+    let trimmed_dest = target_root_path.trim();
+    let covering = if !trimmed_dest.is_empty() {
+        state.db.find_covering_folder(trimmed_dest)?
+    } else {
+        None
+    };
+
+    let (album_exists, existing_album_path) = if let Some(raw_album) = album_name.as_deref() {
+        let sanitized = sanitize_album_name(raw_album);
+        if !sanitized.is_empty() && !trimmed_dest.is_empty() {
+            let candidate = Path::new(trimmed_dest).join(&sanitized);
+            if candidate.exists() && candidate.is_dir() {
+                (true, Some(candidate.to_string_lossy().to_string()))
+            } else {
+                // Case-insensitive subfolder check on case-sensitive filesystems as well
+                let target_lower = sanitized.to_ascii_lowercase();
+                let found = fs::read_dir(trimmed_dest)
+                    .ok()
+                    .and_then(|rd| {
+                        rd.flatten().find_map(|entry| {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                let name = p.file_name()?.to_str()?;
+                                if name.to_ascii_lowercase() == target_lower {
+                                    return Some(p.to_string_lossy().to_string());
+                                }
+                            }
+                            None
+                        })
+                    });
+                match found {
+                    Some(p) => (true, Some(p)),
+                    None => (false, None),
+                }
+            }
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+
+    Ok(ImportDestinationCheck {
+        is_in_library: covering.is_some(),
+        covering_folder_name: covering.map(|f| f.name),
+        album_exists,
+        existing_album_path,
+    })
+}
+
+/// Start a non-blocking background Camera Import so the entire app stays usable while copying.
+/// Streams live `library://import-progress` events and supports cancellation via `imports_cancel`.
+#[tauri::command]
+pub fn imports_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ImportRequest,
+) -> Result<ImportProgressEvent, String> {
+    let src = Path::new(&req.source_drive);
+    let dst_root = Path::new(&req.target_root_path);
+    if !src.exists() {
+        return Err(format!("Source path does not exist: {}", req.source_drive));
+    }
+    fs::create_dir_all(dst_root).map_err(|e| e.to_string())?;
+
+    // Check if an import is already actively running
+    if let Ok(guard) = state.active_import_status.lock() {
+        if let Some(ref active) = *guard {
+            if !active.done {
+                return Err("A Camera Import copy is already in progress. Check 'Copy in progress' in the sidebar.".to_string());
+            }
+        }
+    }
+
+    // Decide whether copied files should be indexed into the library:
+    // - If destination is already covered by a library folder, index into that existing folder.
+    // - Otherwise, only register & watch the destination folder when `req.add_to_library` is true!
+    let target_folder_id: Option<String> =
+        if let Some(existing) = state.db.find_covering_folder(&req.target_root_path)? {
+            Some(existing.id)
+        } else if req.add_to_library {
+            let reg = state
+                .db
+                .register_folder_dedup(&req.target_root_path, true, true, false)?;
+            let folder = reg.folder;
+            for old_id in &reg.absorbed_folder_ids {
+                if let Ok(mut map) = state.scan_cancellations.lock() {
+                    if let Some(flag) = map.remove(old_id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                state.watcher.unwatch_folder(old_id);
+            }
+            let _ = state.watcher.watch_folder(
+                app.clone(),
+                Arc::clone(&state.db),
+                folder.id.clone(),
+                folder.root_path.clone(),
+                folder.is_recursive,
+            );
+            Some(folder.id)
+        } else {
+            None
+        };
+
+    let job_id = Uuid::new_v4().to_string();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.import_cancellations.lock() {
+        map.insert(job_id.clone(), Arc::clone(&cancel_flag));
+    }
+
+    let started_at = Utc::now().to_rfc3339();
+    let initial_status = ImportProgressEvent {
+        job_id: job_id.clone(),
+        source_drive: req.source_drive.clone(),
+        target_root_path: req.target_root_path.clone(),
+        album_name: req.album_name.clone(),
+        add_to_library: target_folder_id.is_some(),
+        total_files: 0,
+        processed_files: 0,
+        remaining_files: 0,
+        copied_count: 0,
+        skipped_duplicates: 0,
+        geotagged_count: 0,
+        error_count: 0,
+        total_bytes: 0,
+        copied_bytes: 0,
+        current_file: "Scanning camera card...".to_string(),
+        current_dest_path: String::new(),
+        current_media_type: String::new(),
+        recent_files: Vec::new(),
+        errors: Vec::new(),
+        started_at: started_at.clone(),
+        done: false,
+        cancelled: false,
+    };
+
+    if let Ok(mut guard) = state.active_import_status.lock() {
+        *guard = Some(initial_status.clone());
+    }
+    let _ = app.emit("library://import-progress", &initial_status);
+
+    let db = Arc::clone(&state.db);
+    let status_store = Arc::clone(&state.active_import_status);
+    let app_bg = app.clone();
+    let jid = job_id.clone();
+
+    std::thread::spawn(move || {
+        let mut status = initial_status;
+        let emit_status = |st: &ImportProgressEvent| {
+            if let Ok(mut g) = status_store.lock() {
+                *g = Some(st.clone());
+            }
+            let _ = app_bg.emit("library://import-progress", st);
+        };
+
+        // 1. Discover eligible media files & total rough size
+        let mut discovered: Vec<(PathBuf, &'static str, &'static str, u64)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in WalkDir::new(&req.source_drive)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let path = entry.path();
+            if !path.is_file() || should_skip_walk_path(path) {
+                continue;
+            }
+            let Some((media_type, mime_type)) = media::classify_media(path) else {
+                continue;
+            };
+            if !req.media_types.is_empty()
+                && !req
+                    .media_types
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(media_type) || (m == "jpeg" && media_type == "image"))
+            {
+                continue;
+            }
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(sz);
+            discovered.push((path.to_path_buf(), media_type, mime_type, sz));
+        }
+
+        status.total_files = discovered.len();
+        status.remaining_files = discovered.len();
+        status.total_bytes = total_bytes;
+        emit_status(&status);
+
+        // 2. Load existing fast fingerprints if duplicate skipping is enabled
+        let mut existing_hashes: std::collections::HashSet<String> = if req.skip_duplicates {
+            db.conn
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    let mut stmt = conn
+                        .prepare("SELECT sha256_hash FROM assets WHERE sha256_hash != '' AND is_trashed = 0")
+                        .ok()?;
+                    let set = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .ok()?
+                        .filter_map(|r| r.ok())
+                        .collect();
+                    Some(set)
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+
+        let dst_root = PathBuf::from(&req.target_root_path);
+        let fallback_loc = match (req.fallback_lat, req.fallback_lon) {
+            (Some(lat), Some(lon)) => Some((lat, lon, req.fallback_place_name.clone())),
+            _ => None,
+        };
+        let album = sanitize_album_name(req.album_name.as_deref().unwrap_or("Imported"));
+        let album = if album.is_empty() {
+            "Imported".to_string()
+        } else {
+            album
+        };
+
+        let mut last_fs_emit = std::time::Instant::now();
+        let mut new_since_emit = 0usize;
+
+        for (idx, (path, media_type, mime_type, file_sz)) in discovered.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                status.cancelled = true;
+                break;
+            }
+
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+
+            status.current_file = file_name.clone();
+            status.current_media_type = media_type.to_string();
+
+            // Check duplicate via fast fingerprint
+            if req.skip_duplicates {
+                if let Ok(fp) = media::compute_fast_fingerprint(&path) {
+                    if existing_hashes.contains(&fp) {
+                        status.skipped_duplicates += 1;
+                        status.processed_files = idx + 1;
+                        status.remaining_files = status.total_files.saturating_sub(status.processed_files);
+                        status.copied_bytes = status.copied_bytes.saturating_add(file_sz);
+                        emit_status(&status);
+                        continue;
+                    }
+                    existing_hashes.insert(fp);
+                }
+            }
+
+            // Determine capture date for folder naming (EXIF Taken -> file modified -> now)
+            let (exif_opt, captured_at, _, _, _) = if media_type != "video" {
+                media::parse_exif(&path)
+            } else {
+                (None, None, 1, 0, 0)
+            };
+            let dt = captured_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .or_else(|| {
+                    fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .map(DateTime::<Utc>::from)
+                })
+                .unwrap_or_else(Utc::now);
+
+            let y = dt.format("%Y").to_string();
+            let m = dt.format("%m").to_string();
+            let d = dt.format("%d").to_string();
+
+            let date_dir = match req.folder_structure.as_str() {
+                "album/YYYYMMDD" => dst_root.join(&album).join(format!("{}{}{}", y, m, d)),
+                "album/YYYY/MM/DD" => dst_root.join(&album).join(&y).join(&m).join(&d),
+                _ => dst_root.join(&y).join(&m).join(&d),
+            };
+
+            let type_bucket = match media_type {
+                "raw" => "RAW",
+                "video" => "Video",
+                _ => "JPEG",
+            };
+            let target_dir = date_dir.join(type_bucket);
+
+            if let Err(e) = fs::create_dir_all(&target_dir) {
+                if status.errors.len() < 100 {
+                    status.errors.push(format!("mkdir {:?}: {}", target_dir, e));
+                }
+                status.error_count += 1;
+                status.processed_files = idx + 1;
+                status.remaining_files = status.total_files.saturating_sub(status.processed_files);
+                emit_status(&status);
+                continue;
+            }
+
+            let mut dest_file = target_dir.join(&file_name);
+            if dest_file.exists() {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                dest_file = target_dir.join(format!(
+                    "{}_{}.{}",
+                    stem,
+                    &Uuid::new_v4().to_string()[..6],
+                    ext
+                ));
+            }
+
+            status.current_dest_path = dest_file.to_string_lossy().to_string();
+            emit_status(&status);
+
+            if let Err(e) = fs::copy(&path, &dest_file) {
+                if status.errors.len() < 100 {
+                    status.errors.push(format!("copy {}: {}", file_name, e));
+                }
+                status.error_count += 1;
+                status.processed_files = idx + 1;
+                status.remaining_files = status.total_files.saturating_sub(status.processed_files);
+                emit_status(&status);
+                continue;
+            }
+
+            let had_exif_gps = exif_opt
+                .as_ref()
+                .map(|e| e.gps_lat.is_some() && e.gps_lon.is_some())
+                .unwrap_or(false);
+            if !had_exif_gps && fallback_loc.is_some() {
+                status.geotagged_count += 1;
+            }
+
+            if let Some(ref fid) = target_folder_id {
+                if let Err(e) = db.index_single_file(
+                    fid,
+                    &dest_file,
+                    media_type,
+                    mime_type,
+                    fallback_loc.clone(),
+                ) {
+                    if status.errors.len() < 100 {
+                        status.errors.push(format!("index {}: {}", file_name, e));
+                    }
+                    status.error_count += 1;
+                } else {
+                    new_since_emit += 1;
+                }
+            }
+
+            status.copied_count += 1;
+            status.copied_bytes = status.copied_bytes.saturating_add(file_sz);
+            status.processed_files = idx + 1;
+            status.remaining_files = status.total_files.saturating_sub(status.processed_files);
+            status.recent_files.insert(0, file_name);
+            if status.recent_files.len() > 25 {
+                status.recent_files.truncate(25);
+            }
+            emit_status(&status);
+
+            // Periodically notify UI so newly imported photos stream live while copying
+            if target_folder_id.is_some()
+                && (new_since_emit >= 10 || last_fs_emit.elapsed().as_millis() >= 2500)
+            {
+                new_since_emit = 0;
+                last_fs_emit = std::time::Instant::now();
+                let _ = app_bg.emit(
+                    "library://fs-delta",
+                    FsDeltaEvent {
+                        event_type: "added".to_string(),
+                        folder_id: target_folder_id.clone().unwrap_or_default(),
+                        paths: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        if let Some(ref fid) = target_folder_id {
+            if let Ok(conn) = db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE library_folders SET last_scanned_at = ?1, status = 'active' WHERE id = ?2",
+                    params![Utc::now().to_rfc3339(), fid],
+                );
+            }
+            let _ = db.recompute_burst_groups(2000, 30_000, 50);
+            let _ = app_bg.emit(
+                "library://fs-delta",
+                FsDeltaEvent {
+                    event_type: "added".to_string(),
+                    folder_id: fid.clone(),
+                    paths: Vec::new(),
+                },
+            );
+        }
+
+        status.done = true;
+        status.current_file = if status.cancelled {
+            "Copy cancelled".to_string()
+        } else {
+            "Copy complete".to_string()
+        };
+        status.current_dest_path = String::new();
+        status.remaining_files = if status.cancelled {
+            status.total_files.saturating_sub(status.processed_files)
+        } else {
+            0
+        };
+        emit_status(&status);
+        let _ = jid;
+    });
+
+    Ok(status_clone_for_return(&state.active_import_status, job_id))
+}
+
+fn status_clone_for_return(
+    store: &Arc<Mutex<Option<ImportProgressEvent>>>,
+    fallback_id: String,
+) -> ImportProgressEvent {
+    if let Ok(g) = store.lock() {
+        if let Some(ref ev) = *g {
+            return ev.clone();
+        }
+    }
+    ImportProgressEvent {
+        job_id: fallback_id,
+        source_drive: String::new(),
+        target_root_path: String::new(),
+        album_name: None,
+        add_to_library: true,
+        total_files: 0,
+        processed_files: 0,
+        remaining_files: 0,
+        copied_count: 0,
+        skipped_duplicates: 0,
+        geotagged_count: 0,
+        error_count: 0,
+        total_bytes: 0,
+        copied_bytes: 0,
+        current_file: String::new(),
+        current_dest_path: String::new(),
+        current_media_type: String::new(),
+        recent_files: Vec::new(),
+        errors: Vec::new(),
+        started_at: Utc::now().to_rfc3339(),
+        done: false,
+        cancelled: false,
+    }
+}
+
+#[tauri::command]
+pub fn imports_cancel(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    if let Ok(mut map) = state.import_cancellations.lock() {
+        if let Some(flag) = map.remove(&job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn imports_get_status(
+    state: State<'_, AppState>,
+) -> Result<Option<ImportProgressEvent>, String> {
+    let guard = state
+        .active_import_status
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
 /// F1 + F16: Recursive media import with conditional RAW/JPEG/Video subfolders & optional OpenStreetMap fallback location.
 #[tauri::command]
 pub fn imports_run(
@@ -175,7 +866,7 @@ pub fn imports_run(
     let existing_hashes: std::collections::HashSet<String> = if req.skip_duplicates {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT sha256_hash FROM assets WHERE sha256_hash != ''")
+            .prepare("SELECT sha256_hash FROM assets WHERE sha256_hash != '' AND is_trashed = 0")
             .map_err(|e| e.to_string())?;
         let collected = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -192,15 +883,23 @@ pub fn imports_run(
     let mut geotagged_count = 0usize;
     let mut errors = Vec::new();
 
-    // Ensure destination root is registered as a library folder
-    let folder = state.db.add_folder(&req.target_root_path, true, true, false)?;
-    let _ = state.watcher.watch_folder(
-        app,
-        Arc::clone(&state.db),
-        folder.id.clone(),
-        folder.root_path.clone(),
-        true,
-    );
+    // Register destination folder only if already in library or add_to_library is true
+    let target_folder_id: Option<String> =
+        if let Some(existing) = state.db.find_covering_folder(&req.target_root_path)? {
+            Some(existing.id)
+        } else if req.add_to_library {
+            let folder = state.db.add_folder(&req.target_root_path, true, true, false)?;
+            let _ = state.watcher.watch_folder(
+                app,
+                Arc::clone(&state.db),
+                folder.id.clone(),
+                folder.root_path.clone(),
+                true,
+            );
+            Some(folder.id)
+        } else {
+            None
+        };
 
     let fallback_loc = match (req.fallback_lat, req.fallback_lon) {
         (Some(lat), Some(lon)) => Some((lat, lon, req.fallback_place_name.clone())),
@@ -209,7 +908,7 @@ pub fn imports_run(
 
     for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_file() || should_skip_walk_path(path) {
             continue;
         }
         let Some((media_type, mime_type)) = media::classify_media(path) else {
@@ -231,7 +930,7 @@ pub fn imports_run(
         }
 
         if req.skip_duplicates {
-            if let Ok(hash) = media::compute_sha256(path) {
+            if let Ok(hash) = media::compute_fast_fingerprint(path) {
                 if existing_hashes.contains(&hash) {
                     skipped_duplicates += 1;
                     continue;
@@ -254,12 +953,7 @@ pub fn imports_run(
         let y = dt.format("%Y").to_string();
         let m = dt.format("%m").to_string();
         let d = dt.format("%d").to_string();
-        let album = req
-            .album_name
-            .as_deref()
-            .unwrap_or("Imported")
-            .trim()
-            .replace(['/', '\\', ':'], "_");
+        let album = sanitize_album_name(req.album_name.as_deref().unwrap_or("Imported"));
 
         let date_dir = match req.folder_structure.as_str() {
             "album/YYYYMMDD" => dst_root.join(&album).join(format!("{}{}{}", y, m, d)),
@@ -303,20 +997,26 @@ pub fn imports_run(
             geotagged_count += 1;
         }
 
-        if let Err(e) = state.db.index_single_file(
-            &folder.id,
-            &dest_file,
-            media_type,
-            mime_type,
-            fallback_loc.clone(),
-        ) {
-            errors.push(e);
+        if let Some(ref fid) = target_folder_id {
+            if let Err(e) = state.db.index_single_file(
+                fid,
+                &dest_file,
+                media_type,
+                mime_type,
+                fallback_loc.clone(),
+            ) {
+                errors.push(e);
+            } else {
+                imported_count += 1;
+            }
         } else {
             imported_count += 1;
         }
     }
 
-    let _ = state.db.recompute_burst_groups(2000, 30_000, 50);
+    if target_folder_id.is_some() {
+        let _ = state.db.recompute_burst_groups(2000, 30_000, 50);
+    }
 
     Ok(ImportResult {
         imported_count,

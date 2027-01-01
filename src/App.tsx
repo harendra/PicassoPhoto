@@ -39,6 +39,7 @@ import {
   AssetEdit,
   ExportResizeRequest,
   GridLayout,
+  ImportProgressEvent,
   ImportRequest,
   LibraryFolder,
   QualityTier,
@@ -68,6 +69,7 @@ import {
   ScanProgressEvent,
   subscribeExportProgress,
   subscribeFsDeltas,
+  subscribeImportProgress,
   subscribeScanProgress,
   subscribeThumbsUpdated,
 } from "./lib/api";
@@ -96,6 +98,7 @@ import {
 import {
   BatchLocationModal,
   CompareModal,
+  CopyInProgressView,
   DeleteApprovalModal,
   ExportResizeModal,
   FirstRunOnboardingModal,
@@ -165,6 +168,14 @@ export default function App() {
     null
   );
   const [showImportModal, setShowImportModal] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgressEvent | null>(null);
+  const [lastImportDestDir, setLastImportDestDir] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("picasso:lastImportDestDir") || "";
+    } catch {
+      return "";
+    }
+  });
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportTargetIds, setExportTargetIds] = useState<string[] | null>(null);
   const [locationTargetIds, setLocationTargetIds] = useState<string[] | null>(null);
@@ -214,6 +225,18 @@ export default function App() {
   const timelineRef = useRef<VirtualizedTimelineHandle | null>(null);
   const selectedIdsRef = useRef<string[]>(selectedIds);
   selectedIdsRef.current = selectedIds;
+  const metadataPanelOpenRef = useRef<boolean>(metadataPanelOpen);
+  metadataPanelOpenRef.current = metadataPanelOpen;
+  const lightboxStateRef = useRef(lightboxState);
+  lightboxStateRef.current = lightboxState;
+  const lastTileClickRef = useRef<{
+    asset: Asset;
+    time: number;
+    x: number;
+    y: number;
+    openedSidebar: boolean;
+  } | null>(null);
+  const lastLightboxClosedAtRef = useRef<number>(0);
   const assetsRef = useRef<Asset[]>(assets);
   assetsRef.current = assets;
   const groupBurstsRef = useRef<boolean>(groupBursts);
@@ -277,6 +300,9 @@ export default function App() {
                   Boolean(p && typeof p.name === "string" && typeof p.path === "string" && p.path.trim())
               )
             );
+          }
+          if (typeof saved.lastImportDestDir === "string" && saved.lastImportDestDir.trim()) {
+            setLastImportDestDir(saved.lastImportDestDir.trim());
           }
           resolvedOnboardingDone = Boolean(saved.onboardingCompleted);
           pendingFolder = saved.pendingAddFolder || null;
@@ -343,11 +369,12 @@ export default function App() {
           groupBursts,
           onboardingCompleted,
           externalPrograms,
+          lastImportDestDir: lastImportDestDir || null,
         })
         .catch(() => {});
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted, externalPrograms]);
+  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted, externalPrograms, lastImportDestDir]);
 
   // Mirror saved external programs in localStorage (ensures persistence in browser mode too)
   useEffect(() => {
@@ -454,6 +481,10 @@ export default function App() {
     let cleanupScan = () => {};
     let cleanupThumbs = () => {};
     let cleanupExport = () => {};
+    let cleanupImport = () => {};
+    desktopApi.getImportStatus().then((st) => {
+      if (st && !st.done) setImportProgress(st);
+    });
     subscribeFsDeltas(() => {
       refreshFromNative(false, false);
     }).then((fn) => {
@@ -486,13 +517,31 @@ export default function App() {
     }).then((fn) => {
       cleanupExport = fn;
     });
+    subscribeImportProgress((evt) => {
+      setImportProgress(evt);
+      if (evt.done) {
+        if (evt.addToLibrary) {
+          refreshFromNative(false, false);
+        }
+        notify(
+          evt.cancelled
+            ? `Camera Import cancelled (${evt.copiedCount.toLocaleString()} files copied).`
+            : `Camera Import complete: ${evt.copiedCount.toLocaleString()} copied${
+                evt.skippedDuplicates > 0 ? `, ${evt.skippedDuplicates.toLocaleString()} duplicates skipped` : ""
+              }.`
+        );
+      }
+    }).then((fn) => {
+      cleanupImport = fn;
+    });
     return () => {
       cleanupFs();
       cleanupScan();
       cleanupThumbs();
       cleanupExport();
+      cleanupImport();
     };
-  }, [refreshFromNative]);
+  }, [refreshFromNative, notify]);
 
   // Dismiss right-click context menus on outside click, Escape, or scroll
   useEffect(() => {
@@ -698,7 +747,13 @@ export default function App() {
           setSelectedIds(visibleAssets.map((a) => a.id));
         }
       } else if (e.key.toLowerCase() === "i") setMetadataPanelOpen((v) => !v);
-      else if (e.key === "Escape" && !contextMenu && !folderContextMenu && selectedIds.length > 0) {
+      else if (
+        e.key === "Escape" &&
+        !contextMenu &&
+        !folderContextMenu &&
+        selectedIds.length > 0 &&
+        performance.now() - lastLightboxClosedAtRef.current > 350
+      ) {
         setSelectedIds([]);
         setSelectedFolderCardKey(null);
       } else if (e.key === "Delete" && selectedIds.length > 0) {
@@ -884,6 +939,11 @@ export default function App() {
   };
 
   const handleOpenAsset = useCallback((asset: Asset, slideshow = false) => {
+    if (lightboxStateRef.current) return;
+    lastTileClickRef.current = null;
+    // Ensure the opened thumbnail stays selected and the Photo Info sidebar remains open on exit
+    setSelectedIds([asset.id]);
+    setMetadataPanelOpen(true);
     // Full-screen viewing uses the full filtered/sorted list (with all burst frames inline)
     // so cycling through a burst seamlessly continues to previous/next photos across the view.
     // Slideshow keeps cover frames when burst grouping is enabled.
@@ -896,42 +956,98 @@ export default function App() {
     }
   }, []);
 
-  const handleTileClick = useCallback((asset: Asset, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setContextMenu(null);
-    setFolderContextMenu(null);
-    const currentVisible = visibleAssetsRef.current;
-    if (e.ctrlKey || e.metaKey) {
-      setSelectedIds((prev) =>
-        prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
-      );
-    } else if (e.shiftKey) {
-      setSelectedIds((prev) => {
-        if (prev.length === 0) return [asset.id];
-        const lastIdx = currentVisible.findIndex((a) => a.id === prev[prev.length - 1]);
-        const curIdx = currentVisible.findIndex((a) => a.id === asset.id);
-        if (lastIdx >= 0 && curIdx >= 0) {
-          const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
-          return currentVisible.slice(lo, hi + 1).map((a) => a.id);
-        }
-        return [asset.id];
-      });
-    } else {
-      setSelectedIds([asset.id]);
-    }
-    // Make Photo Details sidebar immediately available when clicking on a photo (still toggleable via Info button / I)
-    setMetadataPanelOpen(true);
-  }, []);
-
-  const handleBackgroundClick = useCallback(() => {
-    if (contextMenuRef.current || folderContextMenuRef.current) {
+  const handleTileClick = useCallback(
+    (asset: Asset, e: React.MouseEvent) => {
+      e.stopPropagation();
       setContextMenu(null);
       setFolderContextMenu(null);
-      return;
-    }
-    setSelectedIds((prev) => (prev.length === 0 ? prev : []));
-    setSelectedFolderCardKey((prev) => (prev === null ? prev : null));
-  }, []);
+
+      // If click #1 just opened the sidebar (which narrows and reflows the grid under the stationary cursor)
+      // and click #2 arrives within the OS double-click window at the same coordinates, treat it as a
+      // double-click on the original clicked thumbnail so it opens straight into Full-Screen!
+      const now = performance.now();
+      const prevClick = lastTileClickRef.current;
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        prevClick &&
+        prevClick.openedSidebar &&
+        now - prevClick.time <= 480 &&
+        Math.hypot(e.clientX - prevClick.x, e.clientY - prevClick.y) <= 20
+      ) {
+        handleOpenAsset(prevClick.asset);
+        return;
+      }
+
+      const wasSidebarClosed = !metadataPanelOpenRef.current;
+      const currentVisible = visibleAssetsRef.current;
+      if (e.ctrlKey || e.metaKey) {
+        lastTileClickRef.current = null;
+        setSelectedIds((prev) =>
+          prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
+        );
+      } else if (e.shiftKey) {
+        lastTileClickRef.current = null;
+        setSelectedIds((prev) => {
+          if (prev.length === 0) return [asset.id];
+          const lastIdx = currentVisible.findIndex((a) => a.id === prev[prev.length - 1]);
+          const curIdx = currentVisible.findIndex((a) => a.id === asset.id);
+          if (lastIdx >= 0 && curIdx >= 0) {
+            const [lo, hi] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
+            return currentVisible.slice(lo, hi + 1).map((a) => a.id);
+          }
+          return [asset.id];
+        });
+      } else {
+        setSelectedIds([asset.id]);
+        lastTileClickRef.current = {
+          asset,
+          time: now,
+          x: e.clientX,
+          y: e.clientY,
+          openedSidebar: wasSidebarClosed,
+        };
+      }
+      // Make Photo Details sidebar immediately available when clicking on a photo (still toggleable via Info button / I)
+      setMetadataPanelOpen(true);
+    },
+    [handleOpenAsset]
+  );
+
+  const handleBackgroundClick = useCallback(
+    (e?: React.MouseEvent) => {
+      const now = performance.now();
+      // Ignore any trailing click dispatched right as Full-Screen Lightbox unmounts
+      if (now - lastLightboxClosedAtRef.current <= 300) {
+        return;
+      }
+
+      // If click #1 on a thumbnail just opened the sidebar and reflowed that thumbnail away from the cursor,
+      // a 2nd click at the same screen coordinates is the user's double-click -> open Full-Screen instead of deselecting!
+      const prevClick = lastTileClickRef.current;
+      if (prevClick && prevClick.openedSidebar && now - prevClick.time <= 480) {
+        if (e && Math.hypot(e.clientX - prevClick.x, e.clientY - prevClick.y) <= 20) {
+          handleOpenAsset(prevClick.asset);
+          return;
+        }
+        // Also avoid spurious deselection during the brief reflow window right after opening the sidebar
+        if (now - prevClick.time <= 300) {
+          return;
+        }
+      }
+
+      if (contextMenuRef.current || folderContextMenuRef.current) {
+        setContextMenu(null);
+        setFolderContextMenu(null);
+        return;
+      }
+      lastTileClickRef.current = null;
+      setSelectedIds((prev) => (prev.length === 0 ? prev : []));
+      setSelectedFolderCardKey((prev) => (prev === null ? prev : null));
+    },
+    [handleOpenAsset]
+  );
 
   const handleTileContextMenu = useCallback((asset: Asset, e: React.MouseEvent) => {
     e.preventDefault();
@@ -1283,20 +1399,55 @@ export default function App() {
     }
   };
 
+  const rememberImportDestDir = useCallback((dir: string) => {
+    const trimmed = dir.trim();
+    if (!trimmed) return;
+    setLastImportDestDir(trimmed);
+    try {
+      window.localStorage.setItem("picasso:lastImportDestDir", trimmed);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
   const handleRunImport = async (req: ImportRequest) => {
+    rememberImportDestDir(req.targetRootPath);
     setShowImportModal(false);
-    const res = await desktopApi.runImport(req);
-    if (res) {
-      await refreshFromNative();
-      notify(
-        `Imported ${res.importedCount} files (${res.skippedDuplicates} duplicates skipped, ${res.geotaggedCount} locations added).`
-      );
-    } else {
-      notify(
-        `Import queued from ${req.sourceDrive} → ${req.targetRootPath} (${
-          req.fallbackPlaceName ? `Default location: ${req.fallbackPlaceName}` : "Camera GPS only"
-        }).`
-      );
+    try {
+      const started = await desktopApi.startImport(req);
+      if (started) {
+        setImportProgress(started);
+        notify(`Camera Import started in background — check "Copy in progress" in the sidebar.`);
+      } else {
+        // Browser preview mode fallback
+        setImportProgress({
+          jobId: `preview-${Date.now()}`,
+          sourceDrive: req.sourceDrive,
+          targetRootPath: req.targetRootPath,
+          albumName: req.albumName || null,
+          addToLibrary: req.addToLibrary !== false,
+          totalFiles: 0,
+          processedFiles: 0,
+          remainingFiles: 0,
+          copiedCount: 0,
+          skippedDuplicates: 0,
+          geotaggedCount: 0,
+          errorCount: 0,
+          totalBytes: 0,
+          copiedBytes: 0,
+          currentFile: "Preview mode complete",
+          currentDestPath: req.targetRootPath,
+          currentMediaType: "",
+          recentFiles: [],
+          errors: [],
+          startedAt: new Date().toISOString(),
+          done: true,
+          cancelled: false,
+        });
+        notify(`Camera Import queued from ${req.sourceDrive} → ${req.targetRootPath} (Preview mode).`);
+      }
+    } catch (e) {
+      notify(`Camera Import could not start: ${String(e)}`);
     }
   };
 
@@ -1510,9 +1661,10 @@ export default function App() {
 
           <button
             onClick={() => setShowImportModal(true)}
+            title="Copy from Camera Card"
             className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5"
           >
-            <HardDriveDownload className="w-3.5 h-3.5" /> Import
+            <HardDriveDownload className="w-3.5 h-3.5" /> Camera Import
           </button>
 
           <button
@@ -1583,6 +1735,37 @@ export default function App() {
                 </button>
               );
             })}
+
+            {importProgress && (
+              <button
+                onClick={() => {
+                  setViewMode("copying");
+                  setActiveAlbum(null);
+                }}
+                title="View Camera Import copy progress"
+                className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 font-medium transition border ${
+                  viewMode === "copying"
+                    ? "bg-blue-600/20 border-blue-500/50 text-blue-300"
+                    : importProgress.done
+                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/15"
+                    : "bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/15"
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <RefreshCw
+                    className={`w-4 h-4 shrink-0 ${!importProgress.done ? "animate-spin text-blue-400" : "text-emerald-400"}`}
+                  />
+                  <span className="truncate">Copy in progress</span>
+                </span>
+                <span className="text-[10px] font-mono shrink-0 px-1.5 py-0.5 rounded bg-black/25">
+                  {importProgress.cancelled
+                    ? "Stopped"
+                    : importProgress.done
+                    ? "Done"
+                    : `${importProgress.remainingFiles} left`}
+                </span>
+              </button>
+            )}
           </nav>
 
           {/* Managed Library Folders (F2, F3) */}
@@ -1646,7 +1829,22 @@ export default function App() {
 
         {/* CENTER CANVAS */}
         <main className="flex-1 min-w-0 flex flex-col relative overflow-hidden">
-          {viewMode === "map" ? (
+          {viewMode === "copying" && importProgress ? (
+            <CopyInProgressView
+              status={importProgress}
+              onCancelCopy={(jobId) => {
+                desktopApi.cancelImport(jobId);
+                notify("Cancelling Camera Import copy...");
+              }}
+              onOpenDestination={(destDir) => {
+                desktopApi.openFolderInExplorer(destDir);
+              }}
+              onDismiss={() => {
+                setImportProgress(null);
+                setViewMode("chronological");
+              }}
+            />
+          ) : viewMode === "map" ? (
             <MapView
               assets={assets}
               onSelectAsset={(a) => setSelectedIds([a.id])}
@@ -2119,7 +2317,25 @@ export default function App() {
           scrollWheelMode={scrollWheelMode}
           autoStartSlideshow={lightboxState.slideshow}
           externalPrograms={externalPrograms}
-          onClose={() => setLightboxState(null)}
+          onClose={(lastAssetId) => {
+            lastLightboxClosedAtRef.current = performance.now();
+            const closedId = lastAssetId || lightboxState.assets[lightboxState.index]?.id;
+            setLightboxState(null);
+            if (closedId) {
+              const closedAsset = assetsRef.current.find((a) => a.id === closedId);
+              const visibleMatch =
+                visibleAssetsRef.current.find((a) => a.id === closedId) ||
+                (closedAsset?.burstGroupId
+                  ? visibleAssetsRef.current.find((a) => a.burstGroupId === closedAsset.burstGroupId)
+                  : undefined);
+              const targetSelectionId = visibleMatch?.id || closedId;
+              setSelectedIds([targetSelectionId]);
+              setMetadataPanelOpen(true);
+              window.requestAnimationFrame(() => {
+                timelineRef.current?.scrollToAsset(targetSelectionId);
+              });
+            }
+          }}
           onUpdateAsset={handleUpdateAsset}
           onSaveEdit={handleSaveEdit}
           onRequestDelete={(ids) => requestDeleteByIds(ids)}
@@ -2130,7 +2346,16 @@ export default function App() {
         />
       )}
 
-      {showImportModal && <ImportModal onClose={() => setShowImportModal(false)} onRunImport={handleRunImport} />}
+      {showImportModal && (
+        <ImportModal
+          initialDestDir={lastImportDestDir}
+          libraryFolders={folders}
+          existingAlbumNames={albums.map((a) => a.name)}
+          onRememberDestDir={rememberImportDestDir}
+          onClose={() => setShowImportModal(false)}
+          onRunImport={handleRunImport}
+        />
+      )}
 
       {showExportModal && (
         <ExportResizeModal

@@ -1,8 +1,12 @@
 import {
   Asset,
   AssetEdit,
+  DetectedCameraCard,
   ExportResizeRequest,
+  ImportDestinationCheck,
+  ImportProgressEvent,
   ImportRequest,
+  ImportSourcePreview,
   LibraryFolder,
   OpenMediaFileResult,
   SetDataDirResult,
@@ -150,6 +154,17 @@ export async function subscribeScanProgress(
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<ScanProgressEvent>("library://scan-progress", (e) => {
+    onProgress(e.payload);
+  });
+  return unlisten;
+}
+
+export async function subscribeImportProgress(
+  onProgress: (evt: ImportProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ImportProgressEvent>("library://import-progress", (e) => {
     onProgress(e.payload);
   });
   return unlisten;
@@ -319,6 +334,45 @@ export const desktopApi = {
   async runImport(req: ImportRequest): Promise<{ importedCount: number; skippedDuplicates: number; geotaggedCount: number } | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke("imports_run", { req });
+  },
+
+  async detectCameraCards(): Promise<DetectedCameraCard[]> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke<DetectedCameraCard[]>("imports_detect_camera_cards");
+  },
+
+  async previewImportSource(sourceDrive: string, skipDuplicates: boolean): Promise<ImportSourcePreview | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ImportSourcePreview>("imports_preview_source", {
+      sourceDrive,
+      skipDuplicates,
+    });
+  },
+
+  async checkImportDestination(
+    targetRootPath: string,
+    albumName?: string
+  ): Promise<ImportDestinationCheck | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ImportDestinationCheck>("imports_check_destination", {
+      targetRootPath,
+      albumName: albumName || null,
+    });
+  },
+
+  async startImport(req: ImportRequest): Promise<ImportProgressEvent | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ImportProgressEvent>("imports_start", { req });
+  },
+
+  async cancelImport(jobId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("imports_cancel", { jobId });
+  },
+
+  async getImportStatus(): Promise<ImportProgressEvent | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ImportProgressEvent | null>("imports_get_status");
   },
 
   async exportResize(

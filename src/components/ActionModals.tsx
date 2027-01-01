@@ -19,43 +19,217 @@ import {
   Flag,
   Star,
   ClipboardCopy,
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  Film,
+  Camera,
 } from "lucide-react";
 import {
   Asset,
+  DetectedCameraCard,
   ExportResizeRequest,
+  ImportDestinationCheck,
+  ImportProgressEvent,
   ImportRequest,
+  ImportSourcePreview,
   LibraryFolder,
   ScrollWheelMode,
   SetDataDirResult,
   StorageConfigInfo,
 } from "../types";
-import { desktopApi, formatBytes, getAssetMediaUrl, pickNativeFolder, pickNativeMediaFile } from "../lib/api";
+import {
+  desktopApi,
+  formatBytes,
+  getAssetMediaUrl,
+  isTauriRuntime,
+  pickNativeFolder,
+  pickNativeMediaFile,
+} from "../lib/api";
+import { normalizePath, pathCompareKey } from "../lib/folderTree";
 import { OsmLocationPicker } from "./MapView";
 
-/* ================= F1 + F16: IMPORT WIZARD WITH OPENSTREETMAP LOCATION PICKER ================= */
+/* ================= F1 + F16: CAMERA IMPORT WIZARD WITH CARD AUTO-DETECT & LIVE PREVIEW ================= */
 export const ImportModal: React.FC<{
+  initialDestDir?: string;
+  libraryFolders?: LibraryFolder[];
+  existingAlbumNames?: string[];
+  onRememberDestDir?: (dir: string) => void;
   onClose: () => void;
   onRunImport: (req: ImportRequest) => void;
-}> = ({ onClose, onRunImport }) => {
+}> = ({
+  initialDestDir = "",
+  libraryFolders = [],
+  existingAlbumNames = [],
+  onRememberDestDir,
+  onClose,
+  onRunImport,
+}) => {
+  const [detectedCards, setDetectedCards] = useState<DetectedCameraCard[]>([]);
   const [sourceDrive, setSourceDrive] = useState("");
-  const [targetRootPath, setTargetRootPath] = useState("");
+  const [targetRootPath, setTargetRootPath] = useState(initialDestDir);
   const [folderStructure, setFolderStructure] = useState<"YYYY/MM/DD" | "album/YYYYMMDD" | "album/YYYY/MM/DD">(
     "album/YYYY/MM/DD"
   );
   const [albumName, setAlbumName] = useState("");
   const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const [addToLibrary, setAddToLibrary] = useState(true);
   const [assignFallbackGeo, setAssignFallbackGeo] = useState(false);
   const [fallbackLat, setFallbackLat] = useState<number | undefined>(undefined);
   const [fallbackLon, setFallbackLon] = useState<number | undefined>(undefined);
   const [fallbackPlaceName, setFallbackPlaceName] = useState<string>("");
 
+  const [sourcePreview, setSourcePreview] = useState<ImportSourcePreview | null>(null);
+  const [isScanningSource, setIsScanningSource] = useState(false);
+  const [sourcePreviewError, setSourcePreviewError] = useState<string | null>(null);
+  const [destCheck, setDestCheck] = useState<ImportDestinationCheck | null>(null);
+
+  // Explicit user confirmation states
+  const [confirmUncheckAddToLib, setConfirmUncheckAddToLib] = useState(false);
+  const [confirmExistingAlbum, setConfirmExistingAlbum] = useState(false);
+
+  const previewSeqRef = React.useRef(0);
+  const destCheckSeqRef = React.useRef(0);
+
+  // 1. Auto-detect mounted camera cards on open (user can override anytime via Browse or input)
+  React.useEffect(() => {
+    let cancelled = false;
+    desktopApi
+      .detectCameraCards()
+      .then((cards) => {
+        if (cancelled) return;
+        setDetectedCards(cards);
+        if (cards.length > 0) {
+          setSourceDrive((cur) => (cur.trim() ? cur : cards[0].path));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 2. Automatically scan selected source for photo/video counts & rough size
+  React.useEffect(() => {
+    const trimmed = sourceDrive.trim();
+    if (!trimmed) {
+      setSourcePreview(null);
+      setSourcePreviewError(null);
+      setIsScanningSource(false);
+      return;
+    }
+    const seq = ++previewSeqRef.current;
+    setIsScanningSource(true);
+    setSourcePreviewError(null);
+    const timer = window.setTimeout(() => {
+      desktopApi
+        .previewImportSource(trimmed, skipDuplicates)
+        .then((res) => {
+          if (previewSeqRef.current !== seq) return;
+          setSourcePreview(res);
+          setIsScanningSource(false);
+        })
+        .catch((err) => {
+          if (previewSeqRef.current !== seq) return;
+          setSourcePreview(null);
+          setSourcePreviewError(String(err));
+          setIsScanningSource(false);
+        });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [sourceDrive, skipDuplicates]);
+
+  // 3. Check if destination is in library & whether AlbumName already exists
+  React.useEffect(() => {
+    const trimmedDest = targetRootPath.trim();
+    const trimmedAlbum = folderStructure !== "YYYY/MM/DD" ? albumName.trim() : "";
+    if (!trimmedDest) {
+      setDestCheck(null);
+      return;
+    }
+    const seq = ++destCheckSeqRef.current;
+    const timer = window.setTimeout(() => {
+      if (isTauriRuntime()) {
+        desktopApi
+          .checkImportDestination(trimmedDest, trimmedAlbum || undefined)
+          .then((res) => {
+            if (destCheckSeqRef.current !== seq || !res) return;
+            const matchesExistingAlbumList =
+              Boolean(trimmedAlbum) &&
+              existingAlbumNames.some((n) => n.trim().toLowerCase() === trimmedAlbum.toLowerCase());
+            setDestCheck({
+              ...res,
+              albumExists: res.albumExists || matchesExistingAlbumList,
+            });
+          })
+          .catch(() => {});
+      } else {
+        const destKey = pathCompareKey(normalizePath(trimmedDest));
+        const covering = libraryFolders.find((f) => {
+          const fk = pathCompareKey(normalizePath(f.rootPath));
+          return destKey === fk || (f.isRecursive && destKey.startsWith(`${fk}/`));
+        });
+        const albumExists =
+          Boolean(trimmedAlbum) &&
+          existingAlbumNames.some((n) => n.trim().toLowerCase() === trimmedAlbum.toLowerCase());
+        setDestCheck({
+          isInLibrary: Boolean(covering),
+          coveringFolderName: covering?.name || null,
+          albumExists,
+          existingAlbumPath: albumExists ? `${trimmedDest}/${trimmedAlbum}` : null,
+        });
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [targetRootPath, albumName, folderStructure, libraryFolders, existingAlbumNames]);
+
+  // Whenever user switches to a different non-library destination folder, keep "Add to photo library" checked by default
+  const prevDestRef = React.useRef(targetRootPath);
+  React.useEffect(() => {
+    if (targetRootPath !== prevDestRef.current) {
+      prevDestRef.current = targetRootPath;
+      setAddToLibrary(true);
+      setConfirmUncheckAddToLib(false);
+    }
+  }, [targetRootPath]);
+
+  const dispatchImport = () => {
+    const dest = targetRootPath.trim();
+    onRememberDestDir?.(dest);
+    onRunImport({
+      sourceDrive: sourceDrive.trim(),
+      targetRootPath: dest,
+      folderStructure,
+      albumName: folderStructure !== "YYYY/MM/DD" ? albumName.trim() || undefined : undefined,
+      mediaTypes: ["raw", "jpeg", "video"],
+      skipDuplicates,
+      addToLibrary: destCheck?.isInLibrary ? true : addToLibrary,
+      fallbackLat: assignFallbackGeo ? fallbackLat : undefined,
+      fallbackLon: assignFallbackGeo ? fallbackLon : undefined,
+      fallbackPlaceName: assignFallbackGeo ? fallbackPlaceName : undefined,
+    });
+  };
+
+  const handleStartClick = () => {
+    if (!sourceDrive.trim() || !targetRootPath.trim()) return;
+    if (folderStructure !== "YYYY/MM/DD" && albumName.trim() && destCheck?.albumExists) {
+      setConfirmExistingAlbum(true);
+      return;
+    }
+    dispatchImport();
+  };
+
+  const isSelectedCard = detectedCards.some((c) => c.path === sourceDrive);
+
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="w-full max-w-2xl rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
-          <div className="flex items-center gap-2 font-semibold text-sm">
+          <div className="flex items-center gap-2 font-semibold text-sm" title="Copy from Camera Card">
             <HardDriveDownload className="w-4 h-4 text-blue-400" />
-            Import Photos &amp; Videos
+            Camera Import
+            <span className="text-[11px] font-normal text-[var(--text-muted)]">· Copy from Camera Card</span>
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
@@ -63,20 +237,55 @@ export const ImportModal: React.FC<{
         </div>
 
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* Mounted Camera Card Detection Banner */}
+          {detectedCards.length > 0 && (
+            <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 text-emerald-300 font-medium">
+                <Camera className="w-4 h-4 shrink-0" />
+                <span>
+                  {detectedCards.length === 1
+                    ? `Camera card detected: ${detectedCards[0].path}`
+                    : `${detectedCards.length} camera cards detected`}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {detectedCards.map((card) => (
+                  <button
+                    key={card.path}
+                    type="button"
+                    onClick={() => setSourceDrive(card.path)}
+                    className={`px-2 py-0.5 rounded-md border text-[10px] font-mono transition ${
+                      sourceDrive === card.path
+                        ? "bg-emerald-600/30 border-emerald-400 text-emerald-200 font-semibold"
+                        : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-white"
+                    }`}
+                  >
+                    {card.path}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)] font-medium">Source Drive / Folder</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[var(--text-secondary)] font-medium">Source Camera Card / Folder</label>
+                {isSelectedCard && (
+                  <span className="text-[10px] text-emerald-400 font-medium">Auto-selected</span>
+                )}
+              </div>
               <div className="flex gap-1.5">
                 <input
                   value={sourceDrive}
                   onChange={(e) => setSourceDrive(e.target.value)}
-                  placeholder="Select camera, SD card, or folder..."
+                  placeholder="Select camera card or folder..."
                   className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
                 />
                 <button
                   type="button"
                   onClick={async () => {
-                    const p = await pickNativeFolder("Select Source Camera / SD Card Folder");
+                    const p = await pickNativeFolder("Select Source Camera Card / Folder");
                     if (p) setSourceDrive(p);
                   }}
                   className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
@@ -92,14 +301,17 @@ export const ImportModal: React.FC<{
                 <input
                   value={targetRootPath}
                   onChange={(e) => setTargetRootPath(e.target.value)}
-                  placeholder="Select destination library folder..."
+                  placeholder="Select destination folder..."
                   className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
                 />
                 <button
                   type="button"
                   onClick={async () => {
-                    const p = await pickNativeFolder("Select Destination Library Folder");
-                    if (p) setTargetRootPath(p);
+                    const p = await pickNativeFolder("Select Destination Folder");
+                    if (p) {
+                      setTargetRootPath(p);
+                      onRememberDestDir?.(p);
+                    }
                   }}
                   className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
                 >
@@ -108,6 +320,54 @@ export const ImportModal: React.FC<{
               </div>
             </div>
           </div>
+
+          {/* Automatic Source Summary (Photos, Videos & Rough Size) */}
+          {sourceDrive.trim() && (
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
+              {isScanningSource ? (
+                <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />
+                  <span>Scanning source for photos, videos, and estimated size...</span>
+                </div>
+              ) : sourcePreviewError ? (
+                <div className="text-rose-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{sourcePreviewError}</span>
+                </div>
+              ) : sourcePreview ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <ImageIcon className="w-3.5 h-3.5 text-blue-400" />
+                      {sourcePreview.newPhotos.toLocaleString()} photo{sourcePreview.newPhotos === 1 ? "" : "s"}
+                      {(sourcePreview.rawCount > 0 || sourcePreview.jpegCount > 0) && (
+                        <span className="font-normal text-[var(--text-muted)]">
+                          ({sourcePreview.rawCount} RAW, {sourcePreview.jpegCount} JPEG)
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <Film className="w-3.5 h-3.5 text-teal-400" />
+                      {sourcePreview.newVideos.toLocaleString()} video{sourcePreview.newVideos === 1 ? "" : "s"}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-blue-600/20 text-blue-300 font-semibold">
+                      ~{formatBytes(sourcePreview.newBytes)} to import
+                    </span>
+                  </div>
+                  {skipDuplicates && sourcePreview.duplicateCount > 0 && (
+                    <span className="text-[10px] text-[var(--text-muted)]">
+                      {sourcePreview.duplicateCount.toLocaleString()} already in library skipped (
+                      {formatBytes(sourcePreview.duplicateBytes)})
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[var(--text-muted)]">
+                  Ready to inspect photos and videos from <span className="font-mono">{sourceDrive.trim()}</span>.
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1">
@@ -126,23 +386,111 @@ export const ImportModal: React.FC<{
               <label className="text-[var(--text-secondary)] font-medium">Album Name (Optional)</label>
               <input
                 value={albumName}
-                onChange={(e) => setAlbumName(e.target.value)}
+                onChange={(e) => {
+                  setAlbumName(e.target.value);
+                  setConfirmExistingAlbum(false);
+                }}
                 disabled={folderStructure === "YYYY/MM/DD"}
                 placeholder="e.g. SummerTrip"
-                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-50"
+                className={`w-full bg-[var(--bg-elevated)] border rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-50 ${
+                  folderStructure !== "YYYY/MM/DD" && albumName.trim() && destCheck?.albumExists
+                    ? "border-amber-500/70"
+                    : "border-[var(--border-subtle)]"
+                }`}
               />
+              {folderStructure !== "YYYY/MM/DD" && albumName.trim() && destCheck?.albumExists && (
+                <div className="text-[10px] text-amber-300 flex items-center gap-1 pt-0.5">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  Album &ldquo;{albumName.trim()}&rdquo; already exists in destination.
+                </div>
+              )}
             </div>
           </div>
 
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={skipDuplicates}
-              onChange={(e) => setSkipDuplicates(e.target.checked)}
-              className="accent-blue-500"
-            />
-            <span>Skip duplicates already in library</span>
-          </label>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={skipDuplicates}
+                onChange={(e) => setSkipDuplicates(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>Skip duplicates already in library</span>
+            </label>
+
+            {/* Destination Library Membership & Add to Photo Library Option */}
+            {targetRootPath.trim() && destCheck && (
+              destCheck.isInLibrary ? (
+                <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 text-[11px] flex items-center gap-2">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>
+                    Destination is already in your photo library
+                    {destCheck.coveringFolderName ? ` (${destCheck.coveringFolderName})` : ""} — copied files will be
+                    indexed automatically.
+                  </span>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={addToLibrary}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setAddToLibrary(true);
+                          setConfirmUncheckAddToLib(false);
+                        } else {
+                          // Ask user if they want to add to the photo library before unchecking
+                          setConfirmUncheckAddToLib(true);
+                        }
+                      }}
+                      className="accent-blue-500"
+                    />
+                    <span>
+                      Add destination folder to photo library{" "}
+                      <span className="text-[var(--text-muted)]">(recommended — folder is not in library yet)</span>
+                    </span>
+                  </label>
+
+                  {confirmUncheckAddToLib && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-amber-100 space-y-2 text-[11px]">
+                      <div className="font-semibold flex items-center gap-1.5 text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        Add destination folder to photo library?
+                      </div>
+                      <p className="text-[var(--text-secondary)]">
+                        <span className="font-mono text-[var(--text-primary)]">{targetRootPath.trim()}</span> is not
+                        currently in your photo library. Do you want to add it so imported photos &amp; videos appear
+                        in PicassoPhoto, or just copy the files?
+                      </p>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddToLibrary(true);
+                            setConfirmUncheckAddToLib(false);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+                        >
+                          Yes, Add to Library
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddToLibrary(false);
+                            setConfirmUncheckAddToLib(false);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-medium"
+                        >
+                          No, Just Copy Files
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+          </div>
 
           {/* Optional Default Location when GPS is Missing */}
           <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)]/60 border border-[var(--border-subtle)] space-y-2.5">
@@ -175,32 +523,275 @@ export const ImportModal: React.FC<{
               />
             )}
           </div>
+
+          {/* Same AlbumName Explicit Confirmation */}
+          {confirmExistingAlbum && (
+            <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/40 space-y-2 text-[11px]">
+              <div className="font-semibold text-amber-300 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                Album &ldquo;{albumName.trim()}&rdquo; already exists — are you sure?
+              </div>
+              <p className="text-[var(--text-secondary)]">
+                New photos and videos will be copied into the existing{" "}
+                <span className="font-mono text-[var(--text-primary)]">
+                  {destCheck?.existingAlbumPath || albumName.trim()}
+                </span>{" "}
+                album folder (existing files will not be overwritten).
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmExistingAlbum(false)}
+                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium"
+                >
+                  Change Album Name
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmExistingAlbum(false);
+                    dispatchImport();
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold"
+                >
+                  Yes, I&apos;m Sure — Start Copy
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex justify-end gap-2">
-          <button onClick={onClose} className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs">
-            Cancel
-          </button>
-          <button
-            disabled={!sourceDrive.trim() || !targetRootPath.trim()}
-            onClick={() =>
-              onRunImport({
-                sourceDrive: sourceDrive.trim(),
-                targetRootPath: targetRootPath.trim(),
-                folderStructure,
-                albumName: albumName.trim() || undefined,
-                mediaTypes: ["raw", "jpeg", "video"],
-                skipDuplicates,
-                fallbackLat: assignFallbackGeo ? fallbackLat : undefined,
-                fallbackLon: assignFallbackGeo ? fallbackLon : undefined,
-                fallbackPlaceName: assignFallbackGeo ? fallbackPlaceName : undefined,
-              })
-            }
-            className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
-          >
-            Start Import
-          </button>
+        <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--text-muted)]">
+            Copies in background so you can keep browsing PicassoPhoto.
+          </span>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs">
+              Cancel
+            </button>
+            <button
+              disabled={!sourceDrive.trim() || !targetRootPath.trim() || confirmUncheckAddToLib}
+              onClick={handleStartClick}
+              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
+            >
+              {sourcePreview && sourcePreview.newFiles > 0
+                ? `Start Copy (${sourcePreview.newFiles.toLocaleString()} files)`
+                : "Start Copy"}
+            </button>
+          </div>
         </div>
+      </div>
+    </div>
+  );
+};
+
+/* ================= LIVE BACKGROUND COPY STATUS VIEW ("Copy in progress" SIDEBAR MENU) ================= */
+export const CopyInProgressView: React.FC<{
+  status: ImportProgressEvent;
+  onCancelCopy: (jobId: string) => void;
+  onOpenDestination: (destDir: string) => void;
+  onDismiss: () => void;
+}> = ({ status, onCancelCopy, onOpenDestination, onDismiss }) => {
+  const pct =
+    status.totalFiles > 0
+      ? Math.min(100, Math.round((status.processedFiles / status.totalFiles) * 100))
+      : status.done
+      ? 100
+      : 0;
+
+  return (
+    <div className="flex-1 overflow-y-auto p-6">
+      <div className="max-w-3xl mx-auto space-y-5">
+        {/* Header Card */}
+        <div className="p-5 rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  status.cancelled
+                    ? "bg-amber-500/20 text-amber-400"
+                    : status.done
+                    ? "bg-emerald-500/20 text-emerald-400"
+                    : "bg-blue-500/20 text-blue-400"
+                }`}
+              >
+                {status.cancelled ? (
+                  <XCircle className="w-5 h-5" />
+                ) : status.done ? (
+                  <CheckCircle2 className="w-5 h-5" />
+                ) : (
+                  <RefreshCw className="w-5 h-5 animate-spin" />
+                )}
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-[var(--text-primary)]">
+                  {status.cancelled
+                    ? "Camera Import Cancelled"
+                    : status.done
+                    ? "Camera Import Complete"
+                    : "Camera Import — Copy in Progress"}
+                </h2>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  {status.done
+                    ? `Finished processing ${status.processedFiles.toLocaleString()} of ${status.totalFiles.toLocaleString()} files.`
+                    : "You can continue browsing, viewing, and organizing photos while copying runs in the background."}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenDestination(status.targetRootPath)}
+                className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Open Destination
+              </button>
+              {!status.done ? (
+                <button
+                  type="button"
+                  onClick={() => onCancelCopy(status.jobId)}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-semibold"
+                >
+                  Cancel Copy
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onDismiss}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Progress Bar */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[var(--text-primary)]">{pct}% complete</span>
+              <span className="font-mono text-[var(--text-secondary)]">
+                {status.processedFiles.toLocaleString()} / {status.totalFiles.toLocaleString()} files ·{" "}
+                {formatBytes(status.copiedBytes)} / {formatBytes(status.totalBytes)}
+              </span>
+            </div>
+            <div className="h-2.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+              <div
+                className={`h-full transition-all duration-200 ${
+                  status.cancelled
+                    ? "bg-amber-500"
+                    : status.done
+                    ? "bg-emerald-500"
+                    : "bg-gradient-to-r from-blue-500 to-indigo-400"
+                }`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Active File Details */}
+          {!status.done && (
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-1 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase tracking-wider font-semibold text-[var(--text-muted)]">
+                  Currently Copying
+                </span>
+                {status.currentMediaType && (
+                  <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono text-[10px] uppercase">
+                    {status.currentMediaType}
+                  </span>
+                )}
+              </div>
+              <div className="font-semibold text-[var(--text-primary)] truncate">
+                {status.currentFile || "Preparing..."}
+              </div>
+              {status.currentDestPath && (
+                <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                  → {status.currentDestPath}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Metric Breakdown Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Copied</div>
+              <div className="text-lg font-bold text-emerald-400 mt-0.5">{status.copiedCount.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Remaining</div>
+              <div className="text-lg font-bold text-blue-400 mt-0.5">{status.remainingFiles.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Duplicates Skipped</div>
+              <div className="text-lg font-bold text-[var(--text-secondary)] mt-0.5">
+                {status.skippedDuplicates.toLocaleString()}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Errors</div>
+              <div
+                className={`text-lg font-bold mt-0.5 ${
+                  status.errorCount > 0 ? "text-rose-400" : "text-[var(--text-muted)]"
+                }`}
+              >
+                {status.errorCount.toLocaleString()}
+              </div>
+            </div>
+          </div>
+
+          {/* Source & Destination Metadata */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px] pt-1">
+            <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)]/60 border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)] uppercase">Source</div>
+              <div className="font-mono text-[var(--text-primary)] truncate mt-0.5">{status.sourceDrive}</div>
+            </div>
+            <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)]/60 border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)] uppercase">
+                Destination {status.addToLibrary ? "· Added to Library" : "· Copy Only (Not in Library)"}
+              </div>
+              <div className="font-mono text-[var(--text-primary)] truncate mt-0.5">
+                {status.targetRootPath}
+                {status.albumName ? ` / ${status.albumName}` : ""}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Recently Copied Files */}
+        {status.recentFiles.length > 0 && (
+          <div className="p-4 rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-2">
+            <div className="text-xs font-semibold text-[var(--text-secondary)]">
+              Recently Copied Files ({status.recentFiles.length} latest)
+            </div>
+            <div className="max-h-48 overflow-y-auto divide-y divide-[var(--border-subtle)] text-[11px] font-mono">
+              {status.recentFiles.map((fname, i) => (
+                <div key={`${fname}-${i}`} className="py-1.5 flex items-center gap-2 text-[var(--text-primary)]">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate">{fname}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Errors (if any) */}
+        {status.errors.length > 0 && (
+          <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-2">
+            <div className="text-xs font-semibold text-rose-300">
+              Errors ({status.errors.length})
+            </div>
+            <div className="max-h-40 overflow-y-auto space-y-1 text-[11px] font-mono text-rose-200">
+              {status.errors.map((err, i) => (
+                <div key={i} className="break-all">
+                  {err}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

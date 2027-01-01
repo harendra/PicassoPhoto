@@ -98,7 +98,10 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     return (
       <div
         onClick={(e) => onClick(a, e)}
-        onDoubleClick={() => onDoubleClick(a)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onDoubleClick(a);
+        }}
         onContextMenu={(e) => onContextMenu?.(a, e)}
         style={{ width: `${width}px`, height: `${height}px` }}
         className={`photo-tile group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 ${

@@ -28,7 +28,7 @@ interface LightboxViewerProps {
   scrollWheelMode: ScrollWheelMode;
   autoStartSlideshow?: boolean;
   externalPrograms: SavedExternalProgram[];
-  onClose: () => void;
+  onClose: (lastAssetId?: string) => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onSaveEdit: (assetId: string, edit: AssetEdit) => void;
   onRequestDelete: (assetIds: string[]) => void;
@@ -202,6 +202,8 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const cancelPreloadRef = useRef<(() => void) | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const closingRef = useRef(false);
+  const currentIdRef = useRef<string | undefined>(current?.id);
+  currentIdRef.current = current?.id;
 
   const edit: AssetEdit = useMemo(() => ({ ...DEFAULT_EDIT, ...(current?.edit || {}) }), [current]);
   const isCurrentHighResReady = Boolean(
@@ -245,7 +247,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     setNativeFullscreen(false);
-    onClose();
+    onClose(currentIdRef.current);
   }, [cancelPreload, teardownVideo, onClose]);
 
   // Enter native OS fullscreen on mount, and guarantee exit on unmount
@@ -425,11 +427,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       if (!current) return;
       if (e.key === "Escape" && viewerContextMenu) {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setViewerContextMenu(null);
         return;
       }
       if (e.key === "Escape" || e.key === "F11" || e.key === "Enter") {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         handleClose();
       } else if (e.key === "ArrowRight") step(1);
       else if (e.key === "ArrowLeft") step(-1);
@@ -575,7 +581,9 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
           setViewerContextMenu({ x, y });
         }}
-        onDoubleClick={() => {
+        onDoubleClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
           if (viewerContextMenu) {
             setViewerContextMenu(null);
             return;

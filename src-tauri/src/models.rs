@@ -141,6 +141,10 @@ pub struct AssetQueryParams {
     pub offset: Option<i64>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportRequest {
@@ -150,9 +154,73 @@ pub struct ImportRequest {
     pub album_name: Option<String>,
     pub media_types: Vec<String>,
     pub skip_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub add_to_library: bool,
     pub fallback_lat: Option<f64>,
     pub fallback_lon: Option<f64>,
     pub fallback_place_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedCameraCard {
+    pub path: String,
+    pub label: String,
+    pub drive_root: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSourcePreview {
+    pub source_path: String,
+    pub total_photos: usize,
+    pub raw_count: usize,
+    pub jpeg_count: usize,
+    pub total_videos: usize,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub new_photos: usize,
+    pub new_videos: usize,
+    pub new_files: usize,
+    pub new_bytes: u64,
+    pub duplicate_count: usize,
+    pub duplicate_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDestinationCheck {
+    pub is_in_library: bool,
+    pub covering_folder_name: Option<String>,
+    pub album_exists: bool,
+    pub existing_album_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgressEvent {
+    pub job_id: String,
+    pub source_drive: String,
+    pub target_root_path: String,
+    pub album_name: Option<String>,
+    pub add_to_library: bool,
+    pub total_files: usize,
+    pub processed_files: usize,
+    pub remaining_files: usize,
+    pub copied_count: usize,
+    pub skipped_duplicates: usize,
+    pub geotagged_count: usize,
+    pub error_count: usize,
+    pub total_bytes: u64,
+    pub copied_bytes: u64,
+    pub current_file: String,
+    pub current_dest_path: String,
+    pub current_media_type: String,
+    pub recent_files: Vec<String>,
+    pub errors: Vec<String>,
+    pub started_at: String,
+    pub done: bool,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +454,8 @@ pub struct UserSettings {
     pub pending_open_file: Option<String>,
     #[serde(default)]
     pub external_programs: Option<Vec<SavedExternalProgram>>,
+    #[serde(default)]
+    pub last_import_dest_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
