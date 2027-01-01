@@ -1,7 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
+import { CloudUpload, Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
 import { Asset } from "../types";
-import { formatBytes, formatDuration, getAssetMediaUrl, onThumbReady } from "../lib/api";
+import { backupProviderLabel, formatBytes, formatDuration, getAssetMediaUrl, onThumbReady } from "../lib/api";
+import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
 // Tracks asset IDs whose thumbnail has already loaded once in this session so re-mounted tiles
 // (when scrolling back or switching views) render immediately from cache with zero shimmer/race.
@@ -10,6 +11,7 @@ const renderedThumbIds = new Set<string>();
 interface PhotoTileProps {
   asset: Asset;
   selected: boolean;
+  isBackingUp?: boolean;
   width: number;
   height: number;
   groupBursts: boolean;
@@ -23,6 +25,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
   ({
     asset: a,
     selected,
+    isBackingUp = false,
     width,
     height,
     groupBursts,
@@ -194,6 +197,27 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           </span>
         )}
 
+        {/* Online Backup Status Indicator (Bottom-Left) */}
+        {isBackingUp ? (
+          <span
+            title="Backing up online..."
+            className="absolute bottom-1.5 left-1.5 z-[2] p-1 rounded-md bg-blue-600/85 border border-blue-400/50 text-white shadow animate-pulse flex items-center justify-center"
+          >
+            <CloudUpload className="w-3.5 h-3.5" />
+          </span>
+        ) : a.backupStatus === "cloud" ? (
+          <span
+            title={
+              a.backupProvider
+                ? `Online backup complete (${backupProviderLabel(a.backupProvider)})`
+                : "Online backup complete"
+            }
+            className="absolute bottom-1.5 left-1.5 z-[2] p-1 rounded-md bg-black/75 border border-emerald-400/45 text-emerald-400 shadow flex items-center justify-center"
+          >
+            <CloudBackedUpIcon className="w-3.5 h-3.5" />
+          </span>
+        ) : null}
+
         {/* Favorite & Rating indicators */}
         <div className="absolute bottom-1.5 right-1.5 z-[2] flex items-center gap-1">
           {a.isFavorite && <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 drop-shadow" />}
@@ -222,6 +246,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
   (prev, next) =>
     prev.asset === next.asset &&
     prev.selected === next.selected &&
+    prev.isBackingUp === next.isBackingUp &&
     prev.width === next.width &&
     prev.height === next.height &&
     prev.groupBursts === next.groupBursts &&

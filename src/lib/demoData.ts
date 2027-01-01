@@ -104,6 +104,8 @@ export const DEMO_ASSETS: Asset[] = [
     isTrashed: false,
     duplicateCount: 0,
     backupStatus: "cloud",
+    backupProvider: "google_drive",
+    backedUpAt: "2026-12-31T09:00:00Z",
     exif: {
       cameraMake: "NIKON",
       cameraModel: "NIKON Z 8",
@@ -366,6 +368,8 @@ export const DEMO_ASSETS: Asset[] = [
     isTrashed: false,
     duplicateCount: 0,
     backupStatus: "cloud",
+    backupProvider: "google_drive",
+    backedUpAt: "2026-12-31T09:00:00Z",
     exif: {
       cameraMake: "Canon",
       cameraModel: "Canon EOS R5",
@@ -411,6 +415,8 @@ export const DEMO_ASSETS: Asset[] = [
     isTrashed: false,
     duplicateCount: 0,
     backupStatus: "cloud",
+    backupProvider: "google_drive",
+    backedUpAt: "2026-12-31T09:00:00Z",
     exif: {
       cameraMake: "Canon",
       cameraModel: "Canon EOS R5",
@@ -454,6 +460,8 @@ export const DEMO_ASSETS: Asset[] = [
     isTrashed: false,
     duplicateCount: 0,
     backupStatus: "cloud",
+    backupProvider: "google_drive",
+    backedUpAt: "2026-12-31T09:00:00Z",
     exif: {
       cameraMake: "SONY",
       cameraModel: "ILCE-7RV",

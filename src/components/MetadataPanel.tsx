@@ -10,29 +10,39 @@ import {
   Heart,
   Users,
   Image as ImageIcon,
+  CloudUpload,
+  ExternalLink,
+  RefreshCw,
 } from "lucide-react";
-import { Asset, QualityTier } from "../types";
-import { formatBytes, getAssetMediaUrl } from "../lib/api";
+import { Asset, CloudBackupProvider, QualityTier } from "../types";
+import { backupProviderLabel, desktopApi, formatBytes, getAssetMediaUrl } from "../lib/api";
 import { OsmLocationPicker } from "./MapView";
+import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
 interface MetadataPanelProps {
   asset: Asset | null;
   selectedCount: number;
+  presetBackupProvider?: CloudBackupProvider | null;
+  isBackingUp?: boolean;
   onClose: () => void;
   onReveal: (assetId: string) => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onJumpToDuplicates: () => void;
   onOpenBatchLocation?: () => void;
+  onBackupAssets?: (assetIds: string[]) => void;
 }
 
 export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   asset,
   selectedCount,
+  presetBackupProvider = null,
+  isBackingUp = false,
   onClose,
   onReveal,
   onUpdateAsset,
   onJumpToDuplicates,
   onOpenBatchLocation,
+  onBackupAssets,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [previewErr, setPreviewErr] = useState(false);
@@ -184,6 +194,66 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
               ))}
             </div>
           </div>
+        </div>
+
+        {/* Online Backup Status */}
+        <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            {asset.backupStatus === "cloud" ? (
+              <span className="font-semibold text-emerald-400 flex items-center gap-1.5 min-w-0">
+                <CloudBackedUpIcon className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  Backed up{asset.backupProvider ? ` to ${backupProviderLabel(asset.backupProvider)}` : ""}
+                </span>
+              </span>
+            ) : (
+              <span className="text-[var(--text-secondary)] flex items-center gap-1.5">
+                <CloudUpload className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                Not backed up online
+              </span>
+            )}
+
+            {onBackupAssets && (
+              <button
+                type="button"
+                disabled={isBackingUp}
+                onClick={() => onBackupAssets([asset.id])}
+                title={
+                  presetBackupProvider
+                    ? `Back up to ${backupProviderLabel(presetBackupProvider)}`
+                    : "Configure Google Drive or Google Photos in Settings"
+                }
+                className="shrink-0 px-2 py-1 rounded bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] disabled:opacity-50 border border-[var(--border-subtle)] text-[var(--text-primary)] font-medium flex items-center gap-1"
+              >
+                {isBackingUp ? (
+                  <>
+                    <RefreshCw className="w-3 h-3 animate-spin text-blue-400" /> Backing up...
+                  </>
+                ) : (
+                  <>
+                    <CloudUpload className="w-3 h-3 text-emerald-400" />
+                    {asset.backupStatus === "cloud" ? "Backup Again" : "Backup"}
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+          {asset.backupStatus === "cloud" && (asset.backedUpAt || asset.backupRemoteUrl) && (
+            <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+              <span>
+                {asset.backedUpAt ? `Completed ${new Date(asset.backedUpAt).toLocaleString()}` : "Online backup complete"}
+              </span>
+              {asset.backupRemoteUrl && (
+                <button
+                  type="button"
+                  onClick={() => desktopApi.openBackupUrl(asset.backupRemoteUrl!)}
+                  className="text-blue-400 hover:underline flex items-center gap-0.5 shrink-0"
+                >
+                  View <ExternalLink className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Camera & Details */}

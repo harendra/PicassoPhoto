@@ -28,6 +28,7 @@ interface VirtualizedTimelineProps {
   gridLayout: GridLayout;
   thumbSize: number;
   selectedIdSet: Set<string>;
+  backingUpIdSet?: Set<string>;
   anchorAssetId?: string | null;
   layoutTrigger?: unknown;
   groupBursts: boolean;
@@ -79,6 +80,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       gridLayout,
       thumbSize,
       selectedIdSet,
+      backingUpIdSet,
       anchorAssetId,
       layoutTrigger,
       groupBursts,
@@ -499,6 +501,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
                     key={asset.id}
                     asset={asset}
                     selected={selectedIdSet.has(asset.id)}
+                    isBackingUp={backingUpIdSet?.has(asset.id) ?? false}
                     width={width}
                     height={height}
                     groupBursts={groupBursts}

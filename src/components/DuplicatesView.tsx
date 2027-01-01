@@ -10,8 +10,9 @@ import {
   X,
 } from "lucide-react";
 import type { Asset } from "../types";
-import { formatBytes, getAssetMediaUrl } from "../lib/api";
+import { backupProviderLabel, formatBytes, getAssetMediaUrl } from "../lib/api";
 import { getParentDir, normalizePath } from "../lib/folderTree";
+import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
 interface DuplicateGroupItem {
   hash: string;
@@ -643,6 +644,16 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                             {g.count}
                           </span>
 
+                          {/* Online Backup Complete Indicator (Bottom-Left) */}
+                          {g.members.some((m) => m.backupStatus === "cloud") && (
+                            <span
+                              title="Online backup complete"
+                              className="absolute bottom-1.5 left-1.5 p-1 rounded-md bg-black/75 border border-emerald-400/45 text-emerald-400 shadow flex items-center justify-center"
+                            >
+                              <CloudBackedUpIcon className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+
                           {/* Subtle Hover Filename */}
                           <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-100 absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/85 via-black/50 to-transparent text-white text-[10px] truncate">
                             {g.cover.fileName}
@@ -776,7 +787,21 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                         {dir}
                       </div>
                       <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] pt-0.5">
-                        <span>{new Date(copy.effectiveDate).toLocaleDateString()}</span>
+                        <span className="flex items-center gap-1.5">
+                          <span>{new Date(copy.effectiveDate).toLocaleDateString()}</span>
+                          {copy.backupStatus === "cloud" && (
+                            <span
+                              title={
+                                copy.backupProvider
+                                  ? `Backed up to ${backupProviderLabel(copy.backupProvider)}`
+                                  : "Online backup complete"
+                              }
+                              className="inline-flex items-center gap-0.5 text-emerald-400 font-medium"
+                            >
+                              <CloudBackedUpIcon className="w-3 h-3" /> Backed up
+                            </span>
+                          )}
+                        </span>
                         <button
                           onClick={() => onReveal(copy.id)}
                           className="text-blue-400 hover:underline flex items-center gap-1"

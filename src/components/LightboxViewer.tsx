@@ -17,10 +17,12 @@ import {
   Trash2,
   FolderOpen,
   Sparkles,
+  CloudUpload,
 } from "lucide-react";
-import { Asset, AssetEdit, QualityTier, SavedExternalProgram, ScrollWheelMode } from "../types";
-import { formatBytes, getAssetMediaUrl, isTauriRuntime } from "../lib/api";
+import { Asset, AssetEdit, CloudBackupProvider, QualityTier, SavedExternalProgram, ScrollWheelMode } from "../types";
+import { backupProviderLabel, formatBytes, getAssetMediaUrl, isTauriRuntime } from "../lib/api";
 import { OpenWithMenuItem } from "./OpenWithMenuItem";
+import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
 interface LightboxViewerProps {
   assets: Asset[];
@@ -28,11 +30,14 @@ interface LightboxViewerProps {
   scrollWheelMode: ScrollWheelMode;
   autoStartSlideshow?: boolean;
   externalPrograms: SavedExternalProgram[];
+  presetBackupProvider?: CloudBackupProvider | null;
+  backingUpIdSet?: Set<string>;
   onClose: (lastAssetId?: string) => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onSaveEdit: (assetId: string, edit: AssetEdit) => void;
   onRequestDelete: (assetIds: string[]) => void;
   onReveal: (assetId: string) => void;
+  onBackupAsset?: (assetId: string) => void;
   onOpenWithProgram: (assetIds: string[], program: SavedExternalProgram) => void;
   onChooseExternalProgram: (assetIds: string[]) => void;
   onRemoveExternalProgram: (programPath: string) => void;
@@ -153,11 +158,14 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   scrollWheelMode,
   autoStartSlideshow = false,
   externalPrograms,
+  presetBackupProvider = null,
+  backingUpIdSet,
   onClose,
   onUpdateAsset,
   onSaveEdit,
   onRequestDelete,
   onReveal,
+  onBackupAsset,
   onOpenWithProgram,
   onChooseExternalProgram,
   onRemoveExternalProgram,
@@ -576,7 +584,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           setCursorHidden(false);
           if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
           const menuW = 224;
-          const menuH = isVideo ? 190 : 340;
+          const menuH = isVideo ? 230 : 380;
           const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
           const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
           setViewerContextMenu({ x, y });
@@ -713,6 +721,22 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
               {actualRawMode ? "RAW · Actual" : "RAW"}
             </span>
           )}
+          {backingUpIdSet?.has(current.id) ? (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/25 text-blue-200 border border-blue-400/40 flex items-center gap-1 animate-pulse">
+              <CloudUpload className="w-3 h-3" /> Backing up...
+            </span>
+          ) : current.backupStatus === "cloud" ? (
+            <span
+              title={
+                current.backupProvider
+                  ? `Online backup complete (${backupProviderLabel(current.backupProvider)})`
+                  : "Online backup complete"
+              }
+              className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/35 flex items-center gap-1"
+            >
+              <CloudBackedUpIcon className="w-3 h-3" /> Backed Up
+            </span>
+          ) : null}
           <span className="text-[11px] text-zinc-400 hidden sm:inline">
             {current.width} × {current.height} · {formatBytes(current.fileSizeBytes)}
           </span>
@@ -987,6 +1011,22 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           >
             <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Reveal in Explorer
           </button>
+          {onBackupAsset && (
+            <button
+              type="button"
+              onClick={() => {
+                const id = current.id;
+                setViewerContextMenu(null);
+                onBackupAsset(id);
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2 font-medium"
+            >
+              <CloudUpload className="w-3.5 h-3.5 text-emerald-400" />
+              {presetBackupProvider
+                ? `Backup to ${backupProviderLabel(presetBackupProvider)}`
+                : "Backup..."}
+            </button>
+          )}
 
           {!isVideo && (
             <>

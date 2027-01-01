@@ -8,7 +8,10 @@ export type ViewMode =
   | "stats"
   | "duplicates"
   | "trash"
-  | "copying";
+  | "copying"
+  | "settings";
+export type CloudBackupProvider = "google_drive" | "google_photos";
+export type GoogleDriveMode = "oauth_api" | "desktop_folder";
 export type GridLayout = "justified" | "square";
 export type QualityTier = "hi" | "mid" | "low" | "unrated";
 export type CullingFlag = "none" | "pick" | "reject";
@@ -99,6 +102,9 @@ export interface Asset {
   trashedAt?: string;
   duplicateCount: number;
   backupStatus?: "disk" | "cloud" | "pending";
+  backupProvider?: CloudBackupProvider | null;
+  backedUpAt?: string | null;
+  backupRemoteUrl?: string | null;
   exif?: AssetExif;
   edit?: AssetEdit;
   aiSubject?: string;
@@ -307,4 +313,69 @@ export interface SetDataDirResult {
   config: StorageConfigInfo;
   migratedFiles: number;
   restartRequired: boolean;
+}
+
+export interface CloudBackupConfig {
+  activeProvider: CloudBackupProvider | null;
+  googleClientId: string;
+  hasClientSecret: boolean;
+  driveMode: GoogleDriveMode;
+  driveConnected: boolean;
+  driveAccountEmail?: string | null;
+  driveFolderName: string;
+  driveFolderId?: string | null;
+  driveLocalSyncDir?: string | null;
+  driveOrganizeByDate: boolean;
+  photosConnected: boolean;
+  photosAccountEmail?: string | null;
+  photosAlbumName: string;
+  photosAlbumId?: string | null;
+}
+
+export interface CloudBackupConfigUpdate {
+  activeProvider?: string | null;
+  googleClientId?: string;
+  googleClientSecret?: string;
+  driveMode?: GoogleDriveMode;
+  driveFolderName?: string;
+  driveLocalSyncDir?: string;
+  driveOrganizeByDate?: boolean;
+  photosAlbumName?: string;
+}
+
+export interface BackupTestResult {
+  ok: boolean;
+  provider: CloudBackupProvider;
+  message: string;
+  accountEmail?: string | null;
+  storageSummary?: string | null;
+}
+
+export interface BackupAssetItemResult {
+  assetId: string;
+  fileName: string;
+  success: boolean;
+  provider: CloudBackupProvider;
+  remoteId?: string | null;
+  remoteUrl?: string | null;
+  remoteLocation?: string | null;
+  backedUpAt?: string | null;
+  error?: string | null;
+}
+
+export interface BackupAssetsResult {
+  provider: CloudBackupProvider;
+  succeeded: BackupAssetItemResult[];
+  failed: BackupAssetItemResult[];
+  totalRequested: number;
+  backedUpCount: number;
+  failedCount: number;
+}
+
+export interface BackupProgressEvent {
+  completed: number;
+  total: number;
+  currentFile: string;
+  provider: CloudBackupProvider;
+  done: boolean;
 }

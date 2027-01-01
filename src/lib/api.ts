@@ -1,6 +1,12 @@
 import {
   Asset,
   AssetEdit,
+  BackupAssetsResult,
+  BackupProgressEvent,
+  BackupTestResult,
+  CloudBackupConfig,
+  CloudBackupConfigUpdate,
+  CloudBackupProvider,
   DetectedCameraCard,
   ExportResizeRequest,
   ImportDestinationCheck,
@@ -121,6 +127,20 @@ export async function pickNativeProgramFile(title = "Choose Program"): Promise<s
   return window.prompt(title, "C:\\Program Files\\GIMP 2\\bin\\gimp-2.10.exe");
 }
 
+export async function pickNativeJsonFile(title = "Select Google OAuth Credentials JSON"): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: "JSON Credentials", extensions: ["json"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  return window.prompt(title, "client_secret.json");
+}
+
 export function deriveProgramName(programPath: string): string {
   const cleaned = programPath.trim().replace(/[\\/]+$/, "");
   const leaf = cleaned.split(/[\\/]/).pop() || cleaned;
@@ -211,6 +231,17 @@ export async function subscribeExportProgress(
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<ExportProgressEvent>("library://export-progress", (e) => {
+    onProgress(e.payload);
+  });
+  return unlisten;
+}
+
+export async function subscribeBackupProgress(
+  onProgress: (evt: BackupProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<BackupProgressEvent>("library://backup-progress", (e) => {
     onProgress(e.payload);
   });
   return unlisten;
@@ -506,7 +537,67 @@ export const desktopApi = {
     if (!isTauriRuntime()) return null;
     return tauriInvoke<OpenMediaFileResult>("assets_open_file", { filePath });
   },
+
+  async getCloudBackupConfig(): Promise<CloudBackupConfig | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<CloudBackupConfig>("backup_get_config");
+  },
+
+  async updateCloudBackupConfig(update: CloudBackupConfigUpdate): Promise<CloudBackupConfig | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<CloudBackupConfig>("backup_update_config", { update });
+  },
+
+  async importGoogleOAuthJson(filePath: string): Promise<CloudBackupConfig | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<CloudBackupConfig>("backup_import_google_oauth_json", { filePath });
+  },
+
+  async startGoogleOAuth(provider: CloudBackupProvider): Promise<CloudBackupConfig | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<CloudBackupConfig>("backup_start_google_oauth", { provider });
+  },
+
+  async cancelGoogleOAuth(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("backup_cancel_google_oauth");
+  },
+
+  async disconnectBackupProvider(provider: CloudBackupProvider): Promise<CloudBackupConfig | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<CloudBackupConfig>("backup_disconnect_provider", { provider });
+  },
+
+  async testBackupConnection(provider: CloudBackupProvider): Promise<BackupTestResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<BackupTestResult>("backup_test_connection", { provider });
+  },
+
+  async backupAssets(
+    assetIds: string[],
+    provider?: CloudBackupProvider
+  ): Promise<BackupAssetsResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<BackupAssetsResult>("backup_assets", {
+      assetIds,
+      provider: provider ?? null,
+    });
+  },
+
+  async openBackupUrl(url: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    await tauriInvoke("backup_open_url", { url });
+  },
 };
+
+export function backupProviderLabel(provider?: CloudBackupProvider | string | null): string {
+  if (provider === "google_drive") return "Google Drive";
+  if (provider === "google_photos") return "Google Photos";
+  return "Online Backup";
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";

@@ -1,3 +1,4 @@
+use crate::cloud_backup;
 use crate::db::{self, Database};
 use crate::media;
 use crate::models::*;
@@ -29,6 +30,7 @@ pub struct AppState {
     pub is_portable: bool,
     pub pending_data_dir: Mutex<Option<String>>,
     pub startup_open_file: Mutex<Option<String>>,
+    pub oauth_cancellation: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 #[tauri::command]
@@ -2896,4 +2898,117 @@ pub fn assets_open_file(
         added_folder_to_library: !reg.reused_existing,
         added_photo_to_index: true,
     })
+}
+
+/* ================= CLOUD BACKUP (GOOGLE DRIVE & GOOGLE PHOTOS) ================= */
+
+#[tauri::command]
+pub fn backup_get_config(state: State<'_, AppState>) -> Result<CloudBackupConfig, String> {
+    Ok(cloud_backup::load_public_config(&state.db.data_dir))
+}
+
+#[tauri::command]
+pub fn backup_update_config(
+    state: State<'_, AppState>,
+    update: CloudBackupConfigUpdate,
+) -> Result<CloudBackupConfig, String> {
+    cloud_backup::update_config(&state.db.data_dir, update)
+}
+
+#[tauri::command]
+pub fn backup_import_google_oauth_json(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<CloudBackupConfig, String> {
+    cloud_backup::import_google_oauth_json(&state.db.data_dir, Path::new(&file_path))
+}
+
+#[tauri::command]
+pub async fn backup_start_google_oauth(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<CloudBackupConfig, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .oauth_cancellation
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let data_dir = state.db.data_dir.clone();
+    let res = cloud_backup::start_google_oauth(data_dir, provider, Arc::clone(&cancel_flag)).await;
+    if let Ok(mut guard) = state.oauth_cancellation.lock() {
+        if guard
+            .as_ref()
+            .map(|c| Arc::ptr_eq(c, &cancel_flag))
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
+    }
+    res
+}
+
+#[tauri::command]
+pub fn backup_cancel_google_oauth(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.oauth_cancellation.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn backup_disconnect_provider(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<CloudBackupConfig, String> {
+    cloud_backup::disconnect_provider(&state.db.data_dir, &provider)
+}
+
+#[tauri::command]
+pub async fn backup_test_connection(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<BackupTestResult, String> {
+    let data_dir = state.db.data_dir.clone();
+    cloud_backup::test_connection(&data_dir, &provider).await
+}
+
+#[tauri::command]
+pub async fn backup_assets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    provider: Option<String>,
+) -> Result<BackupAssetsResult, String> {
+    let db = Arc::clone(&state.db);
+    let app_ev = app.clone();
+    cloud_backup::backup_assets(db, asset_ids, provider, move |progress| {
+        let _ = app_ev.emit("library://backup-progress", progress);
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn backup_open_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty.".to_string());
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        tauri_plugin_opener::open_url(trimmed, None::<&str>).map_err(|e| e.to_string())
+    } else {
+        // Local file path (e.g. Google Drive Desktop synced folder file)
+        folder_open_in_explorer(
+            Path::new(trimmed)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| trimmed.to_string()),
+        )
+    }
 }

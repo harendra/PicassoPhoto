@@ -102,6 +102,9 @@ pub struct Asset {
     pub trashed_at: Option<String>,
     pub duplicate_count: i64,
     pub backup_status: Option<String>,
+    pub backup_provider: Option<String>,
+    pub backed_up_at: Option<String>,
+    pub backup_remote_url: Option<String>,
     pub exif: Option<AssetExif>,
     pub edit: Option<AssetEdit>,
     pub ai_subject: Option<String>,
@@ -496,4 +499,108 @@ pub struct SetDataDirResult {
     pub config: StorageConfigInfo,
     pub migrated_files: usize,
     pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBackupConfig {
+    /// Active preset destination: "google_drive" | "google_photos" | null
+    pub active_provider: Option<String>,
+    /// Shared Google Cloud OAuth 2.0 Desktop App Client ID
+    pub google_client_id: String,
+    /// True if a Google OAuth Client Secret is saved (raw secret is never echoed back)
+    pub has_client_secret: bool,
+    /// Google Drive mode: "oauth_api" | "desktop_folder"
+    pub drive_mode: String,
+    pub drive_connected: bool,
+    pub drive_account_email: Option<String>,
+    pub drive_folder_name: String,
+    pub drive_folder_id: Option<String>,
+    pub drive_local_sync_dir: Option<String>,
+    pub drive_organize_by_date: bool,
+    /// Google Photos settings
+    pub photos_connected: bool,
+    pub photos_account_email: Option<String>,
+    pub photos_album_name: String,
+    pub photos_album_id: Option<String>,
+}
+
+impl Default for CloudBackupConfig {
+    fn default() -> Self {
+        Self {
+            active_provider: None,
+            google_client_id: String::new(),
+            has_client_secret: false,
+            drive_mode: "oauth_api".to_string(),
+            drive_connected: false,
+            drive_account_email: None,
+            drive_folder_name: "PicassoPhoto Backup".to_string(),
+            drive_folder_id: None,
+            drive_local_sync_dir: None,
+            drive_organize_by_date: true,
+            photos_connected: false,
+            photos_account_email: None,
+            photos_album_name: "PicassoPhoto Backup".to_string(),
+            photos_album_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBackupConfigUpdate {
+    pub active_provider: Option<String>,
+    pub google_client_id: Option<String>,
+    /// Pass Some(non_empty) to update secret, Some("") to clear, or None to keep unchanged
+    pub google_client_secret: Option<String>,
+    pub drive_mode: Option<String>,
+    pub drive_folder_name: Option<String>,
+    pub drive_local_sync_dir: Option<String>,
+    pub drive_organize_by_date: Option<bool>,
+    pub photos_album_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupTestResult {
+    pub ok: bool,
+    pub provider: String,
+    pub message: String,
+    pub account_email: Option<String>,
+    pub storage_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupAssetItemResult {
+    pub asset_id: String,
+    pub file_name: String,
+    pub success: bool,
+    pub provider: String,
+    pub remote_id: Option<String>,
+    pub remote_url: Option<String>,
+    pub remote_location: Option<String>,
+    pub backed_up_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupAssetsResult {
+    pub provider: String,
+    pub succeeded: Vec<BackupAssetItemResult>,
+    pub failed: Vec<BackupAssetItemResult>,
+    pub total_requested: usize,
+    pub backed_up_count: usize,
+    pub failed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub provider: String,
+    pub done: bool,
 }

@@ -2,6 +2,7 @@ import React, { startTransition, useCallback, useEffect, useMemo, useRef, useSta
 import {
   Aperture,
   Calendar,
+  CloudUpload,
   CornerLeftUp,
   FileImage,
   Film,
@@ -37,6 +38,11 @@ import {
   Album,
   Asset,
   AssetEdit,
+  BackupProgressEvent,
+  BackupTestResult,
+  CloudBackupConfig,
+  CloudBackupConfigUpdate,
+  CloudBackupProvider,
   ExportResizeRequest,
   GridLayout,
   ImportProgressEvent,
@@ -56,6 +62,7 @@ import {
   DEMO_FOLDERS,
 } from "./lib/demoData";
 import {
+  backupProviderLabel,
   deriveProgramName,
   desktopApi,
   ExportProgressEvent,
@@ -68,6 +75,7 @@ import {
   pickNativeProgramFile,
   pickNativeSaveFile,
   ScanProgressEvent,
+  subscribeBackupProgress,
   subscribeExportProgress,
   subscribeFsDeltas,
   subscribeImportProgress,
@@ -105,8 +113,25 @@ import {
   FirstRunOnboardingModal,
   ImportModal,
   RemoveFolderModal,
-  SettingsToolsModal,
 } from "./components/ActionModals";
+import { SettingsView } from "./components/SettingsView";
+
+const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
+  activeProvider: null,
+  googleClientId: "",
+  hasClientSecret: false,
+  driveMode: "oauth_api",
+  driveConnected: false,
+  driveAccountEmail: null,
+  driveFolderName: "PicassoPhoto Backup",
+  driveFolderId: null,
+  driveLocalSyncDir: null,
+  driveOrganizeByDate: true,
+  photosConnected: false,
+  photosAccountEmail: null,
+  photosAlbumName: "PicassoPhoto Backup",
+  photosAlbumId: null,
+};
 
 const PROCESSED_IMAGE_EXT_RE = /\.(jpe?g|png|gif)$/i;
 
@@ -194,7 +219,20 @@ export default function App() {
     folder: LibraryFolder;
   } | null>(null);
   const [showCompareModal, setShowCompareModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [cloudBackupConfig, setCloudBackupConfig] = useState<CloudBackupConfig>(() => {
+    if (isTauriRuntime()) return DEFAULT_CLOUD_BACKUP_CONFIG;
+    try {
+      const raw = window.localStorage.getItem("picasso:cloudBackupConfig");
+      if (raw) {
+        return { ...DEFAULT_CLOUD_BACKUP_CONFIG, ...(JSON.parse(raw) as Partial<CloudBackupConfig>) };
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return DEFAULT_CLOUD_BACKUP_CONFIG;
+  });
+  const [backingUpIds, setBackingUpIds] = useState<Set<string>>(() => new Set());
+  const [backupProgress, setBackupProgress] = useState<BackupProgressEvent | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState(false);
   const [onboardingCompleted, setOnboardingCompleted] = useState(false);
   const [externalPrograms, setExternalPrograms] = useState<SavedExternalProgram[]>(() => {
@@ -268,12 +306,15 @@ export default function App() {
       desktopApi.getStorageConfig(),
       desktopApi.listFolders(),
       desktopApi.takeStartupFile(),
+      desktopApi.getCloudBackupConfig(),
     ])
-      .then(async ([saved, cfg, existingFolders, startupFile]) => {
+      .then(async ([saved, cfg, existingFolders, startupFile, backupCfg]) => {
         if (cancelled) return;
         let resolvedOnboardingDone = false;
         let pendingFolder: string | null = null;
         let pendingFile: string | null = null;
+
+        if (backupCfg) setCloudBackupConfig(backupCfg);
 
         if (saved) {
           if (saved.theme === "neutral" || saved.theme === "oled" || saved.theme === "light") {
@@ -395,13 +436,297 @@ export default function App() {
     }
   }, [albums]);
 
-  // Refresh live storage sizes whenever Settings modal opens
+  // Persist cloud backup config in localStorage when running in browser preview mode
   useEffect(() => {
-    if (!showSettingsModal || !isTauriRuntime()) return;
+    if (isTauriRuntime()) return;
+    try {
+      window.localStorage.setItem("picasso:cloudBackupConfig", JSON.stringify(cloudBackupConfig));
+    } catch {
+      // Ignore storage error
+    }
+  }, [cloudBackupConfig]);
+
+  // Refresh live storage sizes & cloud backup config whenever Settings view opens
+  useEffect(() => {
+    if (viewMode !== "settings" || !isTauriRuntime()) return;
     desktopApi.getStorageConfig().then((cfg) => {
       if (cfg) setStorageConfig(cfg);
     });
-  }, [showSettingsModal]);
+    desktopApi.getCloudBackupConfig().then((bcfg) => {
+      if (bcfg) setCloudBackupConfig(bcfg);
+    });
+  }, [viewMode]);
+
+  const presetBackupProvider = useMemo<CloudBackupProvider | null>(() => {
+    if (cloudBackupConfig.activeProvider === "google_drive" && cloudBackupConfig.driveConnected) {
+      return "google_drive";
+    }
+    if (cloudBackupConfig.activeProvider === "google_photos" && cloudBackupConfig.photosConnected) {
+      return "google_photos";
+    }
+    if (cloudBackupConfig.driveConnected) return "google_drive";
+    if (cloudBackupConfig.photosConnected) return "google_photos";
+    return null;
+  }, [cloudBackupConfig]);
+
+  const backedUpAssetCount = useMemo(
+    () => assets.filter((a) => !a.isTrashed && a.backupStatus === "cloud").length,
+    [assets]
+  );
+
+  const handleUpdateCloudBackupConfig = useCallback(
+    async (patch: CloudBackupConfigUpdate): Promise<CloudBackupConfig | null> => {
+      if (!isTauriRuntime()) {
+        let nextConfig: CloudBackupConfig = DEFAULT_CLOUD_BACKUP_CONFIG;
+        setCloudBackupConfig((prev) => {
+          const nextDriveMode = patch.driveMode ?? prev.driveMode;
+          const nextSyncDir =
+            patch.driveLocalSyncDir !== undefined ? patch.driveLocalSyncDir.trim() || null : prev.driveLocalSyncDir;
+          const nextDriveConnected =
+            nextDriveMode === "desktop_folder" ? Boolean(nextSyncDir) : prev.driveConnected;
+          let nextActive = prev.activeProvider;
+          if (patch.activeProvider !== undefined) {
+            nextActive =
+              patch.activeProvider === "google_drive" || patch.activeProvider === "google_photos"
+                ? patch.activeProvider
+                : null;
+          } else if (nextDriveMode === "desktop_folder" && nextSyncDir && !nextActive) {
+            nextActive = "google_drive";
+          }
+          nextConfig = {
+            ...prev,
+            activeProvider: nextActive,
+            googleClientId: patch.googleClientId !== undefined ? patch.googleClientId.trim() : prev.googleClientId,
+            hasClientSecret:
+              patch.googleClientSecret !== undefined
+                ? patch.googleClientSecret.trim().length > 0
+                : prev.hasClientSecret,
+            driveMode: nextDriveMode,
+            driveConnected: nextDriveConnected,
+            driveFolderName:
+              patch.driveFolderName !== undefined
+                ? patch.driveFolderName.trim() || "PicassoPhoto Backup"
+                : prev.driveFolderName,
+            driveLocalSyncDir: nextSyncDir,
+            driveOrganizeByDate:
+              patch.driveOrganizeByDate !== undefined ? patch.driveOrganizeByDate : prev.driveOrganizeByDate,
+            photosAlbumName:
+              patch.photosAlbumName !== undefined ? patch.photosAlbumName.trim() : prev.photosAlbumName,
+          };
+          return nextConfig;
+        });
+        return nextConfig;
+      }
+      const updated = await desktopApi.updateCloudBackupConfig(patch);
+      if (updated) setCloudBackupConfig(updated);
+      return updated;
+    },
+    []
+  );
+
+  const handleImportGoogleOAuthJson = useCallback(
+    async (filePath: string): Promise<CloudBackupConfig | null> => {
+      if (!isTauriRuntime()) {
+        return handleUpdateCloudBackupConfig({
+          googleClientId: "preview-client-id.apps.googleusercontent.com",
+          googleClientSecret: "preview-secret",
+        });
+      }
+      const updated = await desktopApi.importGoogleOAuthJson(filePath);
+      if (updated) setCloudBackupConfig(updated);
+      return updated;
+    },
+    [handleUpdateCloudBackupConfig]
+  );
+
+  const handleStartGoogleOAuth = useCallback(
+    async (provider: CloudBackupProvider): Promise<CloudBackupConfig | null> => {
+      if (!isTauriRuntime()) {
+        let nextConfig: CloudBackupConfig = DEFAULT_CLOUD_BACKUP_CONFIG;
+        setCloudBackupConfig((prev) => {
+          nextConfig = {
+            ...prev,
+            activeProvider: prev.activeProvider || provider,
+            ...(provider === "google_drive"
+              ? { driveMode: "oauth_api" as const, driveConnected: true, driveAccountEmail: "demo@gmail.com" }
+              : { photosConnected: true, photosAccountEmail: "demo@gmail.com" }),
+          };
+          return nextConfig;
+        });
+        return nextConfig;
+      }
+      const updated = await desktopApi.startGoogleOAuth(provider);
+      if (updated) setCloudBackupConfig(updated);
+      return updated;
+    },
+    []
+  );
+
+  const handleCancelGoogleOAuth = useCallback(async () => {
+    await desktopApi.cancelGoogleOAuth();
+  }, []);
+
+  const handleDisconnectBackupProvider = useCallback(
+    async (provider: CloudBackupProvider): Promise<CloudBackupConfig | null> => {
+      if (!isTauriRuntime()) {
+        let nextConfig: CloudBackupConfig = DEFAULT_CLOUD_BACKUP_CONFIG;
+        setCloudBackupConfig((prev) => {
+          const nextDriveConnected = provider === "google_drive" ? false : prev.driveConnected;
+          const nextPhotosConnected = provider === "google_photos" ? false : prev.photosConnected;
+          let nextActive = prev.activeProvider;
+          if (nextActive === provider) {
+            nextActive =
+              provider === "google_drive"
+                ? nextPhotosConnected
+                  ? "google_photos"
+                  : null
+                : nextDriveConnected
+                ? "google_drive"
+                : null;
+          }
+          nextConfig = {
+            ...prev,
+            activeProvider: nextActive,
+            ...(provider === "google_drive"
+              ? { driveConnected: false, driveAccountEmail: null, driveFolderId: null, driveLocalSyncDir: null }
+              : { photosConnected: false, photosAccountEmail: null, photosAlbumId: null }),
+          };
+          return nextConfig;
+        });
+        return nextConfig;
+      }
+      const updated = await desktopApi.disconnectBackupProvider(provider);
+      if (updated) setCloudBackupConfig(updated);
+      return updated;
+    },
+    []
+  );
+
+  const handleTestBackupConnection = useCallback(
+    async (provider: CloudBackupProvider): Promise<BackupTestResult | null> => {
+      if (!isTauriRuntime()) {
+        return {
+          ok: true,
+          provider,
+          message: `${backupProviderLabel(provider)} ready (Preview mode)`,
+          accountEmail: "demo@gmail.com",
+          storageSummary: null,
+        };
+      }
+      return desktopApi.testBackupConnection(provider);
+    },
+    []
+  );
+
+  const handleBackupAssets = useCallback(
+    async (assetIds: string[]) => {
+      const uniqueIds = Array.from(new Set(assetIds));
+      if (uniqueIds.length === 0) return;
+
+      if (!presetBackupProvider) {
+        notify("Set up Google Drive or Google Photos in Settings first to back up photos.");
+        setViewMode("settings");
+        setActiveAlbum(null);
+        return;
+      }
+
+      const providerLabel = backupProviderLabel(presetBackupProvider);
+      setBackingUpIds((prev) => {
+        const next = new Set(prev);
+        for (const id of uniqueIds) next.add(id);
+        return next;
+      });
+
+      try {
+        if (!isTauriRuntime()) {
+          // Browser preview mode fallback
+          const nowIso = new Date().toISOString();
+          const idSet = new Set(uniqueIds);
+          setAssets((prev) =>
+            prev.map((a) =>
+              idSet.has(a.id)
+                ? {
+                    ...a,
+                    backupStatus: "cloud",
+                    backupProvider: presetBackupProvider,
+                    backedUpAt: nowIso,
+                  }
+                : a
+            )
+          );
+          setLightboxState((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  assets: cur.assets.map((a) =>
+                    idSet.has(a.id)
+                      ? {
+                          ...a,
+                          backupStatus: "cloud",
+                          backupProvider: presetBackupProvider,
+                          backedUpAt: nowIso,
+                        }
+                      : a
+                  ),
+                }
+              : cur
+          );
+          notify(
+            uniqueIds.length === 1
+              ? `Backed up photo to ${providerLabel}.`
+              : `Backed up ${uniqueIds.length} photos to ${providerLabel}.`
+          );
+          return;
+        }
+
+        const res = await desktopApi.backupAssets(uniqueIds, presetBackupProvider);
+        if (!res) return;
+
+        if (res.succeeded.length > 0) {
+          const byId = new Map(res.succeeded.map((item) => [item.assetId, item]));
+          const applyBackupPatch = (a: Asset): Asset => {
+            const hit = byId.get(a.id);
+            if (!hit) return a;
+            return {
+              ...a,
+              backupStatus: "cloud",
+              backupProvider: hit.provider,
+              backedUpAt: hit.backedUpAt || new Date().toISOString(),
+              backupRemoteUrl: hit.remoteUrl || null,
+            };
+          };
+          setAssets((prev) => prev.map(applyBackupPatch));
+          setLightboxState((cur) => (cur ? { ...cur, assets: cur.assets.map(applyBackupPatch) } : cur));
+        }
+
+        const targetLabel = backupProviderLabel(res.provider);
+        if (res.backedUpCount > 0 && res.failedCount === 0) {
+          notify(
+            res.backedUpCount === 1
+              ? `Backed up "${res.succeeded[0].fileName}" to ${targetLabel}.`
+              : `Backed up ${res.backedUpCount.toLocaleString()} photos to ${targetLabel}.`
+          );
+        } else if (res.backedUpCount > 0 && res.failedCount > 0) {
+          const firstErr = res.failed[0]?.error || "Unknown error";
+          notify(
+            `Backed up ${res.backedUpCount} photo(s) to ${targetLabel} (${res.failedCount} failed: ${firstErr}).`
+          );
+        } else {
+          const firstErr = res.failed[0]?.error || "Backup failed";
+          notify(`Backup to ${targetLabel} failed: ${firstErr}`);
+        }
+      } catch (e) {
+        notify(`Backup to ${providerLabel} failed: ${String(e)}`);
+      } finally {
+        setBackingUpIds((prev) => {
+          const next = new Set(prev);
+          for (const id of uniqueIds) next.delete(id);
+          return next;
+        });
+      }
+    },
+    [presetBackupProvider, notify]
+  );
 
   const handleUpdateDataDir = useCallback(
     async (newDir: string | null, migrateExisting: boolean): Promise<SetDataDirResult | null> => {
@@ -483,6 +808,7 @@ export default function App() {
     let cleanupThumbs = () => {};
     let cleanupExport = () => {};
     let cleanupImport = () => {};
+    let cleanupBackup = () => {};
     desktopApi.getImportStatus().then((st) => {
       if (st && !st.done) setImportProgress(st);
     });
@@ -518,6 +844,11 @@ export default function App() {
     }).then((fn) => {
       cleanupExport = fn;
     });
+    subscribeBackupProgress((evt) => {
+      setBackupProgress(evt.done ? null : evt);
+    }).then((fn) => {
+      cleanupBackup = fn;
+    });
     subscribeImportProgress((evt) => {
       setImportProgress(evt);
       if (evt.done) {
@@ -541,6 +872,7 @@ export default function App() {
       cleanupThumbs();
       cleanupExport();
       cleanupImport();
+      cleanupBackup();
     };
   }, [refreshFromNative, notify]);
 
@@ -730,7 +1062,7 @@ export default function App() {
         lightboxState ||
         showImportModal ||
         showExportModal ||
-        showSettingsModal ||
+        viewMode === "settings" ||
         showOnboardingModal ||
         locationTargetIds ||
         pendingDelete ||
@@ -768,7 +1100,6 @@ export default function App() {
     lightboxState,
     showImportModal,
     showExportModal,
-    showSettingsModal,
     showOnboardingModal,
     locationTargetIds,
     pendingDelete,
@@ -1062,7 +1393,7 @@ export default function App() {
       setSelectedIds([asset.id]);
     }
     const menuW = 240;
-    const menuH = 400;
+    const menuH = 440;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
     setContextMenu({ x, y, asset, targetIds });
@@ -1673,14 +2004,6 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setShowSettingsModal(true)}
-            title="Settings"
-            className="p-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
-
-          <button
             onClick={() => {
               setMetadataPanelOpen((v) => {
                 const next = !v;
@@ -1705,7 +2028,8 @@ export default function App() {
       {/* ================= MAIN 3-PANE WORKSPACE ================= */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT SIDEBAR */}
-        <aside className="w-56 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col overflow-y-auto p-2.5 gap-4">
+        <aside className="w-56 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-panel)] flex flex-col overflow-hidden p-2.5">
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-4">
           <nav className="space-y-0.5 text-xs">
             {[
               { id: "chronological" as const, label: "Timeline", icon: Calendar },
@@ -1834,11 +2158,80 @@ export default function App() {
               ))}
             </div>
           </div>
+          </div>
+
+          {/* Dedicated Left-Sidebar Settings Button (Displays Settings on Main Panel) */}
+          <div className="shrink-0 pt-2.5 mt-2 border-t border-[var(--border-subtle)]">
+            <button
+              onClick={() => {
+                setViewMode("settings");
+                setActiveAlbum(null);
+              }}
+              className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium transition ${
+                viewMode === "settings"
+                  ? "bg-[var(--accent-soft)] text-blue-400"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Settings className="w-4 h-4 shrink-0" />
+                <span className="truncate">Settings</span>
+              </span>
+              {presetBackupProvider && (
+                <span
+                  title={`Preset backup: ${backupProviderLabel(presetBackupProvider)}`}
+                  className="w-2 h-2 rounded-full bg-emerald-400 shrink-0"
+                />
+              )}
+            </button>
+          </div>
         </aside>
 
         {/* CENTER CANVAS */}
         <main className="flex-1 min-w-0 flex flex-col relative overflow-hidden">
-          {viewMode === "copying" && importProgress ? (
+          {viewMode === "settings" ? (
+            <SettingsView
+              scrollWheelMode={scrollWheelMode}
+              selectedAssetIds={selectedIds}
+              storageConfig={storageConfig}
+              cacheLimitGb={cacheLimitGb}
+              cloudBackupConfig={cloudBackupConfig}
+              backedUpAssetCount={backedUpAssetCount}
+              onUpdateCloudBackupConfig={handleUpdateCloudBackupConfig}
+              onImportGoogleOAuthJson={handleImportGoogleOAuthJson}
+              onStartGoogleOAuth={handleStartGoogleOAuth}
+              onCancelGoogleOAuth={handleCancelGoogleOAuth}
+              onDisconnectBackupProvider={handleDisconnectBackupProvider}
+              onTestBackupConnection={handleTestBackupConnection}
+              onUpdateCacheLimit={(gb) => {
+                setCacheLimitGb(gb);
+                desktopApi.enforceCacheQuota(gb);
+              }}
+              onBackupCatalog={async () => {
+                const p = await pickNativeSaveFile("picasso_library_backup.db");
+                if (p) {
+                  await desktopApi.backupCatalog(p);
+                  notify(`Library backup saved to ${p}`);
+                }
+              }}
+              onUpdateDataDir={handleUpdateDataDir}
+              onRestartApp={() => {
+                desktopApi.restartApp();
+              }}
+              onChangeScrollMode={setScrollWheelMode}
+              onShiftSelectedDates={async (hours) => {
+                await desktopApi.shiftDate(selectedIds, hours * 3600);
+                setAssets((prev) =>
+                  prev.map((a) => {
+                    if (!selectedIds.includes(a.id)) return a;
+                    const d = new Date(new Date(a.effectiveDate).getTime() + hours * 3600 * 1000).toISOString();
+                    return { ...a, effectiveDate: d, effectiveDateOverride: d, effectiveDateSource: "user_shift" };
+                  })
+                );
+                notify(`Shifted date on ${selectedIds.length} photo(s) by ${hours > 0 ? `+${hours}` : hours}h.`);
+              }}
+            />
+          ) : viewMode === "copying" && importProgress ? (
             <CopyInProgressView
               status={importProgress}
               onCancelCopy={(jobId) => {
@@ -1904,6 +2297,7 @@ export default function App() {
                 gridLayout={gridLayout}
                 thumbSize={thumbSize}
                 selectedIdSet={selectedIdSet}
+                backingUpIdSet={backingUpIds}
                 anchorAssetId={primarySelected?.id ?? null}
                 layoutTrigger={metadataPanelOpen}
                 groupBursts={groupBursts}
@@ -2237,15 +2631,22 @@ export default function App() {
         </main>
 
         {/* RIGHT METADATA SIDE PANEL (Always mounts when open; respects explicit user close state) */}
-        {metadataPanelOpen && viewMode !== "stats" && viewMode !== "trash" && viewMode !== "duplicates" && (
+        {metadataPanelOpen &&
+          viewMode !== "stats" &&
+          viewMode !== "trash" &&
+          viewMode !== "duplicates" &&
+          viewMode !== "settings" && (
           <MetadataPanel
             asset={primarySelected}
             selectedCount={selectedIds.length}
+            presetBackupProvider={presetBackupProvider}
+            isBackingUp={Boolean(primarySelected && backingUpIds.has(primarySelected.id))}
             onClose={() => setMetadataPanelOpen(false)}
             onReveal={handleRevealAsset}
             onUpdateAsset={handleUpdateAsset}
             onJumpToDuplicates={() => setViewMode("duplicates")}
             onOpenBatchLocation={() => setLocationTargetIds(expandTargetIdsWithBursts(selectedIdsRef.current))}
+            onBackupAssets={handleBackupAssets}
           />
         )}
       </div>
@@ -2326,6 +2727,8 @@ export default function App() {
           scrollWheelMode={scrollWheelMode}
           autoStartSlideshow={lightboxState.slideshow}
           externalPrograms={externalPrograms}
+          presetBackupProvider={presetBackupProvider}
+          backingUpIdSet={backingUpIds}
           onClose={(lastAssetId) => {
             lastLightboxClosedAtRef.current = performance.now();
             const closedId = lastAssetId || lightboxState.assets[lightboxState.index]?.id;
@@ -2349,6 +2752,7 @@ export default function App() {
           onSaveEdit={handleSaveEdit}
           onRequestDelete={(ids) => requestDeleteByIds(ids)}
           onReveal={(id) => desktopApi.revealInFileManager(id)}
+          onBackupAsset={(id) => handleBackupAssets([id])}
           onOpenWithProgram={handleOpenWithProgram}
           onChooseExternalProgram={handleChooseExternalProgram}
           onRemoveExternalProgram={handleRemoveExternalProgram}
@@ -2399,43 +2803,6 @@ export default function App() {
           assets={assets.filter((a) => selectedIds.includes(a.id))}
           onClose={() => setShowCompareModal(false)}
           onUpdateAsset={handleUpdateAsset}
-        />
-      )}
-
-      {showSettingsModal && (
-        <SettingsToolsModal
-          scrollWheelMode={scrollWheelMode}
-          selectedAssetIds={selectedIds}
-          storageConfig={storageConfig}
-          cacheLimitGb={cacheLimitGb}
-          onUpdateCacheLimit={(gb) => {
-            setCacheLimitGb(gb);
-            desktopApi.enforceCacheQuota(gb);
-          }}
-          onBackupCatalog={async () => {
-            const p = await pickNativeSaveFile("picasso_library_backup.db");
-            if (p) {
-              await desktopApi.backupCatalog(p);
-              notify(`Library backup saved to ${p}`);
-            }
-          }}
-          onUpdateDataDir={handleUpdateDataDir}
-          onRestartApp={() => {
-            desktopApi.restartApp();
-          }}
-          onChangeScrollMode={setScrollWheelMode}
-          onShiftSelectedDates={async (hours) => {
-            await desktopApi.shiftDate(selectedIds, hours * 3600);
-            setAssets((prev) =>
-              prev.map((a) => {
-                if (!selectedIds.includes(a.id)) return a;
-                const d = new Date(new Date(a.effectiveDate).getTime() + hours * 3600 * 1000).toISOString();
-                return { ...a, effectiveDate: d, effectiveDateOverride: d, effectiveDateSource: "user_shift" };
-              })
-            );
-            notify(`Shifted date on ${selectedIds.length} photo(s) by ${hours > 0 ? `+${hours}` : hours}h.`);
-          }}
-          onClose={() => setShowSettingsModal(false)}
         />
       )}
 
@@ -2634,6 +3001,23 @@ export default function App() {
             onClick={() => {
               const ids = contextMenu.targetIds;
               setContextMenu(null);
+              handleBackupAssets(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 font-medium"
+          >
+            <CloudUpload className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="truncate">
+              {presetBackupProvider
+                ? contextMenu.targetIds.length > 1
+                  ? `Backup ${contextMenu.targetIds.length} Photos to ${backupProviderLabel(presetBackupProvider)}`
+                  : `Backup to ${backupProviderLabel(presetBackupProvider)}`
+                : "Backup..."}
+            </span>
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
               setExportTargetIds(ids);
               setShowExportModal(true);
             }}
@@ -2736,26 +3120,53 @@ export default function App() {
         </div>
       )}
 
-      {/* Batch Resize / Export Progress Card (F7) */}
-      {exportProgress && !exportProgress.done && (
-        <div className="fixed bottom-14 left-4 z-[65] w-76 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-emerald-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between font-semibold">
-            <span className="flex items-center gap-1.5">
-              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin" /> Resizing & Exporting...
-            </span>
-            <span className="text-[10px] font-mono text-emerald-300">
-              {exportProgress.completed}/{exportProgress.total}
-            </span>
-          </div>
-          <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-            <div
-              className="h-full bg-emerald-500 transition-all duration-150"
-              style={{
-                width: `${Math.min(100, Math.round((exportProgress.completed / Math.max(1, exportProgress.total)) * 100))}%`,
-              }}
-            />
-          </div>
-          <div className="text-[10px] text-[var(--text-muted)] truncate">{exportProgress.currentFile}</div>
+      {/* Floating Background Progress Cards (Online Backup & Batch Resize/Export) */}
+      {((backupProgress && !backupProgress.done) || (exportProgress && !exportProgress.done)) && (
+        <div className="fixed bottom-14 left-4 z-[65] flex flex-col gap-2">
+          {backupProgress && !backupProgress.done && (
+            <div className="w-80 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin" />
+                  Backing up to {backupProviderLabel(backupProgress.provider)}...
+                </span>
+                <span className="text-[10px] font-mono text-blue-300">
+                  {backupProgress.completed}/{backupProgress.total}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className="h-full bg-blue-500 transition-all duration-150"
+                  style={{
+                    width: `${Math.min(100, Math.round((backupProgress.completed / Math.max(1, backupProgress.total)) * 100))}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)] truncate">{backupProgress.currentFile}</div>
+            </div>
+          )}
+
+          {exportProgress && !exportProgress.done && (
+            <div className="w-76 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-emerald-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin" /> Resizing & Exporting...
+                </span>
+                <span className="text-[10px] font-mono text-emerald-300">
+                  {exportProgress.completed}/{exportProgress.total}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-150"
+                  style={{
+                    width: `${Math.min(100, Math.round((exportProgress.completed / Math.max(1, exportProgress.total)) * 100))}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)] truncate">{exportProgress.currentFile}</div>
+            </div>
+          )}
         </div>
       )}
 

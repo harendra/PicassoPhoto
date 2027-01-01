@@ -439,6 +439,10 @@ impl Database {
                 trashed_from_path TEXT,
                 trashed_at TEXT,
                 imported_at TEXT NOT NULL,
+                backup_status TEXT,
+                backup_provider TEXT,
+                backed_up_at TEXT,
+                backup_remote_url TEXT,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
             );
 
@@ -539,6 +543,19 @@ impl Database {
                 last_backup_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS asset_backups (
+                asset_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                remote_id TEXT,
+                remote_url TEXT,
+                remote_location TEXT,
+                backed_up_at TEXT NOT NULL,
+                PRIMARY KEY (asset_id, provider),
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_asset_backups_asset ON asset_backups(asset_id);
+
             CREATE TABLE IF NOT EXISTS ai_providers (
                 id TEXT PRIMARY KEY,
                 provider_type TEXT NOT NULL,
@@ -579,6 +596,31 @@ impl Database {
             ",
         )
         .map_err(|e| e.to_string())?;
+
+        // Safe idempotent column migration for online backup fields on existing catalogs
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(assets)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for (col, col_type) in [
+            ("backup_status", "TEXT"),
+            ("backup_provider", "TEXT"),
+            ("backed_up_at", "TEXT"),
+            ("backup_remote_url", "TEXT"),
+        ] {
+            if !existing_cols.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE assets ADD COLUMN {} {}", col, col_type),
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -1953,11 +1995,19 @@ impl Database {
             }
         }
 
-        // 3. Copy settings.json
+        // 3. Copy settings.json and optional cloud backup config/tokens
         if self.settings_path.exists() {
             fs::copy(&self.settings_path, dest_dir.join("settings.json"))
                 .map_err(|e| format!("Failed to copy settings.json: {}", e))?;
             copied += 1;
+        }
+        for extra in ["cloud_backup_config.json", "cloud_backup_tokens.json"] {
+            let src_extra = self.data_dir.join(extra);
+            if src_extra.exists() {
+                fs::copy(&src_extra, dest_dir.join(extra))
+                    .map_err(|e| format!("Failed to copy {}: {}", extra, e))?;
+                copied += 1;
+            }
         }
 
         // 4. Copy derivatives_cache and in_app_trash directories
@@ -1965,6 +2015,44 @@ impl Database {
         copied += copy_dir_recursive(&self.trash_dir, &dest_dir.join("in_app_trash"))?;
 
         Ok(copied)
+    }
+
+    pub fn record_asset_backup(
+        &self,
+        asset_id: &str,
+        provider: &str,
+        remote_id: Option<&str>,
+        remote_url: Option<&str>,
+        remote_location: Option<&str>,
+        backed_up_at: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO asset_backups (asset_id, provider, remote_id, remote_url, remote_location, backed_up_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                asset_id,
+                provider,
+                remote_id,
+                remote_url,
+                remote_location,
+                backed_up_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE assets
+             SET backup_status = 'cloud',
+                 backup_provider = ?1,
+                 backed_up_at = ?2,
+                 backup_remote_url = ?3
+             WHERE id = ?4",
+            params![provider, backed_up_at, remote_url, asset_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -1982,7 +2070,8 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         e.camera_make, e.camera_model, e.lens_model, e.focal_length_mm,
         e.aperture_f, e.shutter_speed, e.iso, e.gps_lat, e.gps_lon, e.color_space, e.icc_profile_name,
         ed.edit_json,
-        ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason
+        ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason,
+        a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2056,7 +2145,10 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         trashed_from_path: r.get(36)?,
         trashed_at: r.get(37)?,
         duplicate_count: 0,
-        backup_status: None,
+        backup_status: r.get(54)?,
+        backup_provider: r.get(55)?,
+        backed_up_at: r.get(56)?,
+        backup_remote_url: r.get(57)?,
         exif,
         edit,
         ai_subject: r.get(50)?,

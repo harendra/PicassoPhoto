@@ -1,3 +1,4 @@
+mod cloud_backup;
 mod commands;
 mod db;
 mod media;
@@ -556,6 +557,7 @@ pub fn run() {
                 is_portable,
                 pending_data_dir: Mutex::new(configured_data_dir),
                 startup_open_file: Mutex::new(startup_open_file),
+                oauth_cancellation: Mutex::new(None),
             });
             Ok(())
         })
@@ -595,6 +597,15 @@ pub fn run() {
             commands::settings_save_user_settings,
             commands::app_restart,
             commands::app_take_startup_file,
+            commands::backup_get_config,
+            commands::backup_update_config,
+            commands::backup_import_google_oauth_json,
+            commands::backup_start_google_oauth,
+            commands::backup_cancel_google_oauth,
+            commands::backup_disconnect_provider,
+            commands::backup_test_connection,
+            commands::backup_assets,
+            commands::backup_open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");
