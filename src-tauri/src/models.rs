@@ -506,10 +506,12 @@ pub struct SetDataDirResult {
 pub struct CloudBackupConfig {
     /// Active preset destination: "google_drive" | "google_photos" | null
     pub active_provider: Option<String>,
-    /// Shared Google Cloud OAuth 2.0 Desktop App Client ID
+    /// Shared Google Cloud OAuth 2.0 Desktop App Client ID (custom override if set)
     pub google_client_id: String,
-    /// True if a Google OAuth Client Secret is saved (raw secret is never echoed back)
+    /// True if a Google OAuth Client Secret is available (bundled or custom)
     pub has_client_secret: bool,
+    /// True when using the app's built-in 1-click Google Sign-In credentials
+    pub using_bundled_oauth: bool,
     /// Google Drive mode: "oauth_api" | "desktop_folder"
     pub drive_mode: String,
     pub drive_connected: bool,
@@ -530,7 +532,8 @@ impl Default for CloudBackupConfig {
         Self {
             active_provider: None,
             google_client_id: String::new(),
-            has_client_secret: false,
+            has_client_secret: true,
+            using_bundled_oauth: true,
             drive_mode: "oauth_api".to_string(),
             drive_connected: false,
             drive_account_email: None,

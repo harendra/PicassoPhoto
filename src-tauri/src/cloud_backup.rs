@@ -35,6 +35,55 @@ const PHOTOS_ALBUMS_URL: &str = "https://photoslibrary.googleapis.com/v1/albums"
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
 const PHOTOS_SCOPE: &str = "https://www.googleapis.com/auth/photoslibrary.appendonly https://www.googleapis.com/auth/userinfo.email";
 
+// Build-time bundled Google Desktop App OAuth credentials (loaded via build.rs from
+// PICASSO_GOOGLE_CLIENT_ID / PICASSO_GOOGLE_CLIENT_SECRET env vars or gitignored .env.local).
+// Never hardcode secrets in tracked source files.
+const BUNDLED_GOOGLE_CLIENT_ID: &str = match option_env!("PICASSO_GOOGLE_CLIENT_ID") {
+    Some(v) => v,
+    None => "",
+};
+const BUNDLED_GOOGLE_CLIENT_SECRET: &str = match option_env!("PICASSO_GOOGLE_CLIENT_SECRET") {
+    Some(v) => v,
+    None => "",
+};
+
+fn bundled_oauth_pair() -> (String, String) {
+    let cid = if !BUNDLED_GOOGLE_CLIENT_ID.trim().is_empty() {
+        BUNDLED_GOOGLE_CLIENT_ID.trim().to_string()
+    } else {
+        std::env::var("PICASSO_GOOGLE_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let csec = if !BUNDLED_GOOGLE_CLIENT_SECRET.trim().is_empty() {
+        BUNDLED_GOOGLE_CLIENT_SECRET.trim().to_string()
+    } else {
+        std::env::var("PICASSO_GOOGLE_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    (cid, csec)
+}
+
+fn resolve_google_oauth_credentials(
+    cfg: &StoredBackupConfigFile,
+    secrets: &StoredBackupSecrets,
+) -> (String, String, bool) {
+    let custom_id = cfg.google_client_id.trim();
+    if !custom_id.is_empty() {
+        return (
+            custom_id.to_string(),
+            secrets.google_client_secret.trim().to_string(),
+            false,
+        );
+    }
+    let (bundled_id, bundled_secret) = bundled_oauth_pair();
+    let has_bundled = !bundled_id.is_empty();
+    (bundled_id, bundled_secret, has_bundled)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredOAuthTokens {
@@ -159,10 +208,12 @@ fn is_photos_ready(secrets: &StoredBackupSecrets) -> bool {
 pub fn load_public_config(data_dir: &Path) -> CloudBackupConfig {
     let cfg = load_config_file(data_dir);
     let secrets = load_secrets(data_dir);
+    let (_, resolved_secret, using_bundled) = resolve_google_oauth_credentials(&cfg, &secrets);
     CloudBackupConfig {
         active_provider: cfg.active_provider.clone(),
         google_client_id: cfg.google_client_id.clone(),
-        has_client_secret: !secrets.google_client_secret.trim().is_empty(),
+        has_client_secret: !resolved_secret.is_empty(),
+        using_bundled_oauth: using_bundled,
         drive_mode: if cfg.drive_mode == "desktop_folder" {
             "desktop_folder".to_string()
         } else {
@@ -416,14 +467,13 @@ pub async fn start_google_oauth(
 
     let cfg = load_config_file(&data_dir);
     let secrets = load_secrets(&data_dir);
-    let client_id = cfg.google_client_id.trim().to_string();
+    let (client_id, client_secret, _) = resolve_google_oauth_credentials(&cfg, &secrets);
     if client_id.is_empty() {
         return Err(
-            "Please enter your Google OAuth Client ID (or import a Google OAuth JSON file) first."
+            "Google OAuth Client ID is not configured. Add credentials in Settings first."
                 .to_string(),
         );
     }
-    let client_secret = secrets.google_client_secret.trim().to_string();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Could not open local sign-in callback port: {}", e))?;
@@ -708,11 +758,10 @@ async fn ensure_valid_access_token(
         )
     })?;
 
-    let client_id = cfg.google_client_id.trim().to_string();
+    let (client_id, client_secret, _) = resolve_google_oauth_credentials(&cfg, &secrets);
     if client_id.is_empty() {
         return Err("Google OAuth Client ID is missing in Settings.".to_string());
     }
-    let client_secret = secrets.google_client_secret.trim().to_string();
 
     let mut form_pairs: Vec<(&str, &str)> = vec![
         ("client_id", &client_id),

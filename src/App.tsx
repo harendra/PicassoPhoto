@@ -119,7 +119,8 @@ import { SettingsView } from "./components/SettingsView";
 const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
   activeProvider: null,
   googleClientId: "",
-  hasClientSecret: false,
+  hasClientSecret: true,
+  usingBundledOAuth: true,
   driveMode: "oauth_api",
   driveConnected: false,
   driveAccountEmail: null,
@@ -499,8 +500,11 @@ export default function App() {
             googleClientId: patch.googleClientId !== undefined ? patch.googleClientId.trim() : prev.googleClientId,
             hasClientSecret:
               patch.googleClientSecret !== undefined
-                ? patch.googleClientSecret.trim().length > 0
+                ? patch.googleClientSecret.trim().length > 0 || !(patch.googleClientId ?? prev.googleClientId).trim()
                 : prev.hasClientSecret,
+            usingBundledOAuth: !(
+              (patch.googleClientId !== undefined ? patch.googleClientId : prev.googleClientId).trim()
+            ),
             driveMode: nextDriveMode,
             driveConnected: nextDriveConnected,
             driveFolderName:

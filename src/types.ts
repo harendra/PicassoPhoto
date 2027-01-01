@@ -319,6 +319,7 @@ export interface CloudBackupConfig {
   activeProvider: CloudBackupProvider | null;
   googleClientId: string;
   hasClientSecret: boolean;
+  usingBundledOAuth: boolean;
   driveMode: GoogleDriveMode;
   driveConnected: boolean;
   driveAccountEmail?: string | null;

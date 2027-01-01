@@ -93,9 +93,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [driveFolderDraft, setDriveFolderDraft] = useState(cloudBackupConfig.driveFolderName);
   const [driveSyncDirDraft, setDriveSyncDirDraft] = useState(cloudBackupConfig.driveLocalSyncDir || "");
   const [photosAlbumDraft, setPhotosAlbumDraft] = useState(cloudBackupConfig.photosAlbumName);
-  const [showCredentialsBox, setShowCredentialsBox] = useState(
-    () => !cloudBackupConfig.googleClientId.trim()
-  );
+  const [showCredentialsBox, setShowCredentialsBox] = useState(false);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [connectingProvider, setConnectingProvider] = useState<CloudBackupProvider | null>(null);
   const [testingProvider, setTestingProvider] = useState<CloudBackupProvider | null>(null);
@@ -195,8 +193,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleConnectOAuth = async (provider: CloudBackupProvider) => {
     setBackupBanner(null);
-    const effectiveClientId = clientIdDraft.trim() || cloudBackupConfig.googleClientId.trim();
-    if (!effectiveClientId) {
+    const hasCustomClientId = Boolean(clientIdDraft.trim() || cloudBackupConfig.googleClientId.trim());
+    if (!cloudBackupConfig.usingBundledOAuth && !hasCustomClientId) {
       setShowCredentialsBox(true);
       setShowSetupGuide(true);
       setBackupBanner({
@@ -206,7 +204,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
-    // Persist any unsaved Client ID / Secret draft before launching OAuth
+    // Persist any unsaved custom Client ID / Secret draft before launching OAuth
     if (
       clientIdDraft.trim() !== cloudBackupConfig.googleClientId.trim() ||
       clientSecretDraft.trim().length > 0
@@ -238,6 +236,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setBackupBanner({ kind: "error", text: String(e) });
     } finally {
       setConnectingProvider(null);
+    }
+  };
+
+  const handleResetToBuiltInOAuth = async () => {
+    setBackupBanner(null);
+    setSavingBackup(true);
+    try {
+      await onUpdateCloudBackupConfig({ googleClientId: "", googleClientSecret: "" });
+      setClientIdDraft("");
+      setClientSecretDraft("");
+      setShowCredentialsBox(false);
+      setBackupBanner({ kind: "ok", text: "Restored built-in Google Sign-In credentials." });
+    } catch (e) {
+      setBackupBanner({ kind: "error", text: String(e) });
+    } finally {
+      setSavingBackup(false);
     }
   };
 
@@ -781,29 +795,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Shared Google OAuth Desktop Credentials Panel (used by Google Drive API & Google Photos API) */}
+          {/* Optional Advanced Override for Custom Google OAuth Credentials (Collapsed by default — 1-click Google Sign-In works out of the box) */}
           <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden text-xs">
             <button
               type="button"
               onClick={() => setShowCredentialsBox((v) => !v)}
-              className="w-full px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]/50 transition text-left"
+              className="w-full px-4 py-2 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]/50 transition text-left"
             >
-              <span className="flex items-center gap-2 font-semibold">
+              <span className="flex items-center gap-2 font-medium text-[var(--text-secondary)]">
                 {showCredentialsBox ? (
                   <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 )}
-                <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-                Google OAuth Credentials (for Cloud API Sign-In)
+                <KeyRound className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                Advanced: Custom Google OAuth Credentials
               </span>
-              {cloudBackupConfig.googleClientId.trim() ? (
+              {cloudBackupConfig.usingBundledOAuth ? (
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-medium">
-                  Configured
+                  Built-in Google Sign-In Ready
+                </span>
+              ) : cloudBackupConfig.googleClientId.trim() ? (
+                <span className="px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300 text-[10px] font-medium">
+                  Using Custom OAuth Client
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-medium">
-                  Needed for Google Sign-In
+                  Add OAuth Client or .env.local
                 </span>
               )}
             </button>
@@ -812,17 +830,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="px-4 pb-4 pt-1 border-t border-[var(--border-subtle)] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <p className="text-[11px] text-[var(--text-secondary)]">
-                    Import a Google Cloud <strong>Desktop App</strong> OAuth JSON file, or paste your Client ID &amp;
-                    Client Secret below.
+                    Built-in Google Sign-In works automatically. Only set custom credentials below if you want to use
+                    your own Google Cloud OAuth app.
                   </p>
-                  <button
-                    type="button"
-                    disabled={savingBackup}
-                    onClick={handleImportJson}
-                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-semibold flex items-center gap-1.5 shrink-0"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-blue-400" /> Import OAuth JSON...
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!cloudBackupConfig.usingBundledOAuth && (
+                      <button
+                        type="button"
+                        disabled={savingBackup}
+                        onClick={handleResetToBuiltInOAuth}
+                        className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Use Built-in
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingBackup}
+                      onClick={handleImportJson}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-semibold flex items-center gap-1.5"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-blue-400" /> Import OAuth JSON...
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

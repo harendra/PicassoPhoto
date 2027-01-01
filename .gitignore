@@ -5,3 +5,5 @@ src-tauri/target/
 *.db-wal
 .DS_Store
 Thumbs.db
+.env.local
+*.env.local
