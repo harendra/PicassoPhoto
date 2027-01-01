@@ -6,7 +6,6 @@ import {
   Trash2,
   RotateCcw,
   Plus,
-  HardDrive,
   Camera,
   Sparkles,
   ShieldAlert,
@@ -14,18 +13,17 @@ import {
 import { Album, Asset, PersonCluster } from "../types";
 import { formatBytes, getAssetMediaUrl } from "../lib/api";
 
-/* ================= F8: STATISTICS DASHBOARD ================= */
+/* ================= STATISTICS DASHBOARD ================= */
 export const StatsDashboard: React.FC<{
   assets: Asset[];
-  cacheLimitGb: number;
-  onUpdateCacheLimit: (gb: number) => void;
-  onBackupCatalog: () => void;
-}> = ({ assets, cacheLimitGb, onUpdateCacheLimit, onBackupCatalog }) => {
+}> = ({ assets }) => {
   const active = useMemo(() => assets.filter((a) => !a.isTrashed), [assets]);
   const totalBytes = useMemo(() => active.reduce((s, a) => s + a.fileSizeBytes, 0), [active]);
   const rawCount = active.filter((a) => a.mediaType === "raw").length;
   const jpegCount = active.filter((a) => a.mediaType === "jpeg" || a.mediaType === "image").length;
   const videoCount = active.filter((a) => a.mediaType === "video").length;
+  const pct = (n: number) =>
+    active.length === 0 ? "0% of library" : `${Math.round((n / active.length) * 100)}% of library`;
 
   const byCamera = useMemo(() => {
     const map = new Map<string, number>();
@@ -50,26 +48,20 @@ export const StatsDashboard: React.FC<{
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-bold flex items-center gap-2">
-            <BarChart3 className="w-5 h-5 text-blue-400" /> Photo & Library Statistics
+            <BarChart3 className="w-5 h-5 text-blue-400" /> Photo &amp; Library Statistics
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
-            Live EXIF gear analytics, storage breakdown, cache quota & catalog health (F8, F23)
+            Overview of your library, storage size, cameras, and lenses
           </p>
         </div>
-        <button
-          onClick={onBackupCatalog}
-          className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-1.5"
-        >
-          <HardDrive className="w-4 h-4" /> Backup SQLite Catalog
-        </button>
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {[
-          { label: "Total Assets", val: active.length.toLocaleString(), sub: formatBytes(totalBytes) },
-          { label: "RAW Files", val: rawCount.toLocaleString(), sub: "Embedded JPEG fallback ready" },
-          { label: "JPEG / Standard", val: jpegCount.toLocaleString(), sub: "Color-managed ICC" },
-          { label: "Videos", val: videoCount.toLocaleString(), sub: "Hardware playback" },
+          { label: "Total Items", val: active.length.toLocaleString(), sub: formatBytes(totalBytes) },
+          { label: "RAW Files", val: rawCount.toLocaleString(), sub: pct(rawCount) },
+          { label: "Standard Photos", val: jpegCount.toLocaleString(), sub: pct(jpegCount) },
+          { label: "Videos", val: videoCount.toLocaleString(), sub: pct(videoCount) },
         ].map((c) => (
           <div key={c.label} className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
             <div className="text-xs text-[var(--text-secondary)]">{c.label}</div>
@@ -82,7 +74,7 @@ export const StatsDashboard: React.FC<{
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
-            <Camera className="w-4 h-4" /> Camera Bodies
+            <Camera className="w-4 h-4" /> Cameras
           </h3>
           {byCamera.map(([name, count]) => (
             <div key={name} className="space-y-1">
@@ -102,7 +94,7 @@ export const StatsDashboard: React.FC<{
 
         <div className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-            Lens Distribution
+            Lenses
           </h3>
           {byLens.map(([name, count]) => (
             <div key={name} className="space-y-1">
@@ -120,32 +112,11 @@ export const StatsDashboard: React.FC<{
           ))}
         </div>
       </div>
-
-      {/* F23 Derivative Cache LRU Quota */}
-      <div className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="text-sm font-semibold">Derivative Thumbnail & Preview Cache Quota (F23)</div>
-          <div className="text-xs text-[var(--text-secondary)]">
-            Automatic background LRU eviction prevents runaway SSD growth on 100,000+ photo libraries.
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <input
-            type="range"
-            min={2}
-            max={50}
-            value={cacheLimitGb}
-            onChange={(e) => onUpdateCacheLimit(Number(e.target.value))}
-            className="w-40 accent-blue-500"
-          />
-          <span className="text-xs font-mono w-14 text-right">{cacheLimitGb} GB</span>
-        </div>
-      </div>
     </div>
   );
 };
 
-/* ================= F17: LOCAL PEOPLE / FACE GROUPING ================= */
+/* ================= PEOPLE VIEW ================= */
 export const PeopleView: React.FC<{
   people: PersonCluster[];
   assets: Asset[];
@@ -156,11 +127,10 @@ export const PeopleView: React.FC<{
     <div className="p-6 overflow-y-auto h-full space-y-5">
       <div>
         <h2 className="text-xl font-bold flex items-center gap-2">
-          <Users className="w-5 h-5 text-blue-400" /> People & Local Face Grouping (F17)
+          <Users className="w-5 h-5 text-blue-400" /> People
         </h2>
         <p className="text-xs text-[var(--text-secondary)]">
-          100% on-device face recognition. No face data is ever sent to external servers. Click a person to filter all
-          matching photos.
+          Click a person to filter matching photos.
         </p>
       </div>
 
@@ -193,7 +163,7 @@ export const PeopleView: React.FC<{
   );
 };
 
-/* ================= F19: MANUAL & SMART ALBUMS ================= */
+/* ================= ALBUMS ================= */
 export const AlbumsView: React.FC<{
   albums: Album[];
   assets: Asset[];
@@ -214,10 +184,10 @@ export const AlbumsView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold flex items-center gap-2">
-            <FolderHeart className="w-5 h-5 text-pink-400" /> Manual & Smart Albums (F19)
+            <FolderHeart className="w-5 h-5 text-pink-400" /> Albums
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
-            Virtual collections that never duplicate files on disk.
+            Organize your photos into collections without copying files.
           </p>
         </div>
         <form
@@ -244,38 +214,44 @@ export const AlbumsView: React.FC<{
         </form>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {albums.map((alb) => {
-          const cover = active.find((a) => alb.assetIds.includes(a.id)) || active[0];
-          return (
-            <button
-              key={alb.id}
-              onClick={() => onSelectAlbum(alb)}
-              className="text-left rounded-xl overflow-hidden bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-blue-500 transition"
-            >
-              <div className="h-36 bg-black/40 relative">
-                {cover && <img src={getAssetMediaUrl(cover, "thumb")} alt={alb.name} className="w-full h-full object-cover" />}
-                {alb.isSmart && (
-                  <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-purple-600/90 text-white font-semibold flex items-center gap-1">
-                    <Sparkles className="w-3 h-3" /> Smart
-                  </span>
-                )}
-              </div>
-              <div className="p-3">
-                <div className="font-semibold text-sm">{alb.name}</div>
-                <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                  {countForAlbum(alb)} items · {alb.description || "Virtual collection"}
+      {albums.length === 0 ? (
+        <div className="p-10 text-center rounded-xl border border-dashed border-[var(--border-subtle)] text-sm text-[var(--text-secondary)]">
+          No albums yet. Select photos and create an album above to group them together.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {albums.map((alb) => {
+            const cover = active.find((a) => alb.assetIds.includes(a.id)) || active[0];
+            return (
+              <button
+                key={alb.id}
+                onClick={() => onSelectAlbum(alb)}
+                className="text-left rounded-xl overflow-hidden bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-blue-500 transition"
+              >
+                <div className="h-36 bg-black/40 relative">
+                  {cover && <img src={getAssetMediaUrl(cover, "thumb")} alt={alb.name} className="w-full h-full object-cover" />}
+                  {alb.isSmart && (
+                    <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-purple-600/90 text-white font-semibold flex items-center gap-1">
+                      <Sparkles className="w-3 h-3" /> Smart
+                    </span>
+                  )}
                 </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+                <div className="p-3">
+                  <div className="font-semibold text-sm">{alb.name}</div>
+                  <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                    {countForAlbum(alb)} items{alb.description ? ` · ${alb.description}` : ""}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
 
-/* ================= F23: IN-APP TRASH / RECENTLY DELETED VIEW ================= */
+/* ================= RECENTLY DELETED / TRASH VIEW ================= */
 export const TrashView: React.FC<{
   trashedAssets: Asset[];
   onRestore: (ids: string[]) => void;
@@ -288,11 +264,10 @@ export const TrashView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold flex items-center gap-2">
-            <Trash2 className="w-5 h-5 text-rose-400" /> Recently Deleted / In-App Trash (F23)
+            <Trash2 className="w-5 h-5 text-rose-400" /> Recently Deleted
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
-            Safe recoverable staging for local, USB, and NAS/SMB drives. Restore anytime or permanently purge with
-            explicit approval.
+            Deleted items stay here until you restore them or empty the Trash.
           </p>
         </div>
         {trashedAssets.length > 0 && (

@@ -114,7 +114,7 @@ export const MapView: React.FC<MapViewProps> = ({ assets, onOpenAsset, onSelectA
           <input
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Jump on OpenStreetMap (e.g. Sapporo, Yosemite)..."
+            placeholder="Search places on map..."
             className="bg-transparent text-xs outline-none w-64 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <button
@@ -235,7 +235,7 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), handleSearch())}
-          placeholder="Search city or landmark on OpenStreetMap, or click map..."
+          placeholder="Search city or landmark, or click map..."
           className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
         />
         <button
@@ -277,7 +277,7 @@ export const OsmLocationPicker: React.FC<OsmLocationPickerProps> = ({ lat, lon, 
           <Crosshair className="w-3.5 h-3.5 text-blue-400 shrink-0" />
           {lat != null && lon != null
             ? `${placeName || "Pinned"} (${lat.toFixed(4)}, ${lon.toFixed(4)})`
-            : "Click anywhere on the OpenStreetMap map to drop a pin"}
+            : "Click anywhere on the map to drop a pin"}
         </span>
       </div>
     </div>

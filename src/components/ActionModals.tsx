@@ -7,13 +7,13 @@ import {
   ShieldAlert,
   FolderMinus,
   FolderOpen,
+  FolderPlus,
+  Image as ImageIcon,
   Database,
   RotateCcw,
   Columns2,
   Settings,
-  ExternalLink,
-  CloudUpload,
-  Sparkles,
+  HardDrive,
   Clock,
   Heart,
   Flag,
@@ -21,18 +21,15 @@ import {
   ClipboardCopy,
 } from "lucide-react";
 import {
-  AIProviderConfig,
   Asset,
-  BackupTarget,
   ExportResizeRequest,
-  ExternalProgram,
   ImportRequest,
   LibraryFolder,
   ScrollWheelMode,
   SetDataDirResult,
   StorageConfigInfo,
 } from "../types";
-import { desktopApi, formatBytes, getAssetMediaUrl, pickNativeFolder } from "../lib/api";
+import { desktopApi, formatBytes, getAssetMediaUrl, pickNativeFolder, pickNativeMediaFile } from "../lib/api";
 import { OsmLocationPicker } from "./MapView";
 
 /* ================= F1 + F16: IMPORT WIZARD WITH OPENSTREETMAP LOCATION PICKER ================= */
@@ -40,17 +37,17 @@ export const ImportModal: React.FC<{
   onClose: () => void;
   onRunImport: (req: ImportRequest) => void;
 }> = ({ onClose, onRunImport }) => {
-  const [sourceDrive, setSourceDrive] = useState("F:\\DCIM");
-  const [targetRootPath, setTargetRootPath] = useState("D:\\Photos");
+  const [sourceDrive, setSourceDrive] = useState("");
+  const [targetRootPath, setTargetRootPath] = useState("");
   const [folderStructure, setFolderStructure] = useState<"YYYY/MM/DD" | "album/YYYYMMDD" | "album/YYYY/MM/DD">(
     "album/YYYY/MM/DD"
   );
-  const [albumName, setAlbumName] = useState("WinterTrip");
+  const [albumName, setAlbumName] = useState("");
   const [skipDuplicates, setSkipDuplicates] = useState(true);
-  const [assignFallbackGeo, setAssignFallbackGeo] = useState(true);
-  const [fallbackLat, setFallbackLat] = useState<number | undefined>(43.0618);
-  const [fallbackLon, setFallbackLon] = useState<number | undefined>(141.3545);
-  const [fallbackPlaceName, setFallbackPlaceName] = useState<string>("Sapporo, Hokkaido, Japan");
+  const [assignFallbackGeo, setAssignFallbackGeo] = useState(false);
+  const [fallbackLat, setFallbackLat] = useState<number | undefined>(undefined);
+  const [fallbackLon, setFallbackLon] = useState<number | undefined>(undefined);
+  const [fallbackPlaceName, setFallbackPlaceName] = useState<string>("");
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -58,7 +55,7 @@ export const ImportModal: React.FC<{
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <HardDriveDownload className="w-4 h-4 text-blue-400" />
-            Import from Camera / SD Card / External Media (F1 + OpenStreetMap Geotagging)
+            Import Photos &amp; Videos
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
@@ -73,6 +70,7 @@ export const ImportModal: React.FC<{
                 <input
                   value={sourceDrive}
                   onChange={(e) => setSourceDrive(e.target.value)}
+                  placeholder="Select camera, SD card, or folder..."
                   className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
                 />
                 <button
@@ -89,17 +87,18 @@ export const ImportModal: React.FC<{
             </div>
 
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)] font-medium">Target Library Root</label>
+              <label className="text-[var(--text-secondary)] font-medium">Destination Folder</label>
               <div className="flex gap-1.5">
                 <input
                   value={targetRootPath}
                   onChange={(e) => setTargetRootPath(e.target.value)}
+                  placeholder="Select destination library folder..."
                   className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
                 />
                 <button
                   type="button"
                   onClick={async () => {
-                    const p = await pickNativeFolder("Select Target Library Root Folder");
+                    const p = await pickNativeFolder("Select Destination Library Folder");
                     if (p) setTargetRootPath(p);
                   }}
                   className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
@@ -112,7 +111,7 @@ export const ImportModal: React.FC<{
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)] font-medium">Folder Structure (Lazy RAW/JPEG/Video)</label>
+              <label className="text-[var(--text-secondary)] font-medium">Folder Organization</label>
               <select
                 value={folderStructure}
                 onChange={(e) => setFolderStructure(e.target.value as typeof folderStructure)}
@@ -129,6 +128,7 @@ export const ImportModal: React.FC<{
                 value={albumName}
                 onChange={(e) => setAlbumName(e.target.value)}
                 disabled={folderStructure === "YYYY/MM/DD"}
+                placeholder="e.g. SummerTrip"
                 className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-50"
               />
             </div>
@@ -141,15 +141,15 @@ export const ImportModal: React.FC<{
               onChange={(e) => setSkipDuplicates(e.target.checked)}
               className="accent-blue-500"
             />
-            <span>Skip exact SHA-256 duplicates already in library (F9)</span>
+            <span>Skip duplicates already in library</span>
           </label>
 
-          {/* Optional OpenStreetMap Location Picker when GPS Geodata is Missing */}
+          {/* Optional Default Location when GPS is Missing */}
           <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)]/60 border border-[var(--border-subtle)] space-y-2.5">
             <label className="flex items-center justify-between cursor-pointer">
               <span className="font-semibold flex items-center gap-1.5">
                 <MapPin className="w-4 h-4 text-blue-400" />
-                Assign Location via OpenStreetMap if GPS Geodata Is Missing
+                Set Default Location for Photos Without GPS
               </span>
               <input
                 type="checkbox"
@@ -159,8 +159,8 @@ export const ImportModal: React.FC<{
               />
             </label>
             <p className="text-[11px] text-[var(--text-secondary)]">
-              Photos that already contain EXIF GPS coordinates keep their exact camera GPS. Photos without geodata
-              receive this OpenStreetMap pin non-destructively in the catalog.
+              Photos that already have a location keep their original GPS coordinates. Photos without one will use
+              this location.
             </p>
             {assignFallbackGeo && (
               <OsmLocationPicker
@@ -182,12 +182,13 @@ export const ImportModal: React.FC<{
             Cancel
           </button>
           <button
+            disabled={!sourceDrive.trim() || !targetRootPath.trim()}
             onClick={() =>
               onRunImport({
-                sourceDrive,
-                targetRootPath,
+                sourceDrive: sourceDrive.trim(),
+                targetRootPath: targetRootPath.trim(),
                 folderStructure,
-                albumName,
+                albumName: albumName.trim() || undefined,
                 mediaTypes: ["raw", "jpeg", "video"],
                 skipDuplicates,
                 fallbackLat: assignFallbackGeo ? fallbackLat : undefined,
@@ -195,9 +196,9 @@ export const ImportModal: React.FC<{
                 fallbackPlaceName: assignFallbackGeo ? fallbackPlaceName : undefined,
               })
             }
-            className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+            className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
           >
-            Start Recursive Import
+            Start Import
           </button>
         </div>
       </div>
@@ -414,7 +415,7 @@ export const ExportResizeModal: React.FC<{
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                Export Presets (F7)
+                Export Presets
               </span>
               <button
                 type="button"
@@ -441,7 +442,7 @@ export const ExportResizeModal: React.FC<{
           {/* Destination Folder & Optional On-the-Fly Subfolder */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <div className="md:col-span-2 space-y-1">
-              <label className="text-[var(--text-secondary)] font-medium">Destination Folder (Non-Destructive)</label>
+              <label className="text-[var(--text-secondary)] font-medium">Destination Folder</label>
               <div className="flex gap-1.5">
                 <input
                   value={destinationDir}
@@ -487,16 +488,16 @@ export const ExportResizeModal: React.FC<{
                 </select>
               </div>
               <div className="space-y-1">
-                <label className="text-[var(--text-secondary)] font-medium">Resampling Algorithm</label>
+                <label className="text-[var(--text-secondary)] font-medium">Resize Filter</label>
                 <select
                   value={resamplingMethod}
                   onChange={(e) => setResamplingMethod(e.target.value as typeof resamplingMethod)}
                   className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
                 >
-                  <option value="lanczos3">Lanczos-3 (Default · Highest Fidelity)</option>
-                  <option value="catmull_rom">Catmull-Rom / Bicubic</option>
-                  <option value="mitchell">Mitchell-Netravali (Smooth)</option>
-                  <option value="area">Area Averaging (Box)</option>
+                  <option value="lanczos3">Lanczos-3 (Sharpest · Default)</option>
+                  <option value="catmull_rom">Bicubic</option>
+                  <option value="mitchell">Smooth</option>
+                  <option value="area">Fast (Box)</option>
                 </select>
               </div>
             </div>
@@ -733,7 +734,7 @@ export const ExportResizeModal: React.FC<{
                 onChange={(e) => setPreserveExif(e.target.checked)}
                 className="accent-blue-500"
               />
-              <span>Preserve EXIF, IPTC, XMP & ICC profile</span>
+              <span>Keep photo metadata &amp; color profile (EXIF / ICC)</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -752,7 +753,7 @@ export const ExportResizeModal: React.FC<{
                 onChange={(e) => setSuppressDuplicateAlerts(e.target.checked)}
                 className="accent-blue-500"
               />
-              <span>Suppress F9 duplicate alerts when exporting into a watched library folder</span>
+              <span>Don&apos;t flag exported copies as duplicates</span>
             </label>
           </div>
         </div>
@@ -833,21 +834,20 @@ export const DeleteApprovalModal: React.FC<{
       <div className="w-full max-w-md rounded-2xl bg-[var(--bg-panel)] border border-rose-500/40 shadow-2xl overflow-hidden">
         <div className="px-5 py-3.5 bg-rose-500/10 border-b border-rose-500/20 flex items-center gap-2.5 text-rose-300 font-semibold text-sm">
           <ShieldAlert className="w-5 h-5 shrink-0" />
-          {isPermanentPurge ? "Approve Permanent Trash Purge" : "User Approval Required Before Deletion"}
+          {isPermanentPurge ? "Empty Trash Permanently?" : "Move to Trash?"}
         </div>
 
         <div className="p-5 space-y-4 text-xs">
           <p className="text-[var(--text-primary)] leading-relaxed">
             {isPermanentPurge ? (
               <>
-                You are about to <strong>permanently delete {assets.length} file(s)</strong> (
-                <strong>{formatBytes(totalBytes)}</strong>) from In-App Trash. This cannot be undone.
+                Permanently delete <strong>{assets.length} item(s)</strong> (
+                <strong>{formatBytes(totalBytes)}</strong>)? This cannot be undone.
               </>
             ) : (
               <>
-                Confirm moving <strong>{assets.length} file(s)</strong> (<strong>{formatBytes(totalBytes)}</strong>) to{" "}
-                <strong>In-App Trash / OS Recycle Bin</strong>? Files on local, USB, and NAS drives remain recoverable
-                from the Trash view until permanently emptied.
+                Move <strong>{assets.length} item(s)</strong> (<strong>{formatBytes(totalBytes)}</strong>) to{" "}
+                <strong>Trash</strong>? You can restore them anytime from the Trash view.
               </>
             )}
           </p>
@@ -878,7 +878,7 @@ export const DeleteApprovalModal: React.FC<{
             onClick={onApprove}
             className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
           >
-            {isPermanentPurge ? "Approve Permanent Delete" : `Approve Move to Trash (${assets.length})`}
+            {isPermanentPurge ? "Delete Permanently" : `Move to Trash (${assets.length})`}
           </button>
         </div>
       </div>
@@ -921,9 +921,8 @@ export const RemoveFolderModal: React.FC<{
           </div>
 
           <div className="px-3 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 leading-relaxed">
-            <strong>Your original files on disk will NOT be deleted.</strong> This only removes the folder from
-            PicassoPhoto&apos;s index, stops live folder watching, and clears its cached thumbnails. You can add it back
-            anytime.
+            <strong>Your original files on disk will NOT be deleted.</strong> This only removes the folder from your
+            Picasso Photo Manager library. You can add it back anytime.
           </div>
         </div>
 
@@ -948,6 +947,233 @@ export const RemoveFolderModal: React.FC<{
   );
 };
 
+/* ================= FIRST-RUN ONBOARDING MODAL (LIBRARY FOLDER + INDEX LOCATION + DIRECT OPEN) ================= */
+export const FirstRunOnboardingModal: React.FC<{
+  storageConfig: StorageConfigInfo | null;
+  onComplete: (opts: {
+    customDataDir: string | null;
+    folderToAdd: string | null;
+    fileToOpen: string | null;
+  }) => Promise<void>;
+}> = ({ storageConfig, onComplete }) => {
+  const defaultDir = storageConfig?.activeDataDir || storageConfig?.defaultDataDir || "";
+  const [dataDir, setDataDir] = useState(defaultDir);
+  const [chosenFolder, setChosenFolder] = useState<string | null>(null);
+  const [chosenFile, setChosenFile] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (defaultDir && !dataDir) {
+      setDataDir(defaultDir);
+    }
+  }, [defaultDir, dataDir]);
+
+  const dataDirChanged =
+    dataDir.trim().length > 0 && defaultDir.length > 0 && dataDir.trim() !== defaultDir;
+
+  const submit = async (override?: { folder?: string | null; file?: string | null }) => {
+    if (isSubmitting) return;
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      await onComplete({
+        customDataDir: dataDirChanged ? dataDir.trim() : null,
+        folderToAdd: override && "folder" in override ? (override.folder ?? null) : chosenFolder,
+        fileToOpen: override && "file" in override ? (override.file ?? null) : chosenFile,
+      });
+    } catch (e) {
+      setError(String(e));
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="w-full max-w-xl rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        {/* Header */}
+        <div className="px-6 py-4 bg-gradient-to-r from-blue-600/15 via-indigo-600/10 to-transparent border-b border-[var(--border-subtle)] flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center font-bold text-white text-base shadow shrink-0">
+            P
+          </div>
+          <div>
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">Welcome to Picasso Photo Manager</h2>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              Choose where to store your library data, then add a photo folder or open a photo.
+            </p>
+          </div>
+        </div>
+
+        <div className="p-6 overflow-y-auto space-y-5 text-xs">
+          {/* Step 1: Index & Settings Location */}
+          <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold flex items-center gap-1.5 text-[var(--text-primary)]">
+                <Database className="w-4 h-4 text-blue-400" />
+                1. Library Index &amp; Settings Folder
+              </div>
+              {dataDirChanged && (
+                <span className="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 text-[10px] font-medium">
+                  Custom Location
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+              Your library index, cached thumbnails, and settings will be stored here. For large libraries, a fast SSD
+              is recommended.
+            </p>
+            <div className="flex gap-1.5">
+              <input
+                value={dataDir}
+                onChange={(e) => {
+                  setDataDir(e.target.value);
+                  setError(null);
+                }}
+                disabled={isSubmitting}
+                placeholder="Choose folder for index & settings..."
+                className="flex-1 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 disabled:opacity-50"
+              />
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={async () => {
+                  const picked = await pickNativeFolder("Choose Folder to Save Library Index & Settings");
+                  if (picked) {
+                    setDataDir(picked);
+                    setError(null);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium shrink-0 disabled:opacity-50"
+              >
+                Browse...
+              </button>
+            </div>
+          </div>
+
+          {/* Step 2: Add Folder to Library OR Open a JPEG / RAW Photo Directly */}
+          <div className="space-y-2.5">
+            <div className="font-semibold text-[var(--text-primary)]">
+              2. Add a Photo Folder or Open a Photo Directly
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Option A: Add Library Folder */}
+              <div
+                className={`p-3.5 rounded-xl border transition space-y-2.5 ${
+                  chosenFolder
+                    ? "bg-blue-600/10 border-blue-500/60"
+                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                  <FolderPlus className="w-4 h-4 text-blue-400 shrink-0" />
+                  Add Folder to Library
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                  Index all photos, RAW files &amp; videos inside a folder and keep it synced automatically.
+                </p>
+                {chosenFolder && (
+                  <div className="px-2 py-1.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-mono text-[10px] text-blue-300 break-all">
+                    {chosenFolder}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={async () => {
+                    const picked = await pickNativeFolder("Add Photo Library Folder");
+                    if (picked) {
+                      setChosenFolder(picked);
+                      setChosenFile(null);
+                      setError(null);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold"
+                >
+                  {chosenFolder ? "Change Folder..." : "Choose Photo Folder..."}
+                </button>
+              </div>
+
+              {/* Option B: Open JPEG / RAW Directly */}
+              <div
+                className={`p-3.5 rounded-xl border transition space-y-2.5 ${
+                  chosenFile
+                    ? "bg-emerald-600/10 border-emerald-500/60"
+                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                  <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                  Open a JPEG / RAW File
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                  Open an image right away — its parent folder is automatically added to your library if not already indexed.
+                </p>
+                {chosenFile && (
+                  <div className="px-2 py-1.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-mono text-[10px] text-emerald-300 break-all">
+                    {chosenFile}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={async () => {
+                    const picked = await pickNativeMediaFile("Open JPEG or RAW Photo");
+                    if (picked) {
+                      setChosenFile(picked);
+                      setChosenFolder(null);
+                      setError(null);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-semibold disabled:opacity-50"
+                >
+                  {chosenFile ? "Change Photo..." : "Open JPEG / RAW..."}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {error && (
+            <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px]">
+              {error}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={() => submit({ folder: null, file: null })}
+            className="px-3 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium disabled:opacity-40"
+          >
+            Skip for Now
+          </button>
+          <button
+            type="button"
+            disabled={isSubmitting || (!chosenFolder && !chosenFile && !dataDirChanged)}
+            onClick={() => submit()}
+            className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
+          >
+            {isSubmitting
+              ? dataDirChanged
+                ? "Saving Location & Restarting..."
+                : "Starting..."
+              : dataDirChanged
+              ? "Save Location & Continue"
+              : chosenFile
+              ? "Open Photo"
+              : chosenFolder
+              ? "Add Folder & Start Indexing"
+              : "Continue"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 /* ================= F19: SIDE-BY-SIDE COMPARE MODAL ================= */
 export const CompareModal: React.FC<{
   assets: Asset[];
@@ -961,7 +1187,7 @@ export const CompareModal: React.FC<{
       <div className="h-12 px-4 border-b border-zinc-800 flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Columns2 className="w-4 h-4 text-blue-400" />
-          Side-by-Side Comparison ({assets.length} photos · Synchronized Zoom)
+          Compare Photos ({assets.length})
         </div>
         <div className="flex items-center gap-3 text-xs">
           <span>Zoom: {Math.round(zoom * 100)}%</span>
@@ -999,7 +1225,13 @@ export const CompareModal: React.FC<{
               <div className="truncate">
                 <span className="font-semibold">{a.fileName}</span>
                 <span className="text-zinc-400 ml-2">
-                  {a.qualityTier.toUpperCase()} · {a.exif?.shutterSpeed || ""} · ISO {a.exif?.iso || "—"}
+                  {[
+                    a.qualityTier !== "unrated" ? a.qualityTier.toUpperCase() : null,
+                    a.exif?.shutterSpeed || null,
+                    a.exif?.iso ? `ISO ${a.exif.iso}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1030,32 +1262,30 @@ export const CompareModal: React.FC<{
   );
 };
 
-/* ================= SETTINGS & TOOLS MODAL (F10, F11, F12, F22, Storage Location) ================= */
+/* ================= SETTINGS & TOOLS MODAL ================= */
 export const SettingsToolsModal: React.FC<{
   scrollWheelMode: ScrollWheelMode;
-  externalPrograms: ExternalProgram[];
-  backupTargets: BackupTarget[];
-  aiProviders: AIProviderConfig[];
   selectedAssetIds: string[];
   storageConfig: StorageConfigInfo | null;
+  cacheLimitGb: number;
+  onUpdateCacheLimit: (gb: number) => void;
+  onBackupCatalog: () => void;
   onUpdateDataDir: (newDir: string | null, migrateExisting: boolean) => Promise<SetDataDirResult | null>;
   onRestartApp: () => void;
   onChangeScrollMode: (m: ScrollWheelMode) => void;
   onShiftSelectedDates: (offsetHours: number) => void;
-  onRunBackup: (target: BackupTarget) => void;
   onClose: () => void;
 }> = ({
   scrollWheelMode,
-  externalPrograms,
-  backupTargets,
-  aiProviders,
   selectedAssetIds,
   storageConfig,
+  cacheLimitGb,
+  onUpdateCacheLimit,
+  onBackupCatalog,
   onUpdateDataDir,
   onRestartApp,
   onChangeScrollMode,
   onShiftSelectedDates,
-  onRunBackup,
   onClose,
 }) => {
   const [shiftHours, setShiftHours] = useState(0);
@@ -1110,7 +1340,7 @@ export const SettingsToolsModal: React.FC<{
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <Settings className="w-4 h-4 text-blue-400" />
-            Picasso Photo Manager — Settings, Storage Folder, External Editors & Backup
+            Settings
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
@@ -1124,36 +1354,22 @@ export const SettingsToolsModal: React.FC<{
               <div>
                 <div className="font-semibold flex items-center gap-1.5">
                   <Database className="w-3.5 h-3.5 text-blue-400" />
-                  Index &amp; Settings Storage Folder
-                  {storageConfig && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                        storageConfig.isPortable
-                          ? "bg-purple-500/20 text-purple-300"
-                          : storageConfig.isCustom
-                          ? "bg-blue-500/20 text-blue-300"
-                          : "bg-zinc-500/20 text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {storageConfig.isPortable
-                        ? "Portable Mode"
-                        : storageConfig.isCustom
-                        ? "Custom Folder"
-                        : "Default"}
+                  Library Data Folder
+                  {storageConfig?.isCustom && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-500/20 text-blue-300">
+                      Custom
                     </span>
                   )}
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                  Stores your catalog index (<span className="font-mono">picasso_catalog.db</span>), thumbnail store (
-                  <span className="font-mono">thumbnails.db</span>), <span className="font-mono">settings.json</span>,
-                  preview cache, and in-app trash.
+                  Stores your library index, cached thumbnails, settings, preview cache, and Trash.
                 </div>
               </div>
               {storageConfig && (
                 <button
                   type="button"
                   onClick={() => desktopApi.openFolderInExplorer(storageConfig.activeDataDir)}
-                  title="Open Active Index & Settings Folder in Explorer"
+                  title="Open Folder in Explorer"
                   className="px-2.5 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] flex items-center gap-1 shrink-0"
                 >
                   <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Open Folder
@@ -1164,7 +1380,7 @@ export const SettingsToolsModal: React.FC<{
             {storageConfig && (
               <div className="flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
                 <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
-                  Index DB: {formatBytes(storageConfig.catalogBytes)}
+                  Library Index: {formatBytes(storageConfig.catalogBytes)}
                 </span>
                 <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
                   Thumbnails: {formatBytes(storageConfig.thumbsBytes)}
@@ -1183,7 +1399,7 @@ export const SettingsToolsModal: React.FC<{
                     setTargetDataDir(e.target.value);
                     setDirError(null);
                   }}
-                  placeholder="e.g. D:\\PicassoPhotoData"
+                  placeholder="Choose folder..."
                   disabled={isApplyingDir}
                   className="flex-1 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 disabled:opacity-50"
                 />
@@ -1191,7 +1407,7 @@ export const SettingsToolsModal: React.FC<{
                   type="button"
                   disabled={isApplyingDir}
                   onClick={async () => {
-                    const picked = await pickNativeFolder("Choose Folder for Index & Settings Files");
+                    const picked = await pickNativeFolder("Choose Library Data Folder");
                     if (picked) {
                       setTargetDataDir(picked);
                       setDirError(null);
@@ -1212,7 +1428,7 @@ export const SettingsToolsModal: React.FC<{
                     onChange={(e) => setMigrateExisting(e.target.checked)}
                     className="accent-blue-500"
                   />
-                  <span>Copy existing index, thumbnails, cache &amp; settings to the new folder</span>
+                  <span>Copy existing library data to the new folder</span>
                 </label>
 
                 <div className="flex items-center gap-1.5 ml-auto">
@@ -1232,7 +1448,7 @@ export const SettingsToolsModal: React.FC<{
                     onClick={handleSaveDataDir}
                     className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold text-[11px]"
                   >
-                    {isApplyingDir ? "Migrating..." : "Save Location"}
+                    {isApplyingDir ? "Moving..." : "Save Location"}
                   </button>
                 </div>
               </div>
@@ -1263,12 +1479,51 @@ export const SettingsToolsModal: React.FC<{
             )}
           </div>
 
+          {/* Cache Size Limit & Library Backup */}
+          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold">Cache Size Limit</div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Automatically clears older cached thumbnails and previews when the limit is reached.
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <input
+                  type="range"
+                  min={2}
+                  max={50}
+                  value={cacheLimitGb}
+                  onChange={(e) => onUpdateCacheLimit(Number(e.target.value))}
+                  className="w-32 accent-blue-500"
+                />
+                <span className="text-xs font-mono w-12 text-right">{cacheLimitGb} GB</span>
+              </div>
+            </div>
+
+            <div className="pt-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold">Backup Library</div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Save a backup copy of your library index, ratings, edits, and locations.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onBackupCatalog}
+                className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5 shrink-0"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-blue-400" /> Backup Library
+              </button>
+            </div>
+          </div>
+
           {/* Viewer Navigation */}
-          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] flex items-center justify-between">
+          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] flex items-center justify-between gap-3">
             <div>
-              <div className="font-semibold">Full-Screen Mouse Scroll Wheel Behavior (F6)</div>
+              <div className="font-semibold">Full-Screen Scroll Wheel</div>
               <div className="text-[11px] text-[var(--text-secondary)]">
-                Trackpad inertia is automatically debounced; scroll pans when zoomed &gt;100%.
+                Choose whether scrolling switches photos or zooms in full-screen view.
               </div>
             </div>
             <select
@@ -1281,79 +1536,10 @@ export const SettingsToolsModal: React.FC<{
             </select>
           </div>
 
-          {/* F10: External Editors */}
-          <div className="space-y-2">
-            <h3 className="font-semibold uppercase tracking-wider text-[10px] text-[var(--text-secondary)] flex items-center gap-1.5">
-              <ExternalLink className="w-3.5 h-3.5" /> FastStone-Style External Programs (F10)
-            </h3>
-            <div className="space-y-1.5">
-              {externalPrograms.map((p) => (
-                <div
-                  key={p.id}
-                  className="p-2.5 rounded-lg bg-[var(--bg-elevated)] flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-semibold">{p.name}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] truncate">{p.executablePath}</div>
-                  </div>
-                  <span className="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono text-[11px]">
-                    {p.shortcutKey || "—"}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* F11: Verified Selective Backup */}
-          <div className="space-y-2">
-            <h3 className="font-semibold uppercase tracking-wider text-[10px] text-[var(--text-secondary)] flex items-center gap-1.5">
-              <CloudUpload className="w-3.5 h-3.5" /> Verified Selective Backup Targets (F11)
-            </h3>
-            <div className="space-y-1.5">
-              {backupTargets.map((t) => (
-                <div
-                  key={t.id}
-                  className="p-2.5 rounded-lg bg-[var(--bg-elevated)] flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-semibold">{t.name}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] truncate">
-                      {t.destinationUri} · {t.encryptionEnabled ? "Zero-Knowledge Encrypted" : "Checksum Verified"}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => onRunBackup(t)}
-                    className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium shrink-0"
-                  >
-                    Run Incremental Backup
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* F12: BYOK AI Providers */}
-          <div className="space-y-2">
-            <h3 className="font-semibold uppercase tracking-wider text-[10px] text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-purple-400" /> Optional BYOK AI Providers (OS Credential Manager)
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-              {aiProviders.map((p) => (
-                <div key={p.id} className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-                  <div className="font-semibold">{p.displayName}</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">{p.modelName}</div>
-                  <div className="mt-1.5 text-[10px] text-amber-300">
-                    {p.hasKey ? "Key stored in Windows Credential Manager" : "Opt-in: No API key configured"}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* F22: Non-Destructive EXIF Date/Timezone Shifting */}
+          {/* Date/Timezone Shifting */}
           <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] space-y-2">
             <div className="font-semibold flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5 text-blue-400" /> Non-Destructive Date / Timezone Shift (F22)
+              <Clock className="w-3.5 h-3.5 text-blue-400" /> Shift Photo Dates / Timezone
             </div>
             <div className="flex items-center gap-2">
               <input
@@ -1419,7 +1605,7 @@ export const BatchLocationModal: React.FC<{
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <MapPin className="w-4 h-4 text-blue-400" />
-            Assign Geolocation ({assets.length.toLocaleString()} photo{assets.length === 1 ? "" : "s"} selected)
+            Assign Location ({assets.length.toLocaleString()} photo{assets.length === 1 ? "" : "s"} selected)
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
@@ -1514,7 +1700,7 @@ export const BatchLocationModal: React.FC<{
             </label>
           )}
           <p className="text-[11px] text-[var(--text-muted)]">
-            Saved non-destructively in your local catalog database—original image files are never modified, and photos appear immediately on the OpenStreetMap Map View.
+            Original image files are never modified, and photos appear on the Map right away.
           </p>
         </div>
 

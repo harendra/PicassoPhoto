@@ -1677,111 +1677,16 @@ impl Database {
         bind_vals.push(rusqlite::types::Value::Integer(offset));
 
         let sql = format!(
-            "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
-                    bg.asset_count AS burst_count,
-                    a.derived_from_asset_id, a.file_path, a.file_name, a.mime_type, a.media_type,
-                    a.is_embedded_jpeg_fallback, a.duration_ms, a.file_size_bytes, a.sha256_hash,
-                    a.perceptual_hash, a.quality_tier, a.quality_source, a.width, a.height, a.orientation,
-                    a.captured_at, a.file_created_at, a.file_modified_at,
-                    COALESCE(a.effective_date_override, a.effective_date) AS eff_date,
-                    a.effective_date_override, a.effective_date_source,
-                    a.location_lat, a.location_lon, a.location_source, a.location_place_name,
-                    a.is_favorite, a.rating, a.flag, a.color_label,
-                    a.is_trashed, a.trashed_from_path, a.trashed_at,
-                    e.camera_make, e.camera_model, e.lens_model, e.focal_length_mm,
-                    e.aperture_f, e.shutter_speed, e.iso, e.gps_lat, e.gps_lon, e.color_space, e.icc_profile_name,
-                    ed.edit_json,
-                    ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason
-             FROM assets a
-             LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
-             LEFT JOIN asset_exif e ON e.asset_id = a.id
-             LEFT JOIN asset_edits ed ON ed.asset_id = a.id
-             LEFT JOIN asset_ai_analysis ai ON ai.asset_id = a.id
-             WHERE {}
+            "{} WHERE {}
              ORDER BY substr(eff_date, 1, 10) {group_dir}, eff_date {day_dir}
              LIMIT ? OFFSET ?",
+            ASSET_SELECT_SQL,
             where_clauses.join(" AND ")
         );
 
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
-                let edit_json: Option<String> = r.get(49)?;
-                let edit = edit_json.and_then(|s| serde_json::from_str::<AssetEdit>(&s).ok());
-                let kw_json: Option<String> = r.get(52)?;
-                let ai_keywords = kw_json
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                    .unwrap_or_default();
-
-                let cam_model: Option<String> = r.get(39)?;
-                let exif = if cam_model.is_some() || r.get::<_, Option<String>>(40)?.is_some() {
-                    Some(AssetExif {
-                        camera_make: r.get(38)?,
-                        camera_model: cam_model,
-                        lens_model: r.get(40)?,
-                        focal_length_mm: r.get(41)?,
-                        aperture_f: r.get(42)?,
-                        shutter_speed: r.get(43)?,
-                        iso: r.get(44)?,
-                        gps_lat: r.get(45)?,
-                        gps_lon: r.get(46)?,
-                        color_space: r.get(47)?,
-                        icc_profile_name: r.get(48)?,
-                    })
-                } else {
-                    None
-                };
-
-                Ok(Asset {
-                    id: r.get(0)?,
-                    folder_id: r.get(1)?,
-                    stack_id: r.get(2)?,
-                    paired_raw_path: r.get(3)?,
-                    burst_group_id: r.get(4)?,
-                    burst_count: r.get(5)?,
-                    derived_from_asset_id: r.get(6)?,
-                    file_path: r.get(7)?,
-                    file_name: r.get(8)?,
-                    mime_type: r.get(9)?,
-                    media_type: r.get(10)?,
-                    is_embedded_jpeg_fallback: r.get::<_, i32>(11)? != 0,
-                    duration_ms: r.get(12)?,
-                    file_size_bytes: r.get(13)?,
-                    sha256_hash: r.get(14)?,
-                    perceptual_hash: r.get(15)?,
-                    quality_tier: r.get(16)?,
-                    quality_source: r.get(17)?,
-                    width: r.get(18)?,
-                    height: r.get(19)?,
-                    orientation: r.get(20)?,
-                    captured_at: r.get(21)?,
-                    file_created_at: r.get(22)?,
-                    file_modified_at: r.get(23)?,
-                    effective_date: r.get(24)?,
-                    effective_date_override: r.get(25)?,
-                    effective_date_source: r.get(26)?,
-                    location_lat: r.get(27)?,
-                    location_lon: r.get(28)?,
-                    location_source: r.get(29)?,
-                    location_place_name: r.get(30)?,
-                    is_favorite: r.get::<_, i32>(31)? != 0,
-                    rating: r.get(32)?,
-                    flag: r.get(33)?,
-                    color_label: r.get(34)?,
-                    is_trashed: r.get::<_, i32>(35)? != 0,
-                    trashed_from_path: r.get(36)?,
-                    trashed_at: r.get(37)?,
-                    duplicate_count: 0,
-                    backup_status: None,
-                    exif,
-                    edit,
-                    ai_subject: r.get(50)?,
-                    ai_caption: r.get(51)?,
-                    ai_keywords,
-                    ai_focus_reason: r.get(53)?,
-                    people_names: vec![],
-                })
-            })
+            .query_map(rusqlite::params_from_iter(bind_vals.iter()), row_to_asset)
             .map_err(|e| e.to_string())?;
 
         let mut results: Vec<Asset> = rows.filter_map(|r| r.ok()).collect();
@@ -1849,6 +1754,70 @@ impl Database {
         }
 
         Ok(results)
+    }
+
+    /// Find an already-indexed asset ID by exact or normalized path (Windows case/slash safe).
+    pub fn find_asset_id_by_path(&self, file_path: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Some(exact_id) = conn
+            .query_row(
+                "SELECT id FROM assets WHERE file_path = ?1 LIMIT 1",
+                params![file_path],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(exact_id));
+        }
+
+        let target_key = normalize_path_key(file_path);
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if file_name.is_empty() {
+            return Ok(None);
+        }
+
+        let mut stmt = conn
+            .prepare("SELECT id, file_path FROM assets WHERE lower(file_name) = lower(?1)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![file_name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            if normalize_path_key(&row.1) == target_key {
+                return Ok(Some(row.0));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fetch a single hydrated Asset by ID.
+    pub fn get_asset_by_id(&self, asset_id: &str) -> Result<Option<Asset>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!("{} WHERE a.id = ?1 LIMIT 1", ASSET_SELECT_SQL);
+        conn.query_row(&sql, params![asset_id], row_to_asset)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Find an existing LibraryFolder that already covers `target_dir` (exact match or recursive ancestor).
+    pub fn find_covering_folder(&self, target_dir: &str) -> Result<Option<LibraryFolder>, String> {
+        let folders = self.list_folders()?;
+        let target_key = normalize_path_key(target_dir);
+        if let Some(exact) = folders
+            .iter()
+            .find(|f| normalize_path_key(&f.root_path) == target_key)
+        {
+            return Ok(Some(exact.clone()));
+        }
+        Ok(folders
+            .into_iter()
+            .find(|f| f.is_recursive && is_strict_descendant_path(target_dir, &f.root_path)))
     }
 
     pub fn get_cache_size_bytes(&self) -> i64 {
@@ -1991,6 +1960,105 @@ impl Database {
 
         Ok(copied)
     }
+}
+
+const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
+        bg.asset_count AS burst_count,
+        a.derived_from_asset_id, a.file_path, a.file_name, a.mime_type, a.media_type,
+        a.is_embedded_jpeg_fallback, a.duration_ms, a.file_size_bytes, a.sha256_hash,
+        a.perceptual_hash, a.quality_tier, a.quality_source, a.width, a.height, a.orientation,
+        a.captured_at, a.file_created_at, a.file_modified_at,
+        COALESCE(a.effective_date_override, a.effective_date) AS eff_date,
+        a.effective_date_override, a.effective_date_source,
+        a.location_lat, a.location_lon, a.location_source, a.location_place_name,
+        a.is_favorite, a.rating, a.flag, a.color_label,
+        a.is_trashed, a.trashed_from_path, a.trashed_at,
+        e.camera_make, e.camera_model, e.lens_model, e.focal_length_mm,
+        e.aperture_f, e.shutter_speed, e.iso, e.gps_lat, e.gps_lon, e.color_space, e.icc_profile_name,
+        ed.edit_json,
+        ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason
+ FROM assets a
+ LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
+ LEFT JOIN asset_exif e ON e.asset_id = a.id
+ LEFT JOIN asset_edits ed ON ed.asset_id = a.id
+ LEFT JOIN asset_ai_analysis ai ON ai.asset_id = a.id";
+
+fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+    let edit_json: Option<String> = r.get(49)?;
+    let edit = edit_json.and_then(|s| serde_json::from_str::<AssetEdit>(&s).ok());
+    let kw_json: Option<String> = r.get(52)?;
+    let ai_keywords = kw_json
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+
+    let cam_model: Option<String> = r.get(39)?;
+    let exif = if cam_model.is_some() || r.get::<_, Option<String>>(40)?.is_some() {
+        Some(AssetExif {
+            camera_make: r.get(38)?,
+            camera_model: cam_model,
+            lens_model: r.get(40)?,
+            focal_length_mm: r.get(41)?,
+            aperture_f: r.get(42)?,
+            shutter_speed: r.get(43)?,
+            iso: r.get(44)?,
+            gps_lat: r.get(45)?,
+            gps_lon: r.get(46)?,
+            color_space: r.get(47)?,
+            icc_profile_name: r.get(48)?,
+        })
+    } else {
+        None
+    };
+
+    Ok(Asset {
+        id: r.get(0)?,
+        folder_id: r.get(1)?,
+        stack_id: r.get(2)?,
+        paired_raw_path: r.get(3)?,
+        burst_group_id: r.get(4)?,
+        burst_count: r.get(5)?,
+        derived_from_asset_id: r.get(6)?,
+        file_path: r.get(7)?,
+        file_name: r.get(8)?,
+        mime_type: r.get(9)?,
+        media_type: r.get(10)?,
+        is_embedded_jpeg_fallback: r.get::<_, i32>(11)? != 0,
+        duration_ms: r.get(12)?,
+        file_size_bytes: r.get(13)?,
+        sha256_hash: r.get(14)?,
+        perceptual_hash: r.get(15)?,
+        quality_tier: r.get(16)?,
+        quality_source: r.get(17)?,
+        width: r.get(18)?,
+        height: r.get(19)?,
+        orientation: r.get(20)?,
+        captured_at: r.get(21)?,
+        file_created_at: r.get(22)?,
+        file_modified_at: r.get(23)?,
+        effective_date: r.get(24)?,
+        effective_date_override: r.get(25)?,
+        effective_date_source: r.get(26)?,
+        location_lat: r.get(27)?,
+        location_lon: r.get(28)?,
+        location_source: r.get(29)?,
+        location_place_name: r.get(30)?,
+        is_favorite: r.get::<_, i32>(31)? != 0,
+        rating: r.get(32)?,
+        flag: r.get(33)?,
+        color_label: r.get(34)?,
+        is_trashed: r.get::<_, i32>(35)? != 0,
+        trashed_from_path: r.get(36)?,
+        trashed_at: r.get(37)?,
+        duplicate_count: 0,
+        backup_status: None,
+        exif,
+        edit,
+        ai_subject: r.get(50)?,
+        ai_caption: r.get(51)?,
+        ai_keywords,
+        ai_focus_reason: r.get(53)?,
+        people_names: vec![],
+    })
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {

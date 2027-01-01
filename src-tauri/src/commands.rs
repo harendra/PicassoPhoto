@@ -25,6 +25,7 @@ pub struct AppState {
     pub default_data_dir: PathBuf,
     pub is_portable: bool,
     pub pending_data_dir: Mutex<Option<String>>,
+    pub startup_open_file: Mutex<Option<String>>,
 }
 
 #[tauri::command]
@@ -1175,4 +1176,165 @@ pub fn app_restart(app: AppHandle) -> Result<(), String> {
         app.restart();
     });
     Ok(())
+}
+
+/// Consume any media file path passed via OS "Open With" / command-line argument on launch.
+#[tauri::command]
+pub fn app_take_startup_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let mut guard = state.startup_open_file.lock().map_err(|e| e.to_string())?;
+    Ok(guard.take())
+}
+
+/// Open a JPEG, RAW, image, or video file directly:
+/// - If already indexed, immediately returns the existing Asset & LibraryFolder (no duplicate index).
+/// - If its parent/ancestor folder is already in the library, indexes just this photo immediately.
+/// - If its parent folder is not in the library, registers the parent folder, indexes this photo
+///   immediately so it opens right away, and scans the rest of the folder in the background.
+#[tauri::command]
+pub fn assets_open_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<OpenMediaFileResult, String> {
+    let path = Path::new(&file_path);
+    if !path.exists() || !path.is_file() {
+        return Err(format!("File does not exist: {}", file_path));
+    }
+    let Some((media_type, mime_type)) = media::classify_media(path) else {
+        return Err(format!(
+            "Unsupported media file type: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&file_path)
+        ));
+    };
+
+    // Case 1: Already present in the library index -> reuse existing catalog entry immediately!
+    if let Some(existing_id) = state.db.find_asset_id_by_path(&file_path)? {
+        if let Some(asset) = state.db.get_asset_by_id(&existing_id)? {
+            let folder = state
+                .db
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == asset.folder_id)
+                .ok_or_else(|| "Library folder not found for indexed photo".to_string())?;
+            return Ok(OpenMediaFileResult {
+                asset,
+                folder,
+                added_folder_to_library: false,
+                added_photo_to_index: false,
+            });
+        }
+    }
+
+    let parent_dir = path
+        .parent()
+        .ok_or_else(|| "Cannot determine parent folder for file".to_string())?;
+    let parent_str = parent_dir.to_string_lossy().to_string();
+
+    // Case 2: Parent or recursive ancestor folder is already in the library -> index just this photo!
+    if let Some(existing_folder) = state.db.find_covering_folder(&parent_str)? {
+        let maybe_id = state
+            .db
+            .index_single_file(&existing_folder.id, path, media_type, mime_type, None)?;
+        let asset_id = match maybe_id {
+            Some(id) => id,
+            None => state
+                .db
+                .find_asset_id_by_path(&file_path)?
+                .ok_or_else(|| "Failed to locate indexed photo".to_string())?,
+        };
+        let asset = state
+            .db
+            .get_asset_by_id(&asset_id)?
+            .ok_or_else(|| "Failed to load indexed photo".to_string())?;
+        let folder = state
+            .db
+            .list_folders()?
+            .into_iter()
+            .find(|f| f.id == existing_folder.id)
+            .unwrap_or(existing_folder);
+        return Ok(OpenMediaFileResult {
+            asset,
+            folder,
+            added_folder_to_library: false,
+            added_photo_to_index: true,
+        });
+    }
+
+    // Case 3: Parent folder is NOT yet in the library -> auto-add it, index this photo immediately,
+    // and scan the remaining files in the parent folder in the background!
+    let reg = state
+        .db
+        .register_folder_dedup(&parent_str, true, true, false)?;
+    let folder = reg.folder;
+
+    for old_id in &reg.absorbed_folder_ids {
+        if let Ok(mut map) = state.scan_cancellations.lock() {
+            if let Some(flag) = map.remove(old_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        state.watcher.unwatch_folder(old_id);
+    }
+
+    let _ = state.watcher.watch_folder(
+        app.clone(),
+        Arc::clone(&state.db),
+        folder.id.clone(),
+        folder.root_path.clone(),
+        folder.is_recursive,
+    );
+
+    let maybe_id = state
+        .db
+        .index_single_file(&folder.id, path, media_type, mime_type, None)?;
+    let asset_id = match maybe_id {
+        Some(id) => id,
+        None => state
+            .db
+            .find_asset_id_by_path(&file_path)?
+            .ok_or_else(|| "Failed to locate newly indexed photo".to_string())?,
+    };
+    let asset = state
+        .db
+        .get_asset_by_id(&asset_id)?
+        .ok_or_else(|| "Failed to load newly indexed photo".to_string())?;
+
+    if !reg.reused_existing {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = state.scan_cancellations.lock() {
+            map.insert(folder.id.clone(), Arc::clone(&cancel_flag));
+        }
+        let db = Arc::clone(&state.db);
+        let fid = folder.id.clone();
+        let app_bg = app.clone();
+        let app_thumbs = app.clone();
+        std::thread::spawn(move || {
+            let _ = db.scan_folder_with_progress(
+                &fid,
+                cancel_flag,
+                |progress| {
+                    let _ = app_bg.emit("library://scan-progress", progress);
+                },
+                |asset_ids| {
+                    let _ = app_thumbs.emit("library://thumbs-updated", asset_ids);
+                },
+            );
+        });
+    }
+
+    let refreshed_folder = state
+        .db
+        .list_folders()?
+        .into_iter()
+        .find(|f| f.id == folder.id)
+        .unwrap_or(folder);
+
+    Ok(OpenMediaFileResult {
+        asset,
+        folder: refreshed_folder,
+        added_folder_to_library: !reg.reused_existing,
+        added_photo_to_index: true,
+    })
 }

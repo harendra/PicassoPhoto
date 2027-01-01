@@ -6,8 +6,6 @@ import {
   Camera,
   Sparkles,
   Copy,
-  Cloud,
-  HardDrive,
   Star,
   Heart,
   Users,
@@ -70,7 +68,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
         </span>
         <button
           onClick={onClose}
-          title="Close Metadata Panel (Stays closed during selection until reopened with I)"
+          title="Close Photo Info (I)"
           className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
         >
           <X className="w-4 h-4" />
@@ -81,7 +79,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-xs text-[var(--text-muted)] space-y-2">
           <ImageIcon className="w-8 h-8 opacity-40" />
           <div className="font-medium text-[var(--text-secondary)]">No photo selected</div>
-          <div>Click any photo in the grid to inspect its EXIF metadata, file path, and location.</div>
+          <div>Click any photo to view its details, file path, and location.</div>
         </div>
       ) : (
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
@@ -113,7 +111,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             </span>
             <button
               onClick={() => onReveal(asset.id)}
-              title="Open Containing Folder in OS File Manager (F15)"
+              title="Reveal in Explorer"
               className="shrink-0 px-2 py-1 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] flex items-center gap-1"
             >
               <FolderOpen className="w-3.5 h-3.5 text-blue-400" /> Reveal
@@ -159,9 +157,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
           </div>
 
           <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              Quality ({asset.qualitySource === "user" ? "User Override" : asset.qualitySource.toUpperCase()})
-            </span>
+            <span className="text-[11px] text-[var(--text-secondary)]">Quality</span>
             <div className="flex gap-1">
               {(["hi", "mid", "low"] as QualityTier[]).map((tier) => (
                 <button
@@ -184,13 +180,13 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
           </div>
         </div>
 
-        {/* Camera & Technical EXIF */}
+        {/* Camera & Details */}
         <div className="space-y-1.5">
           <div className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
-            <Camera className="w-3.5 h-3.5" /> Capture & EXIF
+            <Camera className="w-3.5 h-3.5" /> Camera &amp; Details
           </div>
           <div className="grid grid-cols-2 gap-y-1.5 text-[11px] bg-[var(--bg-elevated)] p-2.5 rounded-lg">
-            <span className="text-[var(--text-muted)]">Date ({asset.effectiveDateSource})</span>
+            <span className="text-[var(--text-muted)]">Date Taken</span>
             <span className="text-right">{new Date(asset.effectiveDate).toLocaleString()}</span>
             <span className="text-[var(--text-muted)]">Resolution</span>
             <span className="text-right">
@@ -210,28 +206,14 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
               {asset.exif?.apertureF ? `f/${asset.exif.apertureF} ` : ""}
               {asset.exif?.shutterSpeed || ""} {asset.exif?.iso ? `ISO ${asset.exif.iso}` : ""}
             </span>
-            <span className="text-[var(--text-muted)]">Backup Status</span>
-            <span className="text-right flex items-center justify-end gap-1">
-              {asset.backupStatus === "cloud" ? (
-                <>
-                  <Cloud className="w-3.5 h-3.5 text-emerald-400" /> Cloud Verified
-                </>
-              ) : asset.backupStatus === "disk" ? (
-                <>
-                  <HardDrive className="w-3.5 h-3.5 text-blue-400" /> Disk Backed Up
-                </>
-              ) : (
-                <span className="text-[var(--text-muted)]">Pending</span>
-              )}
-            </span>
           </div>
         </div>
 
-        {/* Location & OpenStreetMap Editor (F16) */}
+        {/* Location Editor */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
-              <MapPin className="w-3.5 h-3.5 text-blue-400" /> Location (OpenStreetMap)
+              <MapPin className="w-3.5 h-3.5 text-blue-400" /> Location
             </span>
             {selectedCount > 1 && onOpenBatchLocation ? (
               <button
@@ -254,13 +236,13 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] text-[11px]">
               {asset.locationLat != null && asset.locationLon != null ? (
                 <div>
-                  <div className="font-medium">{asset.locationPlaceName || "Geotagged Location"}</div>
+                  <div className="font-medium">{asset.locationPlaceName || "Pinned Location"}</div>
                   <div className="text-[var(--text-muted)] mt-0.5">
-                    {asset.locationLat.toFixed(4)}, {asset.locationLon.toFixed(4)} ({asset.locationSource || "exif"})
+                    {asset.locationLat.toFixed(4)}, {asset.locationLon.toFixed(4)}
                   </div>
                 </div>
               ) : (
-                <span className="text-[var(--text-muted)]">No GPS geodata present. Click "Assign Location" to pin on OpenStreetMap.</span>
+                <span className="text-[var(--text-muted)]">No location set. Click &quot;Assign Location&quot; to place it on the map.</span>
               )}
             </div>
           ) : (
@@ -299,7 +281,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
         {(asset.aiSubject || asset.aiKeywords.length > 0) && (
           <div className="space-y-1.5">
             <div className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
-              <Sparkles className="w-3.5 h-3.5 text-purple-400" /> AI Metadata (Saved Offline)
+              <Sparkles className="w-3.5 h-3.5 text-purple-400" /> Photo Tags
             </div>
             <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] space-y-1.5 text-[11px]">
               {asset.aiSubject && <div className="font-semibold">{asset.aiSubject}</div>}

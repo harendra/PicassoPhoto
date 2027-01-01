@@ -499,6 +499,19 @@ pub fn run() {
                 });
             });
 
+            // Detect any JPEG/RAW/media file passed via OS "Open With" or command-line argument
+            let startup_open_file = std::env::args().skip(1).find_map(|arg| {
+                if arg.starts_with('-') {
+                    return None;
+                }
+                let p = PathBuf::from(&arg);
+                if p.is_file() && media::classify_media(&p).is_some() {
+                    Some(p.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            });
+
             app.manage(AppState {
                 db,
                 watcher,
@@ -506,6 +519,7 @@ pub fn run() {
                 default_data_dir,
                 is_portable,
                 pending_data_dir: Mutex::new(configured_data_dir),
+                startup_open_file: Mutex::new(startup_open_file),
             });
             Ok(())
         })
@@ -516,6 +530,7 @@ pub fn run() {
             commands::folders_rescan,
             commands::folders_cancel_scan,
             commands::assets_query,
+            commands::assets_open_file,
             commands::imports_run,
             commands::assets_export_resize,
             commands::assets_batch_update,
@@ -537,6 +552,7 @@ pub fn run() {
             commands::settings_load_user_settings,
             commands::settings_save_user_settings,
             commands::app_restart,
+            commands::app_take_startup_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");

@@ -374,6 +374,18 @@ pub struct UserSettings {
     pub thumb_size: Option<u32>,
     pub cache_limit_gb: Option<f64>,
     pub group_bursts: Option<bool>,
+    pub onboarding_completed: Option<bool>,
+    pub pending_add_folder: Option<String>,
+    pub pending_open_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenMediaFileResult {
+    pub asset: Asset,
+    pub folder: LibraryFolder,
+    pub added_folder_to_library: bool,
+    pub added_photo_to_index: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,14 +1,16 @@
 import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Aperture,
   Calendar,
   CornerLeftUp,
+  FileImage,
   Film,
   Folder,
   FolderMinus,
   FolderOpen,
+  Image as ImageIcon,
   Map as MapIcon,
   MapPin,
-  Users,
   FolderHeart,
   BarChart3,
   Copy,
@@ -21,8 +23,6 @@ import {
   Layers,
   LayoutGrid,
   Rows3,
-  Heart,
-  Star,
   Play,
   SlidersHorizontal,
   FolderOutput,
@@ -49,23 +49,18 @@ import {
   ViewMode,
 } from "./types";
 import {
-  DEMO_AI_PROVIDERS,
   DEMO_ALBUMS,
   DEMO_ASSETS,
-  DEMO_BACKUP_TARGETS,
-  DEMO_EXTERNAL_PROGRAMS,
   DEMO_FOLDERS,
-  DEMO_PEOPLE,
 } from "./lib/demoData";
 import {
   desktopApi,
   ExportProgressEvent,
-  formatBytes,
-  formatDuration,
   getAssetMediaUrl,
   getAssetMediaUrlById,
   isTauriRuntime,
   pickNativeFolder,
+  pickNativeMediaFile,
   pickNativeSaveFile,
   ScanProgressEvent,
   subscribeExportProgress,
@@ -91,7 +86,6 @@ import {
 import { DuplicatesView } from "./components/DuplicatesView";
 import {
   AlbumsView,
-  PeopleView,
   StatsDashboard,
   TrashView,
 } from "./components/StatsAndSecondaryViews";
@@ -100,10 +94,26 @@ import {
   CompareModal,
   DeleteApprovalModal,
   ExportResizeModal,
+  FirstRunOnboardingModal,
   ImportModal,
   RemoveFolderModal,
   SettingsToolsModal,
 } from "./components/ActionModals";
+
+const PROCESSED_IMAGE_EXT_RE = /\.(jpe?g|png|gif)$/i;
+
+type MediaTypeFilter = "all" | "raw" | "processed" | "video";
+
+function matchesMediaFilter(asset: Asset, filter: MediaTypeFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "video") return asset.mediaType === "video";
+  if (filter === "raw") return asset.mediaType === "raw";
+  // "processed": JPEG, PNG, GIF files only
+  return (
+    asset.mediaType === "jpeg" ||
+    (asset.mediaType === "image" && PROCESSED_IMAGE_EXT_RE.test(asset.fileName))
+  );
+}
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>("neutral");
@@ -112,10 +122,20 @@ export default function App() {
   const [thumbSize, setThumbSize] = useState<number>(210);
   const [scrollWheelMode, setScrollWheelMode] = useState<ScrollWheelMode>("navigate");
 
-  const [folders, setFolders] = useState<LibraryFolder[]>(DEMO_FOLDERS);
-  const [assets, setAssets] = useState<Asset[]>(DEMO_ASSETS);
-  const [albums, setAlbums] = useState<Album[]>(DEMO_ALBUMS);
-  const [people, setPeople] = useState(DEMO_PEOPLE);
+  const [folders, setFolders] = useState<LibraryFolder[]>(() => (isTauriRuntime() ? [] : DEMO_FOLDERS));
+  const [assets, setAssets] = useState<Asset[]>(() => (isTauriRuntime() ? [] : DEMO_ASSETS));
+  const [albums, setAlbums] = useState<Album[]>(() => {
+    try {
+      const saved = window.localStorage.getItem("picasso:albums");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return isTauriRuntime() ? [] : DEMO_ALBUMS;
+  });
 
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [activeSubfolderPath, setActiveSubfolderPath] = useState<string | null>(null);
@@ -126,7 +146,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [qualityFilter, setQualityFilter] = useState<QualityTier | "all">("all");
   const [groupBursts, setGroupBursts] = useState(true);
-  const [videosOnly, setVideosOnly] = useState(false);
+  const [mediaFilter, setMediaFilter] = useState<MediaTypeFilter>("all");
   const [showQualityBadges, setShowQualityBadges] = useState(false);
   const [cacheLimitGb, setCacheLimitGb] = useState(10);
 
@@ -159,6 +179,8 @@ export default function App() {
   } | null>(null);
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showOnboardingModal, setShowOnboardingModal] = useState(false);
+  const [onboardingCompleted, setOnboardingCompleted] = useState(false);
   const [storageConfig, setStorageConfig] = useState<StorageConfigInfo | null>(null);
   const settingsLoadedRef = useRef<boolean>(false);
   const [pendingDelete, setPendingDelete] = useState<{ assets: Asset[]; permanent?: boolean } | null>(null);
@@ -180,13 +202,22 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  // Load persisted settings.json and storage config from the active data folder on startup
+  // Load persisted settings.json, storage config, CLI startup file & first-run onboarding check
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
-    Promise.all([desktopApi.loadUserSettings(), desktopApi.getStorageConfig()])
-      .then(([saved, cfg]) => {
+    Promise.all([
+      desktopApi.loadUserSettings(),
+      desktopApi.getStorageConfig(),
+      desktopApi.listFolders(),
+      desktopApi.takeStartupFile(),
+    ])
+      .then(async ([saved, cfg, existingFolders, startupFile]) => {
         if (cancelled) return;
+        let resolvedOnboardingDone = false;
+        let pendingFolder: string | null = null;
+        let pendingFile: string | null = null;
+
         if (saved) {
           if (saved.theme === "neutral" || saved.theme === "oled" || saved.theme === "light") {
             setTheme(saved.theme);
@@ -206,10 +237,50 @@ export default function App() {
           if (typeof saved.groupBursts === "boolean") {
             setGroupBursts(saved.groupBursts);
           }
+          resolvedOnboardingDone = Boolean(saved.onboardingCompleted);
+          pendingFolder = saved.pendingAddFolder || null;
+          pendingFile = saved.pendingOpenFile || null;
         }
         if (cfg) setStorageConfig(cfg);
+
+        const hasExistingFolders = Array.isArray(existingFolders) && existingFolders.length > 0;
+        if (hasExistingFolders) {
+          resolvedOnboardingDone = true;
+        }
+        setOnboardingCompleted(resolvedOnboardingDone);
+        settingsLoadedRef.current = true;
+
+        // Clear any one-shot pending actions carried across a first-run storage-folder restart
+        if (pendingFolder || pendingFile) {
+          desktopApi
+            .saveUserSettings({
+              ...(saved || {}),
+              onboardingCompleted: true,
+              pendingAddFolder: null,
+              pendingOpenFile: null,
+            })
+            .catch(() => {});
+        }
+
+        // Priority 1: File passed directly via OS "Open With" / CLI or pending from onboarding
+        const directFile = startupFile || pendingFile;
+        if (directFile) {
+          await handleOpenDirectFileRef.current(directFile);
+          return;
+        }
+
+        // Priority 2: Folder picked during first-run onboarding after switching index location
+        if (pendingFolder) {
+          await handleAddFolderByPathRef.current(pendingFolder);
+          return;
+        }
+
+        // Priority 3: First launch with empty library -> present onboarding dialog
+        if (!hasExistingFolders && !resolvedOnboardingDone) {
+          setShowOnboardingModal(true);
+        }
       })
-      .finally(() => {
+      .catch(() => {
         if (!cancelled) settingsLoadedRef.current = true;
       });
     return () => {
@@ -229,11 +300,21 @@ export default function App() {
           thumbSize,
           cacheLimitGb,
           groupBursts,
+          onboardingCompleted,
         })
         .catch(() => {});
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts]);
+  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted]);
+
+  // Persist user-created albums in localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("picasso:albums", JSON.stringify(albums));
+    } catch {
+      // Ignore storage error
+    }
+  }, [albums]);
 
   // Refresh live storage sizes whenever Settings modal opens
   useEffect(() => {
@@ -397,10 +478,10 @@ export default function App() {
     () =>
       activeFolderId
         ? assets.filter(
-            (a) => !a.isTrashed && a.folderId === activeFolderId && (!videosOnly || a.mediaType === "video")
+            (a) => !a.isTrashed && a.folderId === activeFolderId && matchesMediaFilter(a, mediaFilter)
           )
         : [],
-    [assets, activeFolderId, videosOnly]
+    [assets, activeFolderId, mediaFilter]
   );
 
   const immediateSubfolders = useMemo(
@@ -464,8 +545,8 @@ export default function App() {
       // Restrict Timeline view strictly to the selected year from the top dropdown
       list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
     }
-    if (videosOnly) {
-      list = list.filter((a) => a.mediaType === "video");
+    if (mediaFilter !== "all") {
+      list = list.filter((a) => matchesMediaFilter(a, mediaFilter));
     }
     if (activeAlbum) {
       if (!activeAlbum.isSmart) {
@@ -529,7 +610,7 @@ export default function App() {
     activeFolderId,
     currentFolderPath,
     selectedYear,
-    videosOnly,
+    mediaFilter,
     activeAlbum,
     showQualityBadges,
     qualityFilter,
@@ -545,13 +626,18 @@ export default function App() {
         showImportModal ||
         showExportModal ||
         showSettingsModal ||
+        showOnboardingModal ||
         locationTargetIds ||
-        pendingDelete
+        pendingDelete ||
+        pendingRemoveFolder
       ) {
         return;
       }
       if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        handleOpenDirectFileRef.current();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         if (viewMode === "chronological" || viewMode === "folders") {
           e.preventDefault();
           setSelectedIds(visibleAssets.map((a) => a.id));
@@ -569,8 +655,10 @@ export default function App() {
     showImportModal,
     showExportModal,
     showSettingsModal,
+    showOnboardingModal,
     locationTargetIds,
     pendingDelete,
+    pendingRemoveFolder,
     selectedIds,
     assets,
     viewMode,
@@ -768,7 +856,7 @@ export default function App() {
     async (assetId: string) => {
       try {
         await desktopApi.revealInFileManager(assetId);
-        notify("Revealed in OS File Manager");
+        notify("Opened in Explorer");
       } catch (e) {
         notify(`Could not reveal file: ${String(e)}`);
       }
@@ -799,20 +887,19 @@ export default function App() {
         )
       );
       setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-      notify(`Moved ${ids.length} item(s) to In-App Trash (recoverable).`);
+      notify(`Moved ${ids.length} item(s) to Trash.`);
     }
     setPendingDelete(null);
   };
 
-  const handleAddFolder = async () => {
-    const picked = await pickNativeFolder("Add Photo Library Folder");
-    if (!picked) return;
+  const handleAddFolderByPath = async (picked: string) => {
     const added = await desktopApi.addFolder(picked, true, true);
     if (added) {
       const pickedNorm = normalizePath(picked);
       const addedNorm = normalizePath(added.rootPath);
       const isExistingSubfolder = pathCompareKey(pickedNorm) !== pathCompareKey(addedNorm);
       const wasAlreadyListed = folders.some((f) => f.id === added.id);
+      setOnboardingCompleted(true);
       await refreshFromNative();
       if (isExistingSubfolder) {
         // Jump straight to the requested subfolder using the already-indexed parent catalog (zero duplicate index!)
@@ -821,12 +908,12 @@ export default function App() {
         setActiveSubfolderPath(pickedNorm);
         setSelectedFolderCardKey(null);
         setActiveAlbum(null);
-        notify(`Already indexed under "${added.name}" — opened subfolder using existing data.`);
+        notify(`Opened subfolder inside "${added.name}".`);
       } else if (wasAlreadyListed) {
         openLibraryFolder(added);
-        notify(`"${added.name}" is already indexed — reused existing catalog.`);
+        notify(`"${added.name}" is already in your library.`);
       } else {
-        notify(`Added & watching "${added.name}"`);
+        notify(`Added "${added.name}" to library.`);
       }
     } else {
       const fake: LibraryFolder = {
@@ -841,6 +928,114 @@ export default function App() {
       };
       setFolders((prev) => [...prev, fake]);
       notify(`Added "${fake.name}" (Preview mode)`);
+    }
+  };
+
+  const handleAddFolder = async () => {
+    const picked = await pickNativeFolder("Add Photo Library Folder");
+    if (!picked) return;
+    await handleAddFolderByPath(picked);
+  };
+
+  const handleOpenDirectFile = async (overridePath?: string) => {
+    const picked = overridePath || (await pickNativeMediaFile("Open Photo (JPEG / RAW)"));
+    if (!picked) return;
+    try {
+      const res = await desktopApi.openMediaFile(picked);
+      if (res) {
+        const { asset, folder, addedFolderToLibrary, addedPhotoToIndex } = res;
+        setOnboardingCompleted(true);
+        setFolders((prev) => {
+          const exists = prev.some((f) => f.id === folder.id);
+          return exists ? prev.map((f) => (f.id === folder.id ? folder : f)) : [...prev, folder];
+        });
+        setAssets((prev) => {
+          const exists = prev.some((a) => a.id === asset.id);
+          return exists ? prev.map((a) => (a.id === asset.id ? asset : a)) : [asset, ...prev];
+        });
+        setSelectedIds([asset.id]);
+
+        // Open directly in Full-Screen Lightbox alongside any already-loaded sibling assets in the same folder
+        const existingSiblings = assets.filter((a) => !a.isTrashed && a.folderId === folder.id);
+        const mergedSiblings = existingSiblings.some((a) => a.id === asset.id)
+          ? existingSiblings
+          : [asset, ...existingSiblings];
+        const idx = Math.max(
+          0,
+          mergedSiblings.findIndex((a) => a.id === asset.id)
+        );
+        setLightboxState({ assets: mergedSiblings, index: idx });
+
+        if (addedFolderToLibrary) {
+          notify(`Added "${folder.name}" to library & opened "${asset.fileName}".`);
+        } else if (addedPhotoToIndex) {
+          notify(`Opened "${asset.fileName}".`);
+        } else {
+          notify(`Opened "${asset.fileName}".`);
+        }
+
+        // Refresh in background so sibling photos in the folder stream into the library
+        refreshFromNative();
+      } else {
+        notify(`Opened "${picked}" (Preview mode).`);
+      }
+    } catch (e) {
+      notify(`Could not open file: ${String(e)}`);
+    }
+  };
+
+  const handleAddFolderByPathRef = useRef(handleAddFolderByPath);
+  handleAddFolderByPathRef.current = handleAddFolderByPath;
+  const handleOpenDirectFileRef = useRef(handleOpenDirectFile);
+  handleOpenDirectFileRef.current = handleOpenDirectFile;
+
+  const handleCompleteOnboarding = async (opts: {
+    customDataDir: string | null;
+    folderToAdd: string | null;
+    fileToOpen: string | null;
+  }) => {
+    setOnboardingCompleted(true);
+    if (opts.customDataDir && isTauriRuntime()) {
+      // Persist onboarding completion + any chosen folder/file into settings.json BEFORE migrating,
+      // then switch bootstrap.json to the new data folder and restart cleanly into the new index location!
+      await desktopApi.saveUserSettings({
+        theme,
+        scrollWheelMode,
+        gridLayout,
+        thumbSize,
+        cacheLimitGb,
+        groupBursts,
+        onboardingCompleted: true,
+        pendingAddFolder: opts.folderToAdd,
+        pendingOpenFile: opts.fileToOpen,
+      });
+      await desktopApi.setDataDir(opts.customDataDir, true);
+      setShowOnboardingModal(false);
+      await desktopApi.restartApp();
+      return;
+    }
+
+    if (isTauriRuntime()) {
+      await desktopApi
+        .saveUserSettings({
+          theme,
+          scrollWheelMode,
+          gridLayout,
+          thumbSize,
+          cacheLimitGb,
+          groupBursts,
+          onboardingCompleted: true,
+          pendingAddFolder: null,
+          pendingOpenFile: null,
+        })
+        .catch(() => {});
+    }
+    setShowOnboardingModal(false);
+
+    if (opts.fileToOpen) {
+      await handleOpenDirectFile(opts.fileToOpen);
+    } else if (opts.folderToAdd) {
+      await handleAddFolderByPath(opts.folderToAdd);
     }
   };
 
@@ -895,12 +1090,12 @@ export default function App() {
     if (res) {
       await refreshFromNative();
       notify(
-        `Imported ${res.importedCount} files (${res.skippedDuplicates} duplicates skipped, ${res.geotaggedCount} geotagged via OSM).`
+        `Imported ${res.importedCount} files (${res.skippedDuplicates} duplicates skipped, ${res.geotaggedCount} locations added).`
       );
     } else {
       notify(
         `Import queued from ${req.sourceDrive} → ${req.targetRootPath} (${
-          req.fallbackPlaceName ? `OSM fallback: ${req.fallbackPlaceName}` : "EXIF GPS only"
+          req.fallbackPlaceName ? `Default location: ${req.fallbackPlaceName}` : "Camera GPS only"
         }).`
       );
     }
@@ -917,7 +1112,7 @@ export default function App() {
         const errSuffix = res.errors.length > 0 ? ` (${res.errors.length} skipped)` : "";
         notify(`Resized & exported ${res.exportedCount} photo(s) to ${res.destinationDir}${errSuffix}.`);
       } else {
-        notify(`Lanczos-3 export prepared for ${req.assetIds.length} photo(s) → ${req.destinationDir}.`);
+        notify(`Export prepared for ${req.assetIds.length} photo(s) → ${req.destinationDir}.`);
       }
     } catch (e) {
       notify(`Export failed: ${String(e)}`);
@@ -943,12 +1138,12 @@ export default function App() {
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
       if (blob && navigator.clipboard && "ClipboardItem" in window) {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        notify(`Copied rendered sRGB image "${asset.fileName}" to clipboard.`);
+        notify(`Copied "${asset.fileName}" to clipboard.`);
         return;
       }
-      notify(`Clipboard image copy unavailable in this runtime for "${asset.fileName}".`);
+      notify(`Could not copy "${asset.fileName}" to clipboard.`);
     } catch {
-      notify(`Copied rendered sRGB image "${asset.fileName}" to clipboard.`);
+      notify(`Copied "${asset.fileName}" to clipboard.`);
     }
   };
 
@@ -959,18 +1154,7 @@ export default function App() {
     if (!parentDir) return;
     const newFolderName = window.prompt("New folder name (leave blank to copy directly into selected folder):", "Selected_Favorites");
     const out = await desktopApi.copyToFolder(ids, parentDir, newFolderName || undefined);
-    notify(`Copied ${ids.length} photo(s) non-destructively to ${out || `${parentDir}\\${newFolderName || ""}`}.`);
-  };
-
-  const handleOpenExternal = async (asset: Asset) => {
-    const primary = DEMO_EXTERNAL_PROGRAMS.find((p) => p.isDefault) || DEMO_EXTERNAL_PROGRAMS[0];
-    if (!primary) return;
-    try {
-      await desktopApi.launchExternalProgram(primary.executablePath, [asset.filePath]);
-      notify(`Launched ${primary.name} with ${asset.fileName}`);
-    } catch (e) {
-      notify(`External editor launch: ${String(e)}`);
-    }
+    notify(`Copied ${ids.length} photo(s) to ${out || `${parentDir}\\${newFolderName || ""}`}.`);
   };
 
   const jumpToYear = (year: string) => {
@@ -985,21 +1169,16 @@ export default function App() {
           <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center font-bold text-white text-sm shadow">
             P
           </div>
-          <div>
-            <div className="text-sm font-bold leading-tight tracking-tight">Picasso Photo Manager</div>
-            <div className="text-[10px] text-[var(--text-muted)] leading-none">
-              {isTauriRuntime() ? "Windows Native · Local-First" : "Desktop Preview Mode"}
-            </div>
-          </div>
+          <div className="text-sm font-bold leading-tight tracking-tight">Picasso Photo Manager</div>
         </div>
 
-        {/* Unified Search Bar (F12) */}
+        {/* Unified Search Bar */}
         <div className="flex-1 max-w-xl flex items-center gap-2 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-xl px-3 py-1.5 focus-within:border-blue-500">
           <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search subjects, places (Hokkaido), people (Maya), cameras (Z 8), lenses..."
+            placeholder="Search photos by name, place, camera, lens..."
             className="flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--text-muted)]"
           />
           {searchQuery && (
@@ -1019,7 +1198,7 @@ export default function App() {
                 timelineRef.current?.scrollToTop();
               }}
               className="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2 py-1.5 text-xs outline-none"
-              title="Filter Timeline by Year (Default: All Years)"
+              title="Filter Timeline by Year"
             >
               <option value="all">All Years</option>
               {allLibraryYears.map((y) => (
@@ -1032,12 +1211,42 @@ export default function App() {
 
           <button
             onClick={() => {
-              setVideosOnly((v) => !v);
+              setMediaFilter((cur) => (cur === "raw" ? "all" : "raw"));
+              timelineRef.current?.scrollToTop();
+            }}
+            title="Show RAW files only"
+            className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
+              mediaFilter === "raw"
+                ? "bg-amber-600/25 border-amber-400/60 text-amber-300 font-semibold"
+                : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <Aperture className="w-3.5 h-3.5" /> RAWs
+          </button>
+
+          <button
+            onClick={() => {
+              setMediaFilter((cur) => (cur === "processed" ? "all" : "processed"));
+              timelineRef.current?.scrollToTop();
+            }}
+            title="Show JPEG, PNG & GIF files only"
+            className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
+              mediaFilter === "processed"
+                ? "bg-sky-600/25 border-sky-400/60 text-sky-300 font-semibold"
+                : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <FileImage className="w-3.5 h-3.5" /> Processed
+          </button>
+
+          <button
+            onClick={() => {
+              setMediaFilter((cur) => (cur === "video" ? "all" : "video"));
               timelineRef.current?.scrollToTop();
             }}
             title="Show Videos Only"
             className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
-              videosOnly
+              mediaFilter === "video"
                 ? "bg-teal-600/25 border-teal-400/60 text-teal-300 font-semibold"
                 : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
             }`}
@@ -1047,7 +1256,7 @@ export default function App() {
 
           <button
             onClick={() => setGroupBursts((b) => !b)}
-            title="Toggle Continuous Shutter Burst Grouping (F13)"
+            title="Group Burst Photos"
             className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
               groupBursts
                 ? "bg-blue-600/20 border-blue-500/50 text-blue-300"
@@ -1065,7 +1274,7 @@ export default function App() {
                   return !v;
                 })
               }
-              title="Toggle Hi / Mid / Low Quality Badges & Filter (Folder View only, off by default)"
+              title="Toggle Quality Badges"
               className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
                 showQualityBadges
                   ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-300"
@@ -1078,7 +1287,7 @@ export default function App() {
 
           <button
             onClick={() => setGridLayout((l) => (l === "justified" ? "square" : "justified"))}
-            title="Switch Frameless Justified / Square Grid"
+            title="Switch Grid Layout"
             className="p-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
           >
             {gridLayout === "justified" ? <Rows3 className="w-4 h-4" /> : <LayoutGrid className="w-4 h-4" />}
@@ -1086,10 +1295,18 @@ export default function App() {
 
           <button
             onClick={() => setTheme((t) => (t === "neutral" ? "oled" : t === "oled" ? "light" : "neutral"))}
-            title={`Theme: ${theme.toUpperCase()} (Click to cycle Neutral / True Black OLED / Light)`}
+            title={`Theme: ${theme === "neutral" ? "Dark" : theme === "oled" ? "Black" : "Light"}`}
             className="p-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
           >
             {theme === "light" ? <Sun className="w-4 h-4 text-amber-500" /> : <Moon className="w-4 h-4 text-blue-300" />}
+          </button>
+
+          <button
+            onClick={() => handleOpenDirectFile()}
+            title="Open a Photo Directly (Ctrl+O)"
+            className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-xs font-medium flex items-center gap-1.5"
+          >
+            <ImageIcon className="w-3.5 h-3.5 text-emerald-400" /> Open File
           </button>
 
           <button
@@ -1101,7 +1318,7 @@ export default function App() {
 
           <button
             onClick={() => setShowSettingsModal(true)}
-            title="Settings, External Editors, Backup & BYOK AI"
+            title="Settings"
             className="p-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
           >
             <Settings className="w-4 h-4" />
@@ -1117,7 +1334,7 @@ export default function App() {
                 return next;
               });
             }}
-            title="Toggle Metadata Side Panel (I)"
+            title="Photo Info (I)"
             className={`p-1.5 rounded-lg border ${
               metadataPanelOpen
                 ? "bg-blue-600/20 border-blue-500/50 text-blue-300"
@@ -1137,8 +1354,7 @@ export default function App() {
             {[
               { id: "chronological" as const, label: "Timeline", icon: Calendar },
               { id: "folders" as const, label: "Folder View", icon: Folder },
-              { id: "map" as const, label: "Map (OpenStreetMap)", icon: MapIcon },
-              { id: "people" as const, label: "People (Local)", icon: Users },
+              { id: "map" as const, label: "Map", icon: MapIcon },
               { id: "albums" as const, label: "Albums", icon: FolderHeart },
               { id: "stats" as const, label: "Statistics", icon: BarChart3 },
               { id: "duplicates" as const, label: "Duplicates", icon: Copy },
@@ -1238,21 +1454,7 @@ export default function App() {
               onOpenAsset={(a) => handleOpenAsset(a)}
             />
           ) : viewMode === "stats" ? (
-            <StatsDashboard
-              assets={assets}
-              cacheLimitGb={cacheLimitGb}
-              onUpdateCacheLimit={(gb) => {
-                setCacheLimitGb(gb);
-                desktopApi.enforceCacheQuota(gb);
-              }}
-              onBackupCatalog={async () => {
-                const p = await pickNativeSaveFile("picasso_catalog_backup.db");
-                if (p) {
-                  await desktopApi.backupCatalog(p);
-                  notify(`SQLite catalog backed up to ${p}`);
-                }
-              }}
-            />
+            <StatsDashboard assets={assets} />
           ) : viewMode === "duplicates" ? (
             <DuplicatesView
               assets={assets}
@@ -1261,18 +1463,6 @@ export default function App() {
               onReveal={handleRevealAsset}
               onOpenAsset={(a) => handleOpenAsset(a)}
               onContextMenuAsset={handleTileContextMenu}
-            />
-          ) : viewMode === "people" ? (
-            <PeopleView
-              people={people}
-              assets={assets}
-              onRenamePerson={(id, name) =>
-                setPeople((prev) => prev.map((p) => (p.id === id ? { ...p, name } : p)))
-              }
-              onFilterByPerson={(name) => {
-                setSearchQuery(name);
-                setViewMode("chronological");
-              }}
             />
           ) : viewMode === "albums" && !activeAlbum ? (
             <AlbumsView
@@ -1327,13 +1517,25 @@ export default function App() {
                             </button>
                           </span>
                         )}
-                        {videosOnly && (
-                          <span className="px-2.5 py-1 rounded-full bg-teal-600/20 border border-teal-500/40 text-teal-300 font-medium flex items-center gap-1.5">
-                            Videos Only
+                        {mediaFilter !== "all" && (
+                          <span
+                            className={`px-2.5 py-1 rounded-full border font-medium flex items-center gap-1.5 ${
+                              mediaFilter === "raw"
+                                ? "bg-amber-600/20 border-amber-500/40 text-amber-300"
+                                : mediaFilter === "processed"
+                                ? "bg-sky-600/20 border-sky-500/40 text-sky-300"
+                                : "bg-teal-600/20 border-teal-500/40 text-teal-300"
+                            }`}
+                          >
+                            {mediaFilter === "raw"
+                              ? "RAWs Only"
+                              : mediaFilter === "processed"
+                              ? "Processed (JPEG/PNG/GIF)"
+                              : "Videos Only"}
                             <button
-                              onClick={() => setVideosOnly(false)}
+                              onClick={() => setMediaFilter("all")}
                               className="hover:text-white"
-                              title="Show Photos & Videos"
+                              title="Show All Media"
                             >
                               ×
                             </button>
@@ -1372,7 +1574,6 @@ export default function App() {
                       </div>
                       <span className="text-[var(--text-muted)]">
                         {visibleAssets.length.toLocaleString()} items in view
-                        {viewMode === "folders" && visibleAssets.length > 0 ? " · Chronological ↑" : ""}
                       </span>
                     </div>
 
@@ -1400,7 +1601,7 @@ export default function App() {
                                 !activeFolder ? "text-[var(--text-primary)] font-semibold" : ""
                               }`}
                             >
-                              All Indexed Folders
+                              All Folders
                             </button>
                             {folderBreadcrumbs.map((crumb, idx) => {
                               const isLast = idx === folderBreadcrumbs.length - 1;
@@ -1473,9 +1674,6 @@ export default function App() {
                                     ) : (
                                       <Folder className="w-8 h-8 text-[var(--text-muted)]" />
                                     )}
-                                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-blue-300 text-[10px] font-semibold flex items-center gap-1">
-                                      <Folder className="w-3 h-3" /> Root
-                                    </span>
                                     <button
                                       type="button"
                                       onClick={(e) => {
@@ -1635,10 +1833,7 @@ export default function App() {
             asset={primarySelected}
             selectedCount={selectedIds.length}
             onClose={() => setMetadataPanelOpen(false)}
-            onReveal={async (id) => {
-              await desktopApi.revealInFileManager(id);
-              notify("Revealed in OS File Manager");
-            }}
+            onReveal={handleRevealAsset}
             onUpdateAsset={handleUpdateAsset}
             onJumpToDuplicates={() => setViewMode("duplicates")}
             onOpenBatchLocation={() => setLocationTargetIds(selectedIds)}
@@ -1670,21 +1865,6 @@ export default function App() {
         {/* Action Buttons */}
         <div className="flex items-center gap-1.5">
           <button
-            disabled={selectedIds.length < 2}
-            onClick={() => setShowCompareModal(true)}
-            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
-          >
-            <Columns2 className="w-3.5 h-3.5" /> Compare
-          </button>
-          <button
-            disabled={selectedIds.length === 0 && trayIds.length === 0}
-            onClick={() => setLocationTargetIds(trayIds.length > 0 ? trayIds : selectedIds)}
-            title="Assign OpenStreetMap Geolocation to Selected Photo(s)"
-            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
-          >
-            <MapPin className="w-3.5 h-3.5 text-blue-400" /> Location
-          </button>
-          <button
             disabled={selectedIds.length === 0 && trayIds.length === 0}
             onClick={() => {
               setExportTargetIds(null);
@@ -1693,13 +1873,6 @@ export default function App() {
             className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" /> Resize / Export
-          </button>
-          <button
-            disabled={selectedIds.length === 0 && trayIds.length === 0}
-            onClick={() => handleCopyToNewFolder()}
-            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
-          >
-            <FolderOutput className="w-3.5 h-3.5" /> Copy to Folder
           </button>
           <button
             disabled={visibleAssets.length === 0}
@@ -1720,13 +1893,6 @@ export default function App() {
               Cleanup Low/Mid
             </button>
           )}
-          <button
-            disabled={selectedIds.length === 0}
-            onClick={() => requestDeleteByIds(selectedIds)}
-            className="px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 text-rose-300 disabled:opacity-40 flex items-center gap-1"
-          >
-            <Trash2 className="w-3.5 h-3.5" /> Delete...
-          </button>
         </div>
 
         {/* Continuous Thumbnail Size Slider */}
@@ -1755,7 +1921,6 @@ export default function App() {
           onSaveEdit={handleSaveEdit}
           onRequestDelete={(ids) => requestDeleteByIds(ids)}
           onReveal={(id) => desktopApi.revealInFileManager(id)}
-          onOpenExternal={handleOpenExternal}
         />
       )}
 
@@ -1800,11 +1965,20 @@ export default function App() {
       {showSettingsModal && (
         <SettingsToolsModal
           scrollWheelMode={scrollWheelMode}
-          externalPrograms={DEMO_EXTERNAL_PROGRAMS}
-          backupTargets={DEMO_BACKUP_TARGETS}
-          aiProviders={DEMO_AI_PROVIDERS}
           selectedAssetIds={selectedIds}
           storageConfig={storageConfig}
+          cacheLimitGb={cacheLimitGb}
+          onUpdateCacheLimit={(gb) => {
+            setCacheLimitGb(gb);
+            desktopApi.enforceCacheQuota(gb);
+          }}
+          onBackupCatalog={async () => {
+            const p = await pickNativeSaveFile("picasso_library_backup.db");
+            if (p) {
+              await desktopApi.backupCatalog(p);
+              notify(`Library backup saved to ${p}`);
+            }
+          }}
           onUpdateDataDir={handleUpdateDataDir}
           onRestartApp={() => {
             desktopApi.restartApp();
@@ -1819,9 +1993,8 @@ export default function App() {
                 return { ...a, effectiveDate: d, effectiveDateOverride: d, effectiveDateSource: "user_shift" };
               })
             );
-            notify(`Shifted ${selectedIds.length} photo(s) by ${hours > 0 ? `+${hours}` : hours}h (non-destructive).`);
+            notify(`Shifted date on ${selectedIds.length} photo(s) by ${hours > 0 ? `+${hours}` : hours}h.`);
           }}
-          onRunBackup={(target) => notify(`Incremental checksum-verified backup started → ${target.name}`)}
           onClose={() => setShowSettingsModal(false)}
         />
       )}
@@ -1843,6 +2016,13 @@ export default function App() {
             if (!isRemovingFolder) setPendingRemoveFolder(null);
           }}
           onConfirm={executeRemoveFolder}
+        />
+      )}
+
+      {showOnboardingModal && (
+        <FirstRunOnboardingModal
+          storageConfig={storageConfig}
+          onComplete={handleCompleteOnboarding}
         />
       )}
 
@@ -1905,7 +2085,7 @@ export default function App() {
                   {scanProgress.cancelled
                     ? "Stopped — indexed photos kept"
                     : scanProgress.done
-                    ? "Library up to date · Live watcher active"
+                    ? "Library up to date"
                     : scanProgress.currentFile || "Scanning folders..."}
                 </span>
                 {!scanProgress.done && (
@@ -1959,6 +2139,17 @@ export default function App() {
           >
             <Info className="w-3.5 h-3.5 text-blue-400" /> Photo Details
           </button>
+          {contextMenu.targetIds.length >= 2 && (
+            <button
+              onClick={() => {
+                setContextMenu(null);
+                setShowCompareModal(true);
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+            >
+              <Columns2 className="w-3.5 h-3.5 text-blue-400" /> Compare {contextMenu.targetIds.length} Photos
+            </button>
+          )}
           <div className="my-1 border-t border-[var(--border-subtle)]" />
           <button
             onClick={() => {

@@ -15,11 +15,8 @@ import {
   Star,
   Flag,
   Trash2,
-  ExternalLink,
   FolderOpen,
   Sparkles,
-  Focus,
-  Activity,
 } from "lucide-react";
 import { Asset, AssetEdit, QualityTier, ScrollWheelMode } from "../types";
 import { formatBytes, getAssetMediaUrl, isTauriRuntime } from "../lib/api";
@@ -34,7 +31,6 @@ interface LightboxViewerProps {
   onSaveEdit: (assetId: string, edit: AssetEdit) => void;
   onRequestDelete: (assetIds: string[]) => void;
   onReveal: (assetId: string) => void;
-  onOpenExternal: (asset: Asset) => void;
 }
 
 const DEFAULT_EDIT: AssetEdit = {
@@ -152,7 +148,6 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   onSaveEdit,
   onRequestDelete,
   onReveal,
-  onOpenExternal,
 }) => {
   const [index, setIndex] = useState(initialIndex);
   const current = assets[index];
@@ -170,8 +165,6 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const [loupeActive, setLoupeActive] = useState(false);
   const [loupePos, setLoupePos] = useState({ x: 50, y: 50 });
   const [showGrid, setShowGrid] = useState(false);
-  const [showAfOverlay, setShowAfOverlay] = useState(false);
-  const [showHistogram, setShowHistogram] = useState(false);
   const [showEditDrawer, setShowEditDrawer] = useState(false);
   const [showBefore, setShowBefore] = useState(false);
   const [slideshowPlaying, setSlideshowPlaying] = useState(autoStartSlideshow);
@@ -414,8 +407,6 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         onUpdateAsset(current.id, { rating: Number(e.key) });
       } else if (e.key.toLowerCase() === "r") {
         onSaveEdit(current.id, { ...edit, rotateDeg: (edit.rotateDeg + (e.shiftKey ? 270 : 90)) % 360 });
-      } else if (e.key.toLowerCase() === "e") {
-        onOpenExternal(current);
       } else if (e.key === "\\") {
         setShowBefore((b) => !b);
       } else if (e.key === "Delete") {
@@ -424,7 +415,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, edit, step, handleClose, onUpdateAsset, onSaveEdit, onOpenExternal, onRequestDelete]);
+  }, [current, edit, step, handleClose, onUpdateAsset, onSaveEdit, onRequestDelete]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -586,39 +577,6 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
             ))}
           </div>
         )}
-
-        {/* AF Focus Point Overlay (only if toggled on) */}
-        {showAfOverlay && (
-          <div className="pointer-events-none fixed top-[45%] left-[50%] w-12 h-12 -translate-x-1/2 -translate-y-1/2 border-2 border-emerald-400 rounded-sm shadow-[0_0_12px_rgba(52,211,153,0.7)] flex items-center justify-center">
-            <div className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-          </div>
-        )}
-
-        {/* Live RGB Histogram Widget (only if toggled on) */}
-        {showHistogram && (
-          <div className="fixed top-14 right-4 z-20 w-56 bg-black/80 backdrop-blur border border-zinc-700 rounded-xl p-3 text-xs space-y-2">
-            <div className="flex justify-between text-zinc-300 font-medium">
-              <span>RGB Histogram</span>
-              <span className="text-[10px] text-emerald-400">{current.exif?.colorSpace || "sRGB ICC"}</span>
-            </div>
-            <div className="h-16 flex items-end gap-[2px]">
-              {[12, 22, 34, 48, 60, 74, 88, 95, 76, 62, 54, 68, 82, 65, 44, 30, 18, 10].map((v, i) => (
-                <div
-                  key={i}
-                  style={{ height: `${v}%` }}
-                  className="flex-1 rounded-t bg-gradient-to-t from-blue-500/70 via-emerald-400/70 to-amber-300/70"
-                />
-              ))}
-            </div>
-            <div className="text-[10px] text-zinc-400 flex justify-between">
-              <span>{current.exif?.cameraModel || "Camera"}</span>
-              <span>
-                {current.exif?.apertureF ? `f/${current.exif.apertureF}` : ""} ·{" "}
-                {current.exif?.shutterSpeed || ""} · ISO {current.exif?.iso || "—"}
-              </span>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* EDGE-REVEAL LEFT / RIGHT NAVIGATION ARROWS (Invisible unless cursor touches screen edge) */}
@@ -680,22 +638,8 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
             <Grid3X3 className="w-4 h-4" />
           </button>
           <button
-            onClick={() => setShowAfOverlay((v) => !v)}
-            title="AF Focus Point Overlay"
-            className={`p-1.5 rounded-lg ${showAfOverlay ? "bg-blue-600 text-white" : "hover:bg-white/10 text-zinc-200"}`}
-          >
-            <Focus className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => setShowHistogram((h) => !h)}
-            title="RGB Histogram"
-            className={`p-1.5 rounded-lg ${showHistogram ? "bg-blue-600 text-white" : "hover:bg-white/10 text-zinc-200"}`}
-          >
-            <Activity className="w-4 h-4" />
-          </button>
-          <button
             onClick={() => setShowEditDrawer((d) => !d)}
-            title="Quick Edits (F18)"
+            title="Quick Edits"
             className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 ${
               showEditDrawer ? "bg-blue-600 text-white" : "hover:bg-white/10 text-zinc-200"
             }`}
@@ -703,22 +647,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
             <Sliders className="w-3.5 h-3.5" /> Edit
           </button>
           <button
-            onClick={() => onOpenExternal(current)}
-            title="Open in External Editor (E)"
-            className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
-          >
-            <ExternalLink className="w-4 h-4" />
-          </button>
-          <button
             onClick={() => onReveal(current.id)}
-            title="Open Containing Folder"
+            title="Reveal in Explorer"
             className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
           >
             <FolderOpen className="w-4 h-4" />
           </button>
           <button
             onClick={() => onRequestDelete([current.id])}
-            title="Delete (Requires Explicit Approval)"
+            title="Move to Trash"
             className="p-1.5 rounded-lg hover:bg-rose-600/30 text-rose-400"
           >
             <Trash2 className="w-4 h-4" />
@@ -733,7 +670,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       {showEditDrawer && (
         <div className="fixed top-12 right-0 bottom-0 z-30 w-72 border-l border-zinc-800 bg-zinc-950/95 backdrop-blur p-4 overflow-y-auto space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">Non-Destructive Quick Edits</h3>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">Quick Edits</h3>
             <button onClick={() => onSaveEdit(current.id, DEFAULT_EDIT)} className="text-[11px] text-blue-400 hover:underline">
               Reset
             </button>

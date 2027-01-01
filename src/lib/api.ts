@@ -4,6 +4,7 @@ import {
   ExportResizeRequest,
   ImportRequest,
   LibraryFolder,
+  OpenMediaFileResult,
   SetDataDirResult,
   StorageConfigInfo,
   TrashPreview,
@@ -47,6 +48,37 @@ export async function pickNativeFolder(title = "Select Photo Folder"): Promise<s
     return typeof selected === "string" ? selected : null;
   }
   return window.prompt(title, "D:\\Photos\\NewFolder");
+}
+
+export async function pickNativeMediaFile(title = "Open Photo (JPEG / RAW)"): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [
+        {
+          name: "Photos & RAW Images",
+          extensions: [
+            "jpg", "jpeg",
+            "nef", "nrw", "cr2", "cr3", "arw", "sr2", "srf", "dng", "raf", "orf", "rw2", "pef", "rwl", "3fr", "srw", "iiq", "kdc", "mrw", "x3f",
+            "png", "webp", "heic", "heif", "tif", "tiff", "bmp", "avif",
+          ],
+        },
+        { name: "JPEG Images", extensions: ["jpg", "jpeg"] },
+        {
+          name: "RAW Camera Files",
+          extensions: [
+            "nef", "nrw", "cr2", "cr3", "arw", "sr2", "srf", "dng", "raf", "orf", "rw2", "pef", "rwl", "3fr", "srw", "iiq", "kdc", "mrw", "x3f",
+          ],
+        },
+        { name: "Videos", extensions: ["mp4", "mov", "mts", "m2ts", "mkv", "avi", "webm", "m4v"] },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  return window.prompt(title, "D:\\Photos\\Sample\\IMG_0001.JPG");
 }
 
 export async function pickNativeSaveFile(defaultName: string): Promise<string | null> {
@@ -365,6 +397,16 @@ export const desktopApi = {
   async restartApp(): Promise<void> {
     if (!isTauriRuntime()) return;
     await tauriInvoke("app_restart");
+  },
+
+  async takeStartupFile(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<string | null>("app_take_startup_file");
+  },
+
+  async openMediaFile(filePath: string): Promise<OpenMediaFileResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<OpenMediaFileResult>("assets_open_file", { filePath });
   },
 };
 

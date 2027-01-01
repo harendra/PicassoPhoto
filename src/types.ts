@@ -207,6 +207,16 @@ export interface UserSettings {
   thumbSize?: number;
   cacheLimitGb?: number;
   groupBursts?: boolean;
+  onboardingCompleted?: boolean;
+  pendingAddFolder?: string | null;
+  pendingOpenFile?: string | null;
+}
+
+export interface OpenMediaFileResult {
+  asset: Asset;
+  folder: LibraryFolder;
+  addedFolderToLibrary: boolean;
+  addedPhotoToIndex: boolean;
 }
 
 export interface StorageConfigInfo {
