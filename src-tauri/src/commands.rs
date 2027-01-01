@@ -273,56 +273,45 @@ fn open_sequential_read(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// High-throughput sequential file copy:
-/// - Windows `FILE_FLAG_SEQUENTIAL_SCAN` read-ahead hint
-/// - 4 MB heap buffer (minimizes syscalls & saturates SD/CFexpress/NVMe bus speed)
-/// - Destination preallocation (`set_len`) to prevent NTFS/APFS fragmentation stalls
-/// - Preserves original modification time so videos without EXIF retain capture timestamps
-/// - Reports live byte chunks for smooth progress/speed/ETA and supports instant clean cancel
-fn fast_copy_file_with_progress<F>(
-    src: &Path,
-    dst: &Path,
-    file_size: u64,
-    src_mtime: Option<std::time::SystemTime>,
-    cancel_flag: &AtomicBool,
-    buf: &mut [u8],
-    mut on_chunk: F,
-) -> Result<u64, String>
-where
-    F: FnMut(u64),
-{
-    let mut reader = open_sequential_read(src).map_err(|e| e.to_string())?;
-    let mut writer = fs::OpenOptions::new()
+#[cfg(target_os = "windows")]
+fn open_sequential_write(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(dst)
-        .map_err(|e| e.to_string())?;
-    if file_size > 0 {
-        let _ = writer.set_len(file_size);
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_sequential_write(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+/// Returns true if `dst` already exists and has identical size + fast content fingerprint as `src`.
+fn is_exact_same_file(src: &Path, dst: &Path, src_size: u64) -> bool {
+    let Ok(dst_meta) = fs::metadata(dst) else {
+        return false;
+    };
+    if !dst_meta.is_file() || dst_meta.len() != src_size {
+        return false;
     }
-    let mut written: u64 = 0;
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dst);
-            return Err("cancelled".to_string());
-        }
-        let n = reader.read(buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        written += n as u64;
-        on_chunk(n as u64);
+    if src_size == 0 {
+        return true;
     }
-    if written != file_size {
-        let _ = writer.set_len(written);
+    match (
+        media::compute_fast_fingerprint(src),
+        media::compute_fast_fingerprint(dst),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
-    if let Some(mtime) = src_mtime {
-        let _ = writer.set_modified(mtime);
-    }
-    Ok(written)
 }
 
 /// Preview how many photos & videos (and rough size) are waiting to be imported from `source_drive`.
@@ -712,10 +701,15 @@ pub fn imports_start(
             album
         };
 
-        // 3. HIGH-SPEED PARALLEL COPY PIPELINE (2 concurrent sequential streams, 4 MB buffers,
-        //    Windows FILE_FLAG_SEQUENTIAL_SCAN, NTFS preallocation, zero blocking EXIF/thumbnail/SQLite I/O!)
+        // 3. FULL-DUPLEX 1-READER -> 16 MB RECYCLED RING BUFFER -> 1-WRITER PIPELINE:
+        //    - Strictly ONE sequential reader on the camera card (preserves LBA read-ahead continuity &
+        //      eliminates SD/USB dual-stream seek contention that throttles transfer rates).
+        //    - Dedicated writer thread drains 1 MB chunks to the destination drive concurrently so card
+        //      reads NEVER stall while NTFS creates/writes/closes files (full-duplex hardware overlap!).
+        //    - No NTFS `set_len` VDL zero-extension stalls and zero per-chunk heap allocations.
+        discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
         let copy_start = std::time::Instant::now();
-        let next_idx = AtomicUsize::new(0);
         let processed_atomic = AtomicUsize::new(0);
         let copied_atomic = AtomicUsize::new(0);
         let skipped_atomic = AtomicUsize::new(0);
@@ -726,9 +720,6 @@ pub fn imports_start(
         let transferred_bytes_atomic = AtomicU64::new(0);
 
         struct CopyShared {
-            created_dirs: std::collections::HashSet<PathBuf>,
-            seen_card_first_path: HashMap<u64, Option<PathBuf>>,
-            seen_card_hashes: std::collections::HashSet<String>,
             recent_files: Vec<String>,
             errors: Vec<String>,
             copied_dest_paths: Vec<PathBuf>,
@@ -742,9 +733,6 @@ pub fn imports_start(
         }
 
         let shared = Mutex::new(CopyShared {
-            created_dirs: std::collections::HashSet::new(),
-            seen_card_first_path: HashMap::new(),
-            seen_card_hashes: std::collections::HashSet::new(),
             recent_files: Vec::new(),
             errors: Vec::new(),
             copied_dest_paths: Vec::new(),
@@ -838,8 +826,31 @@ pub fn imports_start(
             emit_status(&ev);
         };
 
-        // 2 parallel sequential streams: hides NTFS destination open/close latency without thrashing SD cards!
-        let worker_count = if total_files <= 1 { 1 } else { 2 };
+        enum WriteCmd {
+            OpenFile {
+                dest_path: PathBuf,
+                file_name: String,
+                media_type: &'static str,
+                file_sz: u64,
+                mtime: Option<std::time::SystemTime>,
+            },
+            Chunk {
+                buf: Vec<u8>,
+                len: usize,
+            },
+            CloseFile,
+            AbortCurrentFile,
+        }
+
+        // 16 x 1 MB recycled buffer ring (16 MB in-flight RAM): matches Windows USB/SD 1 MB optimal transfer size
+        const POOL_SLOTS: usize = 16;
+        const CHUNK_SIZE: usize = 1024 * 1024;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(POOL_SLOTS);
+        for _ in 0..POOL_SLOTS {
+            let _ = free_tx.send(vec![0u8; CHUNK_SIZE]);
+        }
+        let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<WriteCmd>(POOL_SLOTS * 2);
+
         let discovered_ref = &discovered;
         let existing_sizes_ref = &existing_sizes;
         let existing_hashes_ref = &existing_hashes;
@@ -848,204 +859,350 @@ pub fn imports_start(
         let folder_structure_ref = &req.folder_structure;
         let skip_dups = req.skip_duplicates;
         let cancel_ref = &cancel_flag;
+        let shared_ref = &shared;
+        let error_ref = &error_atomic;
+        let processed_ref = &processed_atomic;
+        let copied_ref = &copied_atomic;
+        let transferred_ref = &transferred_bytes_atomic;
+        let effective_ref = &effective_bytes_atomic;
+        let emit_ref = &maybe_emit_live;
+        let writer_free_tx = free_tx.clone();
 
         std::thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    // Dedicated reusable 4 MB sequential buffer per worker (zero per-file allocations!)
-                    let mut copy_buf = vec![0u8; 4 * 1024 * 1024];
-                    loop {
-                        if cancel_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= discovered_ref.len() {
-                            break;
-                        }
-                        let (path, media_type, file_sz, mtime) = &discovered_ref[idx];
-                        let file_sz = *file_sz;
-                        let file_name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file")
-                            .to_string();
+            // DEDICATED WRITER THREAD (Destination SSD): drains 1 MB buffers concurrently with card reads!
+            s.spawn(move || {
+                let mut cur_writer: Option<fs::File> = None;
+                let mut cur_dest: Option<PathBuf> = None;
+                let mut cur_name = String::new();
+                let mut cur_expected_sz: u64 = 0;
+                let mut cur_written: u64 = 0;
+                let mut cur_mtime: Option<std::time::SystemTime> = None;
+                let mut cur_failed = false;
 
-                        // Size-indexed O(1) duplicate check: skips opening 99.9% of brand-new files!
-                        if skip_dups {
-                            let is_dup = {
-                                let size_collision_lib = existing_sizes_ref.contains(&file_sz);
-                                let first_candidate_to_hash: Option<PathBuf>;
-                                let need_hash: bool;
-                                {
-                                    let mut sh = shared.lock().unwrap();
-                                    let size_collision_card =
-                                        sh.seen_card_first_path.contains_key(&file_sz);
-                                    if !size_collision_lib && !size_collision_card {
-                                        sh.seen_card_first_path
-                                            .insert(file_sz, Some(path.clone()));
-                                        first_candidate_to_hash = None;
-                                        need_hash = false;
-                                    } else {
-                                        first_candidate_to_hash = sh
-                                            .seen_card_first_path
-                                            .get_mut(&file_sz)
-                                            .and_then(|v| v.take());
-                                        if !size_collision_card {
-                                            sh.seen_card_first_path.insert(file_sz, None);
-                                        }
-                                        need_hash = true;
-                                    }
+                while let Ok(cmd) = work_rx.recv() {
+                    match cmd {
+                        WriteCmd::OpenFile {
+                            dest_path,
+                            file_name,
+                            media_type,
+                            file_sz,
+                            mtime,
+                        } => {
+                            cur_writer = None;
+                            cur_expected_sz = file_sz;
+                            cur_written = 0;
+                            cur_mtime = mtime;
+                            cur_name = file_name.clone();
+                            cur_failed = false;
+
+                            if let Ok(mut sh) = shared_ref.lock() {
+                                sh.current_file = file_name.clone();
+                                sh.current_dest_path = dest_path.to_string_lossy().to_string();
+                                sh.current_media_type = media_type.to_string();
+                            }
+
+                            match open_sequential_write(&dest_path) {
+                                Ok(f) => {
+                                    cur_writer = Some(f);
+                                    cur_dest = Some(dest_path);
                                 }
-                                if !need_hash {
-                                    false
-                                } else {
-                                    if let Some(first_p) = first_candidate_to_hash {
-                                        if let Ok(fp0) = media::compute_fast_fingerprint(&first_p) {
-                                            if let Ok(mut sh) = shared.lock() {
-                                                sh.seen_card_hashes.insert(fp0);
+                                Err(e) => {
+                                    cur_failed = true;
+                                    cur_dest = None;
+                                    if let Ok(mut sh) = shared_ref.lock() {
+                                        if sh.errors.len() < 100 {
+                                            sh.errors.push(format!("create {}: {}", file_name, e));
+                                        }
+                                    }
+                                    error_ref.fetch_add(1, Ordering::Relaxed);
+                                    processed_ref.fetch_add(1, Ordering::Relaxed);
+                                    effective_ref.fetch_add(file_sz, Ordering::Relaxed);
+                                }
+                            }
+                            emit_ref(false);
+                        }
+                        WriteCmd::Chunk { buf, len } => {
+                            if !cur_failed {
+                                if let Some(ref mut w) = cur_writer {
+                                    if let Err(e) = w.write_all(&buf[..len]) {
+                                        cur_failed = true;
+                                        cur_writer = None;
+                                        if let Some(p) = cur_dest.take() {
+                                            let _ = fs::remove_file(p);
+                                        }
+                                        if let Ok(mut sh) = shared_ref.lock() {
+                                            if sh.errors.len() < 100 {
+                                                sh.errors.push(format!("write {}: {}", cur_name, e));
                                             }
                                         }
-                                    }
-                                    if let Ok(fp) = media::compute_fast_fingerprint(path) {
-                                        if existing_hashes_ref.contains(&fp) {
-                                            true
-                                        } else if let Ok(mut sh) = shared.lock() {
-                                            !sh.seen_card_hashes.insert(fp)
-                                        } else {
-                                            false
+                                        error_ref.fetch_add(1, Ordering::Relaxed);
+                                        processed_ref.fetch_add(1, Ordering::Relaxed);
+                                        if cur_expected_sz > cur_written {
+                                            effective_ref.fetch_add(
+                                                cur_expected_sz - cur_written,
+                                                Ordering::Relaxed,
+                                            );
                                         }
                                     } else {
-                                        false
+                                        let n = len as u64;
+                                        cur_written += n;
+                                        transferred_ref.fetch_add(n, Ordering::Relaxed);
+                                        effective_ref.fetch_add(n, Ordering::Relaxed);
                                     }
                                 }
-                            };
-
-                            if is_dup {
-                                skipped_atomic.fetch_add(1, Ordering::Relaxed);
-                                processed_atomic.fetch_add(1, Ordering::Relaxed);
-                                effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
-                                maybe_emit_live(false);
-                                continue;
                             }
+                            // Always return buffer to ring pool immediately so Reader never stalls!
+                            let _ = writer_free_tx.send(buf);
+                            emit_ref(false);
                         }
-
-                        // Fast capture date from card directory entry modified time (0 extra card opens!)
-                        let dt = mtime
-                            .map(DateTime::<Utc>::from)
-                            .unwrap_or_else(Utc::now);
-                        let y = dt.format("%Y").to_string();
-                        let m = dt.format("%m").to_string();
-                        let d = dt.format("%d").to_string();
-
-                        let date_dir = match folder_structure_ref.as_str() {
-                            "album/YYYYMMDD" => {
-                                dst_root_ref.join(album_ref).join(format!("{}{}{}", y, m, d))
+                        WriteCmd::CloseFile => {
+                            if let Some(w) = cur_writer.take() {
+                                if let Some(mt) = cur_mtime {
+                                    let _ = w.set_modified(mt);
+                                }
+                                drop(w);
                             }
-                            "album/YYYY/MM/DD" => dst_root_ref.join(album_ref).join(&y).join(&m).join(&d),
-                            _ => dst_root_ref.join(&y).join(&m).join(&d),
-                        };
-
-                        let type_bucket = match *media_type {
-                            "raw" => "RAW",
-                            "video" => "Video",
-                            _ => "JPEG",
-                        };
-                        let target_dir = date_dir.join(type_bucket);
-
-                        let need_mkdir = shared
-                            .lock()
-                            .map(|mut sh| sh.created_dirs.insert(target_dir.clone()))
-                            .unwrap_or(true);
-                        if need_mkdir {
-                            if let Err(e) = fs::create_dir_all(&target_dir) {
-                                if let Ok(mut sh) = shared.lock() {
-                                    sh.created_dirs.remove(&target_dir);
-                                    if sh.errors.len() < 100 {
-                                        sh.errors.push(format!("mkdir {:?}: {}", target_dir, e));
+                            if !cur_failed {
+                                if cur_expected_sz > cur_written {
+                                    effective_ref.fetch_add(
+                                        cur_expected_sz - cur_written,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                copied_ref.fetch_add(1, Ordering::Relaxed);
+                                processed_ref.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut sh) = shared_ref.lock() {
+                                    if let Some(p) = cur_dest.take() {
+                                        sh.copied_dest_paths.push(p);
                                     }
-                                }
-                                error_atomic.fetch_add(1, Ordering::Relaxed);
-                                processed_atomic.fetch_add(1, Ordering::Relaxed);
-                                effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
-                                maybe_emit_live(false);
-                                continue;
-                            }
-                        }
-
-                        let mut dest_file = target_dir.join(&file_name);
-                        if dest_file.exists() {
-                            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                            dest_file = target_dir.join(format!(
-                                "{}_{}.{}",
-                                stem,
-                                &Uuid::new_v4().to_string()[..6],
-                                ext
-                            ));
-                        }
-
-                        if let Ok(mut sh) = shared.lock() {
-                            sh.current_file = file_name.clone();
-                            sh.current_dest_path = dest_file.to_string_lossy().to_string();
-                            sh.current_media_type = (*media_type).to_string();
-                        }
-                        maybe_emit_live(false);
-
-                        let mut file_bytes_progressed: u64 = 0;
-                        let copy_res = fast_copy_file_with_progress(
-                            path,
-                            &dest_file,
-                            file_sz,
-                            *mtime,
-                            cancel_ref,
-                            &mut copy_buf,
-                            |chunk_n| {
-                                file_bytes_progressed += chunk_n;
-                                transferred_bytes_atomic.fetch_add(chunk_n, Ordering::Relaxed);
-                                effective_bytes_atomic.fetch_add(chunk_n, Ordering::Relaxed);
-                                maybe_emit_live(false);
-                            },
-                        );
-
-                        match copy_res {
-                            Ok(_) => {
-                                // Account for any small metadata/actual-size delta
-                                if file_sz > file_bytes_progressed {
-                                    effective_bytes_atomic
-                                        .fetch_add(file_sz - file_bytes_progressed, Ordering::Relaxed);
-                                }
-                                copied_atomic.fetch_add(1, Ordering::Relaxed);
-                                processed_atomic.fetch_add(1, Ordering::Relaxed);
-                                if let Ok(mut sh) = shared.lock() {
-                                    sh.copied_dest_paths.push(dest_file);
-                                    sh.recent_files.insert(0, file_name);
+                                    sh.recent_files.insert(0, cur_name.clone());
                                     if sh.recent_files.len() > 25 {
                                         sh.recent_files.truncate(25);
                                     }
                                 }
-                                maybe_emit_live(false);
                             }
-                            Err(e) if e == "cancelled" => {
-                                break;
+                            cur_dest = None;
+                            emit_ref(false);
+                        }
+                        WriteCmd::AbortCurrentFile => {
+                            cur_writer = None;
+                            if let Some(p) = cur_dest.take() {
+                                let _ = fs::remove_file(p);
                             }
+                            cur_failed = false;
+                        }
+                    }
+                }
+            });
+
+            // DEDICATED SEQUENTIAL READER THREAD (Camera Card): single strictly-sequential stream!
+            let reader_work_tx = work_tx;
+            let mut created_dirs: std::collections::HashSet<PathBuf> = Default::default();
+            let mut seen_card_first_path: HashMap<u64, Option<PathBuf>> = HashMap::new();
+            let mut seen_card_hashes: std::collections::HashSet<String> = Default::default();
+
+            for (path, media_type, file_sz, mtime) in discovered_ref {
+                if cancel_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let file_sz = *file_sz;
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+
+                // 1. Size-indexed O(1) library duplicate skip (skips opening 99.9% of brand-new files!)
+                if skip_dups {
+                    let size_collision_lib = existing_sizes_ref.contains(&file_sz);
+                    let size_collision_card = seen_card_first_path.contains_key(&file_sz);
+                    let is_dup = if !size_collision_lib && !size_collision_card {
+                        seen_card_first_path.insert(file_sz, Some(path.clone()));
+                        false
+                    } else {
+                        if let Some(Some(first_p)) =
+                            seen_card_first_path.get_mut(&file_sz).map(|v| v.take())
+                        {
+                            if let Ok(fp0) = media::compute_fast_fingerprint(&first_p) {
+                                seen_card_hashes.insert(fp0);
+                            }
+                        } else if !size_collision_card {
+                            seen_card_first_path.insert(file_sz, None);
+                        }
+                        if let Ok(fp) = media::compute_fast_fingerprint(path) {
+                            existing_hashes_ref.contains(&fp) || !seen_card_hashes.insert(fp)
+                        } else {
+                            false
+                        }
+                    };
+
+                    if is_dup {
+                        skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                        processed_atomic.fetch_add(1, Ordering::Relaxed);
+                        effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
+                        maybe_emit_live(false);
+                        continue;
+                    }
+                }
+
+                // 2. Fast capture date from card directory entry modified time (0 extra card opens!)
+                let dt = mtime
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                let y = dt.format("%Y").to_string();
+                let m = dt.format("%m").to_string();
+                let d = dt.format("%d").to_string();
+
+                let date_dir = match folder_structure_ref.as_str() {
+                    "album/YYYYMMDD" => {
+                        dst_root_ref.join(album_ref).join(format!("{}{}{}", y, m, d))
+                    }
+                    "album/YYYY/MM/DD" => dst_root_ref.join(album_ref).join(&y).join(&m).join(&d),
+                    _ => dst_root_ref.join(&y).join(&m).join(&d),
+                };
+
+                let type_bucket = match *media_type {
+                    "raw" => "RAW",
+                    "video" => "Video",
+                    _ => "JPEG",
+                };
+                let target_dir = date_dir.join(type_bucket);
+
+                if created_dirs.insert(target_dir.clone()) {
+                    if let Err(e) = fs::create_dir_all(&target_dir) {
+                        created_dirs.remove(&target_dir);
+                        if let Ok(mut sh) = shared.lock() {
+                            if sh.errors.len() < 100 {
+                                sh.errors.push(format!("mkdir {:?}: {}", target_dir, e));
+                            }
+                        }
+                        error_atomic.fetch_add(1, Ordering::Relaxed);
+                        processed_atomic.fetch_add(1, Ordering::Relaxed);
+                        effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
+                        maybe_emit_live(false);
+                        continue;
+                    }
+                }
+
+                // 3. Destination exact-file check: if the exact same file already exists at destination, skip copying!
+                let mut dest_file = target_dir.join(&file_name);
+                if dest_file.exists() {
+                    if is_exact_same_file(path, &dest_file, file_sz) {
+                        skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                        processed_atomic.fetch_add(1, Ordering::Relaxed);
+                        effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
+                        maybe_emit_live(false);
+                        continue;
+                    }
+                    // Different content with same filename -> rename safely so we never overwrite another photo
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    dest_file = target_dir.join(format!(
+                        "{}_{}.{}",
+                        stem,
+                        &Uuid::new_v4().to_string()[..6],
+                        ext
+                    ));
+                }
+
+                let mut reader = match open_sequential_read(path) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Ok(mut sh) = shared.lock() {
+                            if sh.errors.len() < 100 {
+                                sh.errors.push(format!("read {}: {}", file_name, e));
+                            }
+                        }
+                        error_atomic.fetch_add(1, Ordering::Relaxed);
+                        processed_atomic.fetch_add(1, Ordering::Relaxed);
+                        effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
+                        maybe_emit_live(false);
+                        continue;
+                    }
+                };
+
+                if reader_work_tx
+                    .send(WriteCmd::OpenFile {
+                        dest_path: dest_file,
+                        file_name: file_name.clone(),
+                        media_type: *media_type,
+                        file_sz,
+                        mtime: *mtime,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+
+                let mut aborted = false;
+                let mut read_err: Option<String> = None;
+                loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        let _ = reader_work_tx.send(WriteCmd::AbortCurrentFile);
+                        aborted = true;
+                        break;
+                    }
+                    let Ok(mut buf) = free_rx.recv() else {
+                        aborted = true;
+                        break;
+                    };
+                    // Read full 1 MB sequential chunks from the card to keep USB/SD line rate maximized
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        match reader.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(e) => {
-                                if file_sz > file_bytes_progressed {
-                                    effective_bytes_atomic
-                                        .fetch_add(file_sz - file_bytes_progressed, Ordering::Relaxed);
-                                }
-                                if let Ok(mut sh) = shared.lock() {
-                                    if sh.errors.len() < 100 {
-                                        sh.errors.push(format!("copy {}: {}", file_name, e));
-                                    }
-                                }
-                                error_atomic.fetch_add(1, Ordering::Relaxed);
-                                processed_atomic.fetch_add(1, Ordering::Relaxed);
-                                maybe_emit_live(false);
+                                read_err = Some(e.to_string());
+                                break;
                             }
                         }
                     }
-                });
+
+                    if let Some(err_msg) = read_err.take() {
+                        let _ = free_tx.send(buf);
+                        let _ = reader_work_tx.send(WriteCmd::AbortCurrentFile);
+                        if let Ok(mut sh) = shared.lock() {
+                            if sh.errors.len() < 100 {
+                                sh.errors.push(format!("read {}: {}", file_name, err_msg));
+                            }
+                        }
+                        error_atomic.fetch_add(1, Ordering::Relaxed);
+                        processed_atomic.fetch_add(1, Ordering::Relaxed);
+                        effective_bytes_atomic.fetch_add(file_sz, Ordering::Relaxed);
+                        maybe_emit_live(false);
+                        aborted = true;
+                        break;
+                    }
+
+                    if filled == 0 {
+                        let _ = free_tx.send(buf);
+                        break;
+                    }
+
+                    if reader_work_tx
+                        .send(WriteCmd::Chunk { buf, len: filled })
+                        .is_err()
+                    {
+                        aborted = true;
+                        break;
+                    }
+
+                    if filled < CHUNK_SIZE {
+                        break;
+                    }
+                }
+
+                if !aborted {
+                    let _ = reader_work_tx.send(WriteCmd::CloseFile);
+                } else if cancel_ref.load(Ordering::Relaxed) {
+                    break;
+                }
             }
+
+            // Dropping `reader_work_tx` signals the Writer thread to finish draining and exit cleanly
+            drop(reader_work_tx);
         });
 
         let was_cancelled = cancel_flag.load(Ordering::Relaxed);
@@ -1386,6 +1543,11 @@ pub fn imports_run(
             .unwrap_or("file");
         let mut dest_file = target_dir.join(file_name);
         if dest_file.exists() {
+            let src_sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if is_exact_same_file(path, &dest_file, src_sz) {
+                skipped_duplicates += 1;
+                continue;
+            }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             dest_file = target_dir.join(format!(
