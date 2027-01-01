@@ -1556,6 +1556,8 @@ export default function App() {
                 gridLayout={gridLayout}
                 thumbSize={thumbSize}
                 selectedIdSet={selectedIdSet}
+                anchorAssetId={primarySelected?.id ?? null}
+                layoutTrigger={metadataPanelOpen}
                 groupBursts={groupBursts}
                 showQualityBadges={viewMode === "folders" && showQualityBadges}
                 onTileClick={handleTileClick}

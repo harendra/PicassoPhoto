@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckSquare,
@@ -90,7 +90,17 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 960, height: 680 });
   const [scrollTop, setScrollTop] = useState(0);
+  const liveScrollTopRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
+  const activeHashRef = useRef<string | null>(activeHash);
+  activeHashRef.current = activeHash;
+  const prevDupLayoutRef = useRef<{
+    filteredGroups: DuplicateGroupItem[];
+    cols: number;
+    rowHeight: number;
+    tileSize: number;
+    viewportHeight: number;
+  } | null>(null);
 
   // Build exact SHA-256 duplicate groups in O(N)
   const allGroups = useMemo<DuplicateGroupItem[]>(() => {
@@ -205,6 +215,15 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     }
   }, [allGroups, activeHash]);
 
+  // Synchronously re-measure before paint when Duplicate Info sidebar opens or closes
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nextW = Math.max(320, el.clientWidth - 32);
+    const nextH = Math.max(240, el.clientHeight);
+    setViewport((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
+  }, [activeHash]);
+
   // Track virtualized scroll container size with debounce
   useEffect(() => {
     const el = scrollRef.current;
@@ -225,7 +244,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       if (timer != null) window.clearTimeout(timer);
       ro.disconnect();
     };
-  }, [activeHash]);
+  }, []);
 
   const tileTarget = Math.max(130, Math.min(260, thumbSize));
   const cols = Math.max(2, Math.floor((viewport.width + GAP) / (tileTarget + GAP)));
@@ -234,14 +253,77 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const totalRows = Math.ceil(filteredGroups.length / cols);
   const totalHeight = totalRows * rowHeight;
 
+  // Keep clicked/visible duplicate tile anchored in view when sidebar opens/closes or thumb size changes
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const prev = prevDupLayoutRef.current;
+
+    if (
+      prev &&
+      prev.filteredGroups === filteredGroups &&
+      (prev.cols !== cols || prev.rowHeight !== rowHeight)
+    ) {
+      const prevScroll = liveScrollTopRef.current;
+      const curViewportH = el.clientHeight || viewport.height;
+      let nextScrollTop: number | null = null;
+
+      const anchorHash = activeHashRef.current;
+      if (anchorHash) {
+        const idx = filteredGroups.findIndex((g) => g.hash === anchorHash);
+        if (idx >= 0) {
+          const prevTop = Math.floor(idx / prev.cols) * prev.rowHeight;
+          const prevOffsetInView = prevTop - prevScroll;
+          const wasInView =
+            prevOffsetInView + prev.tileSize >= -24 && prevOffsetInView <= prev.viewportHeight + 24;
+          if (wasInView) {
+            const newTop = Math.floor(idx / cols) * rowHeight;
+            const maxOffset = Math.max(8, curViewportH - tileSize - 8);
+            const targetOffset = Math.max(8, Math.min(prevOffsetInView, maxOffset));
+            nextScrollTop = Math.max(0, Math.round(newTop - targetOffset));
+          }
+        }
+      }
+
+      if (nextScrollTop === null && prevScroll > 0 && filteredGroups.length > 0) {
+        const prevRow = Math.floor(prevScroll / Math.max(1, prev.rowHeight));
+        const firstIdx = Math.min(filteredGroups.length - 1, prevRow * prev.cols);
+        const prevOffsetInView = prevRow * prev.rowHeight - prevScroll;
+        const newTop = Math.floor(firstIdx / cols) * rowHeight;
+        nextScrollTop = Math.max(0, Math.round(newTop - prevOffsetInView));
+      }
+
+      if (nextScrollTop !== null) {
+        el.scrollTop = nextScrollTop;
+        const actualTop = el.scrollTop;
+        liveScrollTopRef.current = actualTop;
+        setScrollTop(actualTop);
+      }
+    }
+
+    prevDupLayoutRef.current = {
+      filteredGroups,
+      cols,
+      rowHeight,
+      tileSize,
+      viewportHeight: el.clientHeight || viewport.height,
+    };
+  }, [filteredGroups, cols, rowHeight, tileSize, viewport.height]);
+
   const startRow = Math.max(0, Math.floor((scrollTop - OVERSCAN_PX) / Math.max(1, rowHeight)));
   const endRow = Math.min(totalRows, Math.ceil((scrollTop + viewport.height + OVERSCAN_PX) / Math.max(1, rowHeight)));
 
   const handleScroll = () => {
+    if (scrollRef.current) {
+      liveScrollTopRef.current = scrollRef.current.scrollTop;
+    }
     if (rafRef.current != null) return;
     rafRef.current = window.requestAnimationFrame(() => {
       rafRef.current = null;
-      if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
+      if (scrollRef.current) {
+        liveScrollTopRef.current = scrollRef.current.scrollTop;
+        setScrollTop(scrollRef.current.scrollTop);
+      }
     });
   };
 
@@ -384,6 +466,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               onChange={(e) => {
                 setFolderFilter(e.target.value);
                 if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                liveScrollTopRef.current = 0;
+                setScrollTop(0);
               }}
               className="max-w-56 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-xs outline-none"
               title="Filter duplicates by Folder"
@@ -402,6 +486,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 setYearFilter(e.target.value);
                 setMonthFilter("all");
                 if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                liveScrollTopRef.current = 0;
+                setScrollTop(0);
               }}
               className="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-xs outline-none"
               title="Filter duplicates by Year"
@@ -419,6 +505,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               onChange={(e) => {
                 setMonthFilter(e.target.value);
                 if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                liveScrollTopRef.current = 0;
+                setScrollTop(0);
               }}
               className="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-xs outline-none"
               title="Filter duplicates by Month"

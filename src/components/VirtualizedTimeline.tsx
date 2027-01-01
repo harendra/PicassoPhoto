@@ -1,4 +1,4 @@
-import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Asset, GridLayout } from "../types";
 import { PhotoTile } from "./PhotoTile";
 
@@ -27,6 +27,8 @@ interface VirtualizedTimelineProps {
   gridLayout: GridLayout;
   thumbSize: number;
   selectedIdSet: Set<string>;
+  anchorAssetId?: string | null;
+  layoutTrigger?: unknown;
   groupBursts: boolean;
   showQualityBadges: boolean;
   topSlot?: React.ReactNode;
@@ -76,6 +78,8 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       gridLayout,
       thumbSize,
       selectedIdSet,
+      anchorAssetId,
+      layoutTrigger,
       groupBursts,
       showQualityBadges,
       topSlot,
@@ -91,8 +95,30 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
     const contentRef = useRef<HTMLDivElement | null>(null);
     const [viewport, setViewport] = useState({ width: 1000, height: 700 });
     const [scrollTop, setScrollTop] = useState(0);
+    const liveScrollTopRef = useRef<number>(0);
     const rafRef = useRef<number | null>(null);
     const lastReportedDateRef = useRef<string>("");
+    const anchorAssetIdRef = useRef<string | null | undefined>(anchorAssetId);
+    anchorAssetIdRef.current = anchorAssetId;
+    const prevLayoutRef = useRef<{
+      dayGroups: DayGroup[];
+      width: number;
+      thumbSize: number;
+      gridLayout: GridLayout;
+      rows: VirtualRow[];
+      assetOffsets: Map<string, { top: number; height: number }>;
+      topSlotOffset: number;
+      viewportHeight: number;
+    } | null>(null);
+
+    // Measure immediately before paint when a known layout toggle (like opening/closing the sidebar) occurs
+    useLayoutEffect(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const nextW = Math.max(320, el.clientWidth - 40);
+      const nextH = Math.max(300, el.clientHeight);
+      setViewport((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
+    }, [layoutTrigger]);
 
     // Track scroll container dimensions cleanly with resize debounce so fullscreen transitions
     // don't repeatedly recompute 60k+ layout rows mid-animation
@@ -117,10 +143,11 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       };
     }, []);
 
-    // Precompute virtual rows & year-offset map whenever layout, width, or groups change
-    const { rows, totalHeight, yearOffsets } = useMemo(() => {
+    // Precompute virtual rows, year-offset map & O(1) asset-offset map whenever layout, width, or groups change
+    const { rows, totalHeight, yearOffsets, assetOffsets } = useMemo(() => {
       const built: VirtualRow[] = [];
       const yOffsets = new Map<string, number>();
+      const aOffsets = new Map<string, { top: number; height: number }>();
       const containerW = viewport.width;
       let y = 0;
 
@@ -149,6 +176,9 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
           const tileW = Math.floor((containerW - GAP * (cols - 1)) / cols);
           for (let i = 0; i < grp.items.length; i += cols) {
             const slice = grp.items.slice(i, i + cols);
+            for (const asset of slice) {
+              aOffsets.set(asset.id, { top: y, height: tileW });
+            }
             built.push({
               kind: "photos",
               key: `sq-${grp.dayKey}-${i}`,
@@ -174,6 +204,9 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             // Keep incomplete last row at target height instead of stretching 1 photo giant
             const rowH = isLastRow ? Math.min(targetRowH, rawH) : Math.max(90, Math.min(targetRowH * 1.45, rawH));
             const roundedH = Math.round(rowH);
+            for (const { asset } of rowItems) {
+              aOffsets.set(asset.id, { top: y, height: roundedH });
+            }
             built.push({
               kind: "photos",
               key: `jf-${grp.dayKey}-${rowIdx}`,
@@ -210,8 +243,87 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
         y += 14; // spacing between days
       }
 
-      return { rows: built, totalHeight: y, yearOffsets: yOffsets };
+      return { rows: built, totalHeight: y, yearOffsets: yOffsets, assetOffsets: aOffsets };
     }, [dayGroups, gridLayout, thumbSize, viewport.width]);
+
+    // Synchronously anchor scroll position before paint whenever geometry reflows
+    // (opening/closing Photo Info sidebar, resizing window, changing thumbnail size or grid layout)
+    // so the clicked/visible photo stays right in view instead of jumping to another part of the library.
+    useLayoutEffect(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const newTopSlotOffset = contentRef.current?.offsetTop || 0;
+      const prev = prevLayoutRef.current;
+
+      if (
+        prev &&
+        prev.dayGroups === dayGroups &&
+        (prev.width !== viewport.width || prev.thumbSize !== thumbSize || prev.gridLayout !== gridLayout)
+      ) {
+        const prevScroll = liveScrollTopRef.current;
+        const curViewportH = el.clientHeight || viewport.height;
+        let nextScrollTop: number | null = null;
+
+        // Priority 1: Keep the clicked/selected photo pinned at its exact viewport vertical offset
+        const preferredId = anchorAssetIdRef.current;
+        if (preferredId) {
+          const prevPos = prev.assetOffsets.get(preferredId);
+          const nextPos = assetOffsets.get(preferredId);
+          if (prevPos && nextPos) {
+            const prevOffsetInView = prev.topSlotOffset + prevPos.top - prevScroll;
+            const wasInView =
+              prevOffsetInView + prevPos.height >= -24 && prevOffsetInView <= prev.viewportHeight + 24;
+            if (wasInView) {
+              const maxOffset = Math.max(8, curViewportH - nextPos.height - 8);
+              const targetOffset = Math.max(8, Math.min(prevOffsetInView, maxOffset));
+              nextScrollTop = Math.max(0, Math.round(newTopSlotOffset + nextPos.top - targetOffset));
+            }
+          }
+        }
+
+        // Priority 2: Otherwise anchor to the first visible photo at the top of the viewport
+        if (nextScrollTop === null && prevScroll > 0 && prev.rows.length > 0) {
+          const prevRel = Math.max(0, prevScroll - prev.topSlotOffset);
+          let a = 0;
+          let b = prev.rows.length - 1;
+          while (a < b) {
+            const m = (a + b) >> 1;
+            if (prev.rows[m].top + prev.rows[m].height < prevRel) a = m + 1;
+            else b = m;
+          }
+          let anchorRow: VirtualRow | undefined = prev.rows[a];
+          if (anchorRow && anchorRow.kind === "header" && a + 1 < prev.rows.length) {
+            anchorRow = prev.rows[a + 1];
+          }
+          if (anchorRow && anchorRow.kind === "photos" && anchorRow.items.length > 0) {
+            const topAssetId = anchorRow.items[0].asset.id;
+            const nextPos = assetOffsets.get(topAssetId);
+            if (nextPos) {
+              const prevOffsetInView = prev.topSlotOffset + anchorRow.top - prevScroll;
+              nextScrollTop = Math.max(0, Math.round(newTopSlotOffset + nextPos.top - prevOffsetInView));
+            }
+          }
+        }
+
+        if (nextScrollTop !== null) {
+          el.scrollTop = nextScrollTop;
+          const actualTop = el.scrollTop;
+          liveScrollTopRef.current = actualTop;
+          setScrollTop(actualTop);
+        }
+      }
+
+      prevLayoutRef.current = {
+        dayGroups,
+        width: viewport.width,
+        thumbSize,
+        gridLayout,
+        rows,
+        assetOffsets,
+        topSlotOffset: newTopSlotOffset,
+        viewportHeight: el.clientHeight || viewport.height,
+      };
+    }, [rows, assetOffsets, dayGroups, viewport.width, viewport.height, thumbSize, gridLayout]);
 
     useImperativeHandle(
       ref,
@@ -222,6 +334,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             const topSlotH = contentRef.current?.offsetTop || 0;
             const targetTop = Math.max(0, topSlotH + offset - 8);
             const distance = Math.abs(targetTop - scrollRef.current.scrollTop);
+            liveScrollTopRef.current = targetTop;
             scrollRef.current.scrollTo({
               top: targetTop,
               behavior: distance > 4000 ? "auto" : "smooth",
@@ -231,6 +344,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
         scrollToTop() {
           if (scrollRef.current) {
             scrollRef.current.scrollTop = 0;
+            liveScrollTopRef.current = 0;
             setScrollTop(0);
           }
         },
@@ -289,10 +403,14 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
     }, [rows, relScrollTop, onVisibleDateChange]);
 
     const handleScroll = () => {
+      if (scrollRef.current) {
+        liveScrollTopRef.current = scrollRef.current.scrollTop;
+      }
       if (rafRef.current != null) return;
       rafRef.current = window.requestAnimationFrame(() => {
         rafRef.current = null;
         if (scrollRef.current) {
+          liveScrollTopRef.current = scrollRef.current.scrollTop;
           setScrollTop(scrollRef.current.scrollTop);
         }
       });
