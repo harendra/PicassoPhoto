@@ -2,6 +2,27 @@
 
 ## Change Log
 
+### 2027-01-01 19:30:40 +09:00
+- **Camera Import Copy Benchmark (`F:\DCIM` Nikon Z 8 USB exFAT Card -> `D:\Photos3` WD 6 TB SATA HDD)**:
+  - Tested 17 configurations across cold uncached `.NEF` slices, sustained physical disk flushes (`sync_data()`), and cached/fast transfers:
+    - **Single-stream Native Win32 `CopyFileExW` (`1T`)** won overall: **55.83 MB/s (`53.24 MiB/s`)** under forced sustained HDD disk flushes (**+19.5%** faster than the `16x1MB` ring buffer at `46.71 MB/s` and **+15.8%** faster than `robocopy /MT:2` at `48.22 MB/s`), **78.36 MB/s (`74.73 MiB/s`)** on cold uncached SD reads (`99.6%` of the card's `79.06 MB/s` raw read ceiling), and **2,121.84 MB/s** on warm/NVMe cache (**3.7x** faster than the `16x1MB` ring buffer at `578.90 MB/s`).
+  - Identified three application-level bottlenecks causing real-world throughput drops:
+    1. **589 false-positive backward card seeks** on `F:\DCIM\105NCZ_8` (`276` size-collision groups across `2,050` Nikon Z 8 `.NEF` files due to padded/quantized RAW block sizes) triggered by `seen_card_first_path`.
+    2. **Concurrent `LibraryWatcher` (`ReadDirectoryChangesW`) indexing on `D:` during active copy**, causing HDD head thrashing, RAW decoding, and SQLite lock contention while streaming writes.
+    3. **Per-file `create_dir_all` / `exists()` NTFS stat syscalls and per-chunk mutex locking** during the copy loop.
+- **Copy Engine & Halt/Resume Optimizations (`src-tauri/src/commands.rs`, `src-tauri/src/watcher.rs`, `src/lib/api.ts`, `src/components/ActionModals.tsx`)**:
+  - Replaced user-space chunk copying with native Win32 `kernel32!CopyFileExW` (`os_copy_file_with_progress`) with lock-free atomic byte progress (`200 ms` UI throttle), automatic kernel timestamp preservation, and instant mid-file `PROGRESS_CANCEL` cleanup.
+  - Added **Up-Front Pre-Flight Destination Resume & Duplicate Check** (executed *before* `copy_start` in `imports_start`, and reflected live in `imports_preview_source` / Camera Import modal):
+    - Scans destination subfolders up front via `fs::read_dir` and skips already-copied files in `O(1)` (`size + mtime` within exFAT 3s window, with content-fingerprint fallback) before copying only the remaining files.
+    - Detects truncated partial leftovers (`0 < dst_size < src_size` with matching 64 KB header) from force-stopped runs and cleanly replaces them in place without creating `_xxxxxx` duplicates, while still protecting genuinely different files via safe suffix renaming.
+    - Runs post-copy library indexing whenever `final_copied > 0 || final_skipped > 0` so files copied before an earlier halt are also indexed on resume.
+  - Replaced size-only library collision checks with `(canonical_stem_lower, file_size_bytes)` + fast content fingerprint (`load_library_dup_index`), eliminating all 589 spurious backward card seeks on brand-new camera RAWs.
+  - Added RAII `WatcherPauseGuard` (`LibraryWatcher::pause_guard`) to suppress live `ReadDirectoryChangesW` per-file indexing while bulk import copy + batch scan is active.
+- **Rebuilt Windows Release Binaries**:
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 10.54 MB (`11,052,544` bytes), SHA256: `185C23F471AF7D9CF65AAEF3DA8BFFC98B15235199D1714CCDDE415A0446F110`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 4.95 MB (`5,190,393` bytes), SHA256: `1AFC51197F334144F62BB6A283524936003725ACD3E5A938FF5FC350C8495A57`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 6.27 MB (`6,574,080` bytes), SHA256: `BF1198493F835AA071023ACA2C660D426CF7C7CC43840C9B8D6EA39BDB3AB41F`
+
 ### 2027-01-01 18:49:40 +09:00
 - **Rebuilt Windows Release Binaries (Commit `f005dd7` — "Faster copy")**:
   - Rebuilt frontend (`tsc && vite build`) and Rust Tauri backend + installers (`npm run tauri:build:win`).

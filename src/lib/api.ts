@@ -341,11 +341,20 @@ export const desktopApi = {
     return tauriInvoke<DetectedCameraCard[]>("imports_detect_camera_cards");
   },
 
-  async previewImportSource(sourceDrive: string, skipDuplicates: boolean): Promise<ImportSourcePreview | null> {
+  async previewImportSource(
+    sourceDrive: string,
+    skipDuplicates: boolean,
+    targetRootPath?: string,
+    folderStructure?: string,
+    albumName?: string
+  ): Promise<ImportSourcePreview | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke<ImportSourcePreview>("imports_preview_source", {
       sourceDrive,
       skipDuplicates,
+      targetRootPath: targetRootPath?.trim() || null,
+      folderStructure: folderStructure || null,
+      albumName: albumName?.trim() || null,
     });
   },
 

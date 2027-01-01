@@ -4,17 +4,41 @@ use crate::models::FsDeltaEvent;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use tauri::{AppHandle, Emitter};
+
+pub struct WatcherPauseGuard {
+    paused_count: Arc<AtomicUsize>,
+}
+
+impl Drop for WatcherPauseGuard {
+    fn drop(&mut self) {
+        self.paused_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct LibraryWatcher {
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    paused_count: Arc<AtomicUsize>,
 }
 
 impl LibraryWatcher {
     pub fn new() -> Self {
         Self {
             watchers: Mutex::new(HashMap::new()),
+            paused_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Temporarily suppress live watcher indexing while bulk Camera Import copying is active
+    /// so destination HDD/SSD writes never contend with per-chunk ReadDirectoryChangesW scans.
+    pub fn pause_guard(&self) -> WatcherPauseGuard {
+        self.paused_count.fetch_add(1, Ordering::SeqCst);
+        WatcherPauseGuard {
+            paused_count: Arc::clone(&self.paused_count),
         }
     }
 
@@ -28,7 +52,11 @@ impl LibraryWatcher {
         is_recursive: bool,
     ) -> Result<(), String> {
         let fid = folder_id.clone();
+        let paused_flag = Arc::clone(&self.paused_count);
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if paused_flag.load(Ordering::Relaxed) > 0 {
+                return;
+            }
             let Ok(event) = res else {
                 return;
             };

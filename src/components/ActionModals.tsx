@@ -123,9 +123,17 @@ export const ImportModal: React.FC<{
     const seq = ++previewSeqRef.current;
     setIsScanningSource(true);
     setSourcePreviewError(null);
+    const trimmedDest = targetRootPath.trim();
+    const trimmedAlbum = folderStructure !== "YYYY/MM/DD" ? albumName.trim() : "";
     const timer = window.setTimeout(() => {
       desktopApi
-        .previewImportSource(trimmed, skipDuplicates)
+        .previewImportSource(
+          trimmed,
+          skipDuplicates,
+          trimmedDest || undefined,
+          folderStructure,
+          trimmedAlbum || undefined
+        )
         .then((res) => {
           if (previewSeqRef.current !== seq) return;
           setSourcePreview(res);
@@ -139,7 +147,7 @@ export const ImportModal: React.FC<{
         });
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [sourceDrive, skipDuplicates]);
+  }, [sourceDrive, skipDuplicates, targetRootPath, folderStructure, albumName]);
 
   // 3. Check if destination is in library & whether AlbumName already exists
   React.useEffect(() => {
@@ -363,9 +371,9 @@ export const ImportModal: React.FC<{
                       </span>
                     )}
                   </div>
-                  {skipDuplicates && sourcePreview.duplicateCount > 0 && (
+                  {sourcePreview.duplicateCount > 0 && (
                     <span className="text-[10px] text-[var(--text-muted)]">
-                      {sourcePreview.duplicateCount.toLocaleString()} already in library skipped (
+                      {sourcePreview.duplicateCount.toLocaleString()} already copied / in library skipped (
                       {formatBytes(sourcePreview.duplicateBytes)})
                     </span>
                   )}
