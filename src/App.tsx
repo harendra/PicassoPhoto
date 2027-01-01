@@ -75,7 +75,11 @@ import {
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
 import { MetadataPanel } from "./components/MetadataPanel";
-import { VirtualizedTimeline, VirtualizedTimelineHandle } from "./components/VirtualizedTimeline";
+import {
+  VirtualizedTimeline,
+  VirtualizedTimelineHandle,
+  VisibleDateInfo,
+} from "./components/VirtualizedTimeline";
 import {
   AlbumsView,
   DuplicatesView,
@@ -107,10 +111,12 @@ export default function App() {
   const [activeSubfolderPath, setActiveSubfolderPath] = useState<string | null>(null);
   const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
+  const [selectedYear, setSelectedYear] = useState<string>("all");
+  const [activeScrollDate, setActiveScrollDate] = useState<VisibleDateInfo | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [qualityFilter, setQualityFilter] = useState<QualityTier | "all">("all");
   const [groupBursts, setGroupBursts] = useState(true);
-  const [showQualityBadges, setShowQualityBadges] = useState(true);
+  const [showQualityBadges, setShowQualityBadges] = useState(false);
   const [cacheLimitGb, setCacheLimitGb] = useState(10);
 
   // Selection & Photo Tray
@@ -284,6 +290,17 @@ export default function App() {
     timelineRef.current?.scrollToTop();
   }, [folderBreadcrumbs]);
 
+  // All distinct years across the library (always populates the top Year dropdown even when filtered to one year)
+  const allLibraryYears = useMemo(() => {
+    const yrs = new Set<string>();
+    for (const a of assets) {
+      if (!a.isTrashed && a.effectiveDate.length >= 4) {
+        yrs.add(a.effectiveDate.slice(0, 4));
+      }
+    }
+    return Array.from(yrs).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  }, [assets]);
+
   // Filtered active assets
   const visibleAssets = useMemo(() => {
     let list = assets.filter((a) => !a.isTrashed);
@@ -293,6 +310,9 @@ export default function App() {
         return [];
       }
       list = list.filter((a) => a.folderId === activeFolderId && isDirectChildAsset(a.filePath, currentFolderPath));
+    } else if (viewMode === "chronological" && selectedYear !== "all") {
+      // Restrict Timeline view strictly to the selected year from the top dropdown
+      list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
     }
     if (activeAlbum) {
       if (!activeAlbum.isSmart) {
@@ -303,7 +323,8 @@ export default function App() {
         list = list.filter((a) => a.qualityTier === "low" || a.qualityTier === "mid");
       }
     }
-    if (qualityFilter !== "all") {
+    // Quality computation/filtering is ONLY active in Folder View when Quality mode is turned on
+    if (viewMode === "folders" && showQualityBadges && qualityFilter !== "all") {
       list = list.filter((a) => a.qualityTier === qualityFilter);
     }
     if (searchQuery.trim()) {
@@ -349,7 +370,18 @@ export default function App() {
       if (a.effectiveDate === b.effectiveDate) return 0;
       return a.effectiveDate < b.effectiveDate ? -1 : 1;
     });
-  }, [assets, viewMode, activeFolderId, currentFolderPath, activeAlbum, qualityFilter, searchQuery, groupBursts]);
+  }, [
+    assets,
+    viewMode,
+    activeFolderId,
+    currentFolderPath,
+    selectedYear,
+    activeAlbum,
+    showQualityBadges,
+    qualityFilter,
+    searchQuery,
+    groupBursts,
+  ]);
 
   // Group by Year -> Month -> Day (F5)
   const dayGroups = useMemo(() => {
@@ -593,17 +625,18 @@ export default function App() {
 
         {/* Quick Controls */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {viewMode === "chronological" && availableYears.length > 0 && (
+          {viewMode === "chronological" && allLibraryYears.length > 0 && (
             <select
-              onChange={(e) => e.target.value && jumpToYear(e.target.value)}
-              defaultValue=""
+              value={selectedYear}
+              onChange={(e) => {
+                setSelectedYear(e.target.value);
+                timelineRef.current?.scrollToTop();
+              }}
               className="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2 py-1.5 text-xs outline-none"
-              title="Year Picker (F5)"
+              title="Filter Timeline by Year (Default: All Years)"
             >
-              <option value="" disabled>
-                Year...
-              </option>
-              {availableYears.map((y) => (
+              <option value="all">All Years</option>
+              {allLibraryYears.map((y) => (
                 <option key={y} value={y}>
                   {y}
                 </option>
@@ -623,17 +656,24 @@ export default function App() {
             <Layers className="w-3.5 h-3.5" /> Bursts
           </button>
 
-          <button
-            onClick={() => setShowQualityBadges((v) => !v)}
-            title="Toggle Hi / Mid / Low Quality Badges (F14)"
-            className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
-              showQualityBadges
-                ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-300"
-                : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" /> Quality
-          </button>
+          {viewMode === "folders" && (
+            <button
+              onClick={() =>
+                setShowQualityBadges((v) => {
+                  if (v) setQualityFilter("all");
+                  return !v;
+                })
+              }
+              title="Toggle Hi / Mid / Low Quality Badges & Filter (Folder View only, off by default)"
+              className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
+                showQualityBadges
+                  ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-300"
+                  : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Quality
+            </button>
+          )}
 
           <button
             onClick={() => setGridLayout((l) => (l === "justified" ? "square" : "justified"))}
@@ -841,9 +881,10 @@ export default function App() {
                 thumbSize={thumbSize}
                 selectedIdSet={selectedIdSet}
                 groupBursts={groupBursts}
-                showQualityBadges={showQualityBadges}
+                showQualityBadges={viewMode === "folders" && showQualityBadges}
                 onTileClick={handleTileClick}
                 onTileDoubleClick={handleOpenAsset}
+                onVisibleDateChange={setActiveScrollDate}
                 topSlot={
                   <>
                     {/* Filter Strip */}
@@ -857,19 +898,36 @@ export default function App() {
                             </button>
                           </span>
                         )}
-                        {(["all", "hi", "mid", "low"] as const).map((tier) => (
-                          <button
-                            key={tier}
-                            onClick={() => setQualityFilter(tier)}
-                            className={`px-2.5 py-1 rounded-full capitalize font-medium border ${
-                              qualityFilter === tier
-                                ? "bg-blue-600 text-white border-blue-500"
-                                : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                            }`}
-                          >
-                            {tier === "all" ? "All Quality" : `${tier.toUpperCase()} Focus`}
-                          </button>
-                        ))}
+                        {viewMode === "chronological" && selectedYear !== "all" && (
+                          <span className="px-2.5 py-1 rounded-full bg-blue-600/20 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1.5">
+                            Year: {selectedYear}
+                            <button
+                              onClick={() => {
+                                setSelectedYear("all");
+                                timelineRef.current?.scrollToTop();
+                              }}
+                              className="hover:text-white"
+                              title="Show All Years"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {viewMode === "folders" &&
+                          showQualityBadges &&
+                          (["all", "hi", "mid", "low"] as const).map((tier) => (
+                            <button
+                              key={tier}
+                              onClick={() => setQualityFilter(tier)}
+                              className={`px-2.5 py-1 rounded-full capitalize font-medium border ${
+                                qualityFilter === tier
+                                  ? "bg-blue-600 text-white border-blue-500"
+                                  : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                              }`}
+                            >
+                              {tier === "all" ? "All Quality" : `${tier.toUpperCase()} Focus`}
+                            </button>
+                          ))}
                       </div>
                       <span className="text-[var(--text-muted)]">
                         {visibleAssets.length.toLocaleString()} items in view
@@ -1058,18 +1116,44 @@ export default function App() {
                 }
               />
 
-              {/* Google Photos-Style Right-Edge Year Scroller (F5) */}
+              {/* Google Photos-Style Right-Edge Year & Live Month Scroller (F5) */}
               {viewMode === "chronological" && availableYears.length > 0 && (
-                <div className="w-12 shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-panel)]/50 flex flex-col items-center justify-start gap-1 py-3 overflow-y-auto">
-                  {availableYears.map((y) => (
-                    <button
-                      key={y}
-                      onClick={() => jumpToYear(y)}
-                      className="text-[10px] font-mono text-[var(--text-secondary)] hover:text-blue-400 hover:font-bold px-1 py-0.5 rounded shrink-0"
-                    >
-                      {y}
-                    </button>
-                  ))}
+                <div className="w-16 shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-panel)]/70 flex flex-col items-center py-2.5 gap-2">
+                  {/* Live Scrolled Year & Month Indicator */}
+                  {activeScrollDate && (
+                    <div className="w-13 px-1 py-1.5 rounded-lg bg-blue-600/20 border border-blue-500/50 text-center shrink-0">
+                      <div className="text-[11px] font-bold font-mono text-blue-300 leading-tight">
+                        {activeScrollDate.year}
+                      </div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-white leading-tight mt-0.5">
+                        {activeScrollDate.monthLabel}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex-1 w-full flex flex-col items-center justify-start gap-1 overflow-y-auto px-1">
+                    {availableYears.map((y) => {
+                      const isCurrent = activeScrollDate?.year === y;
+                      return (
+                        <button
+                          key={y}
+                          onClick={() => jumpToYear(y)}
+                          className={`w-full text-[10px] font-mono px-1 py-1 rounded transition shrink-0 flex flex-col items-center leading-tight ${
+                            isCurrent
+                              ? "bg-blue-600 text-white font-bold shadow-sm"
+                              : "text-[var(--text-secondary)] hover:text-blue-400 hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <span>{y}</span>
+                          {isCurrent && activeScrollDate && (
+                            <span className="text-[9px] font-sans font-semibold text-blue-100">
+                              {activeScrollDate.monthLabel}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1143,16 +1227,18 @@ export default function App() {
           >
             <Play className="w-3.5 h-3.5" /> Slideshow
           </button>
-          <button
-            onClick={() => {
-              const lowMid = assets.filter((a) => !a.isTrashed && (a.qualityTier === "low" || a.qualityTier === "mid"));
-              if (lowMid.length === 0) notify("No Low or Mid quality images found.");
-              else setPendingDelete({ assets: lowMid });
-            }}
-            className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 flex items-center gap-1"
-          >
-            Cleanup Low/Mid
-          </button>
+          {viewMode === "folders" && showQualityBadges && (
+            <button
+              onClick={() => {
+                const lowMid = visibleAssets.filter((a) => !a.isTrashed && (a.qualityTier === "low" || a.qualityTier === "mid"));
+                if (lowMid.length === 0) notify("No Low or Mid quality images in this folder.");
+                else setPendingDelete({ assets: lowMid });
+              }}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 flex items-center gap-1"
+            >
+              Cleanup Low/Mid
+            </button>
+          )}
           <button
             disabled={selectedIds.length === 0}
             onClick={() => requestDeleteByIds(selectedIds)}

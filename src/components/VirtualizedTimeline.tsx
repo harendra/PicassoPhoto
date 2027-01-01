@@ -9,6 +9,14 @@ export interface DayGroup {
   items: Asset[];
 }
 
+export interface VisibleDateInfo {
+  year: string;
+  monthNum: string;
+  monthLabel: string;
+}
+
+const MONTH_ABBR = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 export interface VirtualizedTimelineHandle {
   scrollToYear: (year: string) => void;
   scrollToTop: () => void;
@@ -24,13 +32,27 @@ interface VirtualizedTimelineProps {
   topSlot?: React.ReactNode;
   onTileClick: (asset: Asset, e: React.MouseEvent) => void;
   onTileDoubleClick: (asset: Asset) => void;
+  onVisibleDateChange?: (info: VisibleDateInfo | null) => void;
 }
 
 type VirtualRow =
-  | { kind: "header"; key: string; year: string; label: string; count: number; top: number; height: number }
+  | {
+      kind: "header";
+      key: string;
+      year: string;
+      monthNum: string;
+      monthLabel: string;
+      label: string;
+      count: number;
+      top: number;
+      height: number;
+    }
   | {
       kind: "photos";
       key: string;
+      year: string;
+      monthNum: string;
+      monthLabel: string;
       items: Array<{ asset: Asset; width: number; height: number }>;
       top: number;
       height: number;
@@ -57,6 +79,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       topSlot,
       onTileClick,
       onTileDoubleClick,
+      onVisibleDateChange,
     },
     ref
   ) => {
@@ -65,21 +88,29 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
     const [viewport, setViewport] = useState({ width: 1000, height: 700 });
     const [scrollTop, setScrollTop] = useState(0);
     const rafRef = useRef<number | null>(null);
+    const lastReportedDateRef = useRef<string>("");
 
-    // Track scroll container dimensions cleanly
+    // Track scroll container dimensions cleanly with resize debounce so fullscreen transitions
+    // don't repeatedly recompute 60k+ layout rows mid-animation
     useEffect(() => {
       const el = scrollRef.current;
       if (!el) return;
-      const update = () => {
-        setViewport({
-          width: Math.max(320, el.clientWidth - 40), // account for px-5 horizontal padding
-          height: Math.max(300, el.clientHeight),
-        });
+      let resizeTimer: number | null = null;
+      const applySize = () => {
+        const nextW = Math.max(320, el.clientWidth - 40);
+        const nextH = Math.max(300, el.clientHeight);
+        setViewport((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
       };
-      update();
-      const ro = new ResizeObserver(update);
+      applySize();
+      const ro = new ResizeObserver(() => {
+        if (resizeTimer != null) window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(applySize, 120);
+      });
       ro.observe(el);
-      return () => ro.disconnect();
+      return () => {
+        if (resizeTimer != null) window.clearTimeout(resizeTimer);
+        ro.disconnect();
+      };
     }, []);
 
     // Precompute virtual rows & year-offset map whenever layout, width, or groups change
@@ -90,6 +121,9 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       let y = 0;
 
       for (const grp of dayGroups) {
+        const monthNum = grp.dayKey.slice(5, 7);
+        const monthIdx = parseInt(monthNum, 10);
+        const monthLabel = MONTH_ABBR[monthIdx] || monthNum;
         if (!yOffsets.has(grp.year)) {
           yOffsets.set(grp.year, y);
         }
@@ -97,6 +131,8 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
           kind: "header",
           key: `hdr-${grp.dayKey}`,
           year: grp.year,
+          monthNum,
+          monthLabel,
           label: grp.label,
           count: grp.items.length,
           top: y,
@@ -112,6 +148,9 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             built.push({
               kind: "photos",
               key: `sq-${grp.dayKey}-${i}`,
+              year: grp.year,
+              monthNum,
+              monthLabel,
               items: slice.map((asset) => ({ asset, width: tileW, height: tileW })),
               top: y,
               height: tileW + GAP,
@@ -134,6 +173,9 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             built.push({
               kind: "photos",
               key: `jf-${grp.dayKey}-${rowIdx}`,
+              year: grp.year,
+              monthNum,
+              monthLabel,
               items: rowItems.map(({ asset, ratio }) => ({
                 asset,
                 width: Math.max(56, Math.round(roundedH * ratio)),
@@ -211,6 +253,36 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       endIdx++;
     }
     const visibleRows = rows.slice(startIdx, endIdx);
+
+    // Report the Year & Month at the top of the current scroll viewport (O(log N), fires only on month/year change)
+    useEffect(() => {
+      if (!onVisibleDateChange) return;
+      if (rows.length === 0) {
+        if (lastReportedDateRef.current !== "") {
+          lastReportedDateRef.current = "";
+          onVisibleDateChange(null);
+        }
+        return;
+      }
+      const probeY = relScrollTop + 24;
+      let a = 0;
+      let b = rows.length - 1;
+      while (a < b) {
+        const m = (a + b) >> 1;
+        if (rows[m].top + rows[m].height < probeY) a = m + 1;
+        else b = m;
+      }
+      const topRow = rows[a] || rows[0];
+      const sig = `${topRow.year}-${topRow.monthNum}`;
+      if (sig !== lastReportedDateRef.current) {
+        lastReportedDateRef.current = sig;
+        onVisibleDateChange({
+          year: topRow.year,
+          monthNum: topRow.monthNum,
+          monthLabel: topRow.monthLabel,
+        });
+      }
+    }, [rows, relScrollTop, onVisibleDateChange]);
 
     const handleScroll = () => {
       if (rafRef.current != null) return;

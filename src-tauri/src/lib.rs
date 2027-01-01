@@ -152,6 +152,68 @@ pub fn run() {
                                 }
                                 _ => None,
                             }
+                        } else if variant == "preview" && is_browser_renderable {
+                            // FastStone-speed ZERO-COPY path: serve standard JPEGs/PNGs/WebPs (<= 25 MB) directly
+                            // to WebView2's native libjpeg-turbo SIMD decoder (zero Rust decode/resize/re-encode!)
+                            let direct_ok = fs::metadata(&fp)
+                                .map(|m| m.len() <= 25 * 1024 * 1024)
+                                .unwrap_or(false);
+                            if direct_ok {
+                                fs::read(&fp)
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|b| (b, mime_type, "public, max-age=31536000, immutable"))
+                            } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
+                                std::path::Path::new(&fp),
+                                &media_type,
+                                orientation,
+                                &state.db.cache_dir,
+                                &asset_id,
+                                variant,
+                            ) {
+                                fs::read(cached)
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|b| (b, "image/jpeg".to_string(), "public, max-age=86400"))
+                            } else {
+                                fs::read(&fp)
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|b| (b, mime_type, "public, max-age=3600"))
+                            }
+                        } else if variant == "preview" && media_type == "raw" && orientation <= 1 {
+                            // Instant in-memory RAW embedded JPEG extraction (no blocking disk flush before responding!)
+                            if let Some(jpeg_bytes) =
+                                media::extract_embedded_jpeg_from_raw(std::path::Path::new(&fp))
+                            {
+                                let out_dir = state.db.cache_dir.join("preview");
+                                let out_path = out_dir.join(format!("{}.jpg", asset_id));
+                                let bg_bytes = jpeg_bytes.clone();
+                                std::thread::spawn(move || {
+                                    if fs::create_dir_all(&out_dir).is_ok() {
+                                        let _ = fs::write(&out_path, bg_bytes);
+                                    }
+                                });
+                                Some((
+                                    jpeg_bytes,
+                                    "image/jpeg".to_string(),
+                                    "public, max-age=31536000, immutable",
+                                ))
+                            } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
+                                std::path::Path::new(&fp),
+                                &media_type,
+                                orientation,
+                                &state.db.cache_dir,
+                                &asset_id,
+                                variant,
+                            ) {
+                                fs::read(cached)
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|b| (b, "image/jpeg".to_string(), "public, max-age=86400"))
+                            } else {
+                                None
+                            }
                         } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
                             std::path::Path::new(&fp),
                             &media_type,
@@ -164,35 +226,32 @@ pub fn run() {
                                 .ok()
                                 .filter(|b| !b.is_empty())
                                 .map(|b| (b, "image/jpeg".to_string(), "public, max-age=86400"))
-                        } else if is_browser_renderable {
-                            fs::read(&fp)
-                                .ok()
-                                .filter(|b| !b.is_empty())
-                                .map(|b| (b, mime_type, "public, max-age=3600"))
                         } else {
                             None
                         };
 
                     if let Some((bytes, content_type, cache_ctl)) = resolved {
-                        let resp = tauri::http::Response::builder()
+                        if let Ok(resp) = tauri::http::Response::builder()
                             .status(200)
                             .header("Content-Type", content_type)
                             .header("Access-Control-Allow-Origin", "*")
                             .header("Cache-Control", cache_ctl)
                             .body(bytes)
-                            .unwrap();
-                        responder.respond(resp);
-                        return;
+                        {
+                            responder.respond(resp);
+                            return;
+                        }
                     }
                 }
 
-                let resp = tauri::http::Response::builder()
+                if let Ok(resp) = tauri::http::Response::builder()
                     .status(404)
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Cache-Control", "no-store")
                     .body(Vec::new())
-                    .unwrap();
-                responder.respond(resp);
+                {
+                    responder.respond(resp);
+                }
             });
         })
         .setup(|app| {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   X,
   ChevronLeft,
@@ -50,6 +50,37 @@ const DEFAULT_EDIT: AssetEdit = {
   autoTone: false,
 };
 
+// Track previews already decoded in WebView2 cache so revisiting or stepping into a preloaded image is 0ms crisp
+const loadedPreviewIds = new Set<string>();
+
+// Serialize native OS fullscreen toggles so rapid Enter/Esc never races Win32 setFullscreen(true)/(false)
+let fullscreenQueue: Promise<void> = Promise.resolve();
+function setNativeFullscreen(enabled: boolean): Promise<void> {
+  fullscreenQueue = fullscreenQueue
+    .catch(() => {})
+    .then(async () => {
+      try {
+        if (isTauriRuntime()) {
+          const { getCurrentWindow } = await import("@tauri-apps/api/window");
+          const win = getCurrentWindow();
+          const currentlyFull = await win.isFullscreen();
+          if (currentlyFull !== enabled) {
+            await win.setFullscreen(enabled);
+          }
+        } else if (enabled) {
+          if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+            await document.documentElement.requestFullscreen();
+          }
+        } else if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+        }
+      } catch {
+        // Ignore OS fullscreen restrictions
+      }
+    });
+  return fullscreenQueue;
+}
+
 /**
  * True FastStone-style Full-Screen Photo Viewer:
  * - Enters native OS borderless fullscreen (covers taskbar & title bar completely)
@@ -70,7 +101,10 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   onOpenExternal,
 }) => {
   const [index, setIndex] = useState(initialIndex);
-  const [previewReadyId, setPreviewReadyId] = useState<string | null>(null);
+  const current = assets[index];
+  const [previewReadyId, setPreviewReadyId] = useState<string | null>(() =>
+    current && loadedPreviewIds.has(current.id) ? current.id : null
+  );
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [loupeActive, setLoupeActive] = useState(false);
@@ -88,57 +122,93 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const idleTimerRef = useRef<number | null>(null);
   const lastWheelRef = useRef(0);
   const holdTimerRef = useRef<number | null>(null);
+  const previewImgRef = useRef<HTMLImageElement | null>(null);
+  const preloadImgRef = useRef<HTMLImageElement | null>(null);
+  const closingRef = useRef(false);
 
-  const current = assets[index];
   const edit: AssetEdit = useMemo(() => ({ ...DEFAULT_EDIT, ...(current?.edit || {}) }), [current]);
+  const isPreviewReady = Boolean(current && (previewReadyId === current.id || loadedPreviewIds.has(current.id)));
 
-  // Enter true native OS fullscreen on mount, restore on unmount
-  useEffect(() => {
-    let active = true;
-    const enterFullscreen = async () => {
-      try {
-        if (isTauriRuntime()) {
-          const { getCurrentWindow } = await import("@tauri-apps/api/window");
-          await getCurrentWindow().setFullscreen(true);
-        } else if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-          await document.documentElement.requestFullscreen();
-        }
-      } catch {
-        // Ignore if OS blocks fullscreen
-      }
-    };
-    enterFullscreen();
-
-    return () => {
-      if (!active) return;
-      active = false;
-      (async () => {
-        try {
-          if (isTauriRuntime()) {
-            const { getCurrentWindow } = await import("@tauri-apps/api/window");
-            await getCurrentWindow().setFullscreen(false);
-          } else if (document.fullscreenElement && document.exitFullscreen) {
-            await document.exitFullscreen();
-          }
-        } catch {
-          // Ignore
-        }
-      })();
-    };
+  const cancelPreload = useCallback(() => {
+    if (preloadImgRef.current) {
+      preloadImgRef.current.onload = null;
+      preloadImgRef.current.onerror = null;
+      preloadImgRef.current.src = "";
+      preloadImgRef.current = null;
+    }
   }, []);
 
-  // Proactive adjacent-image look-ahead preloading (F6)
+  // Idempotent instant exit: abort pending preloads, unmount immediately (<16ms), and exit OS fullscreen cleanly
+  const handleClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    cancelPreload();
+    if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+    setNativeFullscreen(false);
+    onClose();
+  }, [cancelPreload, onClose]);
+
+  // Enter native OS fullscreen on mount, and guarantee exit on unmount
   useEffect(() => {
-    const preload = (i: number) => {
-      const target = assets[i];
-      if (!target || target.mediaType === "video") return;
+    setNativeFullscreen(true);
+    return () => {
+      cancelPreload();
+      if (!closingRef.current) {
+        closingRef.current = true;
+        setNativeFullscreen(false);
+      }
+    };
+  }, [cancelPreload]);
+
+  // Synchronously detect already-cached high-res preview images before paint (prevents stuck blurry thumbs)
+  useLayoutEffect(() => {
+    if (!current || current.mediaType === "video") return;
+    if (loadedPreviewIds.has(current.id)) {
+      setPreviewReadyId(current.id);
+      return;
+    }
+    const img = previewImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      loadedPreviewIds.add(current.id);
+      setPreviewReadyId(current.id);
+    }
+  }, [current]);
+
+  // Gentle, cancelable sequential look-ahead preloader: ONLY starts AFTER current high-res photo finishes,
+  // preloading index+1 then index-1 one at a time so Chromium's 6-connection pool is NEVER saturated!
+  useEffect(() => {
+    cancelPreload();
+    if (!current || !isPreviewReady || closingRef.current) return;
+
+    const queue = [assets[index + 1], assets[index - 1]].filter(
+      (a): a is Asset => Boolean(a && a.mediaType !== "video" && !loadedPreviewIds.has(a.id))
+    );
+    if (queue.length === 0) return;
+
+    let cancelled = false;
+    const loadNext = (pos: number) => {
+      if (cancelled || closingRef.current || pos >= queue.length) return;
+      const target = queue[pos];
       const img = new Image();
+      preloadImgRef.current = img;
+      img.onload = () => {
+        loadedPreviewIds.add(target.id);
+        if (!cancelled) loadNext(pos + 1);
+      };
+      img.onerror = () => {
+        if (!cancelled) loadNext(pos + 1);
+      };
       img.src = getAssetMediaUrl(target, "preview");
     };
-    preload(index + 1);
-    preload(index + 2);
-    preload(index - 1);
-  }, [assets, index]);
+
+    const timer = window.setTimeout(() => loadNext(0), 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      cancelPreload();
+    };
+  }, [assets, index, current, isPreviewReady, cancelPreload]);
 
   // Slideshow timer (F20)
   useEffect(() => {
@@ -151,11 +221,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     return () => window.clearInterval(timer);
   }, [slideshowPlaying, assets.length]);
 
-  const step = (delta: number) => {
-    setIndex((prev) => Math.max(0, Math.min(assets.length - 1, prev + delta)));
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  };
+  const step = useCallback(
+    (delta: number) => {
+      cancelPreload();
+      setIndex((prev) => Math.max(0, Math.min(assets.length - 1, prev + delta)));
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+    },
+    [assets.length, cancelPreload]
+  );
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -163,7 +237,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       if (!current) return;
       if (e.key === "Escape" || e.key === "F11" || e.key === "Enter") {
         e.preventDefault();
-        onClose();
+        handleClose();
       } else if (e.key === "ArrowRight") step(1);
       else if (e.key === "ArrowLeft") step(-1);
       else if (e.key === " ") {
@@ -189,7 +263,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, edit, assets.length]);
+  }, [current, edit, step, handleClose, onUpdateAsset, onSaveEdit, onOpenExternal, onRequestDelete]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -274,7 +348,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         onDoubleClick={() => {
           if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
           setLoupeActive(false);
-          onClose();
+          handleClose();
         }}
         onMouseDown={(e) => {
           if (current.mediaType === "video" || e.button !== 0) return;
@@ -305,9 +379,10 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           />
         ) : (
           <div className="relative w-screen h-screen flex items-center justify-center">
-            {/* Instant Zero-Flash Stage 1: Already-cached thumbnail appears in 0ms while crisp high-res preview loads */}
-            {previewReadyId !== current.id && (
+            {/* Instant Zero-Flash Stage 1: Cached thumbnail stays underneath ONLY until crisp high-res preview paints */}
+            {!isPreviewReady && (
               <img
+                key={`thumb-${current.id}`}
                 src={getAssetMediaUrl(current, "thumb")}
                 alt=""
                 draggable={false}
@@ -316,24 +391,30 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
                   transform: cssTransform,
                   transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
                 }}
-                className="absolute inset-0 w-screen h-screen object-contain"
+                className="absolute inset-0 z-0 w-screen h-screen object-contain"
               />
             )}
-            {/* Stage 2: High-resolution preview swaps in seamlessly once decoded */}
+            {/* Stage 2: Dedicated keyed high-resolution preview (never recycled across images, paints crisp on frame 0 when cached) */}
             <img
+              key={`preview-${current.id}`}
+              ref={previewImgRef}
               src={getAssetMediaUrl(current, "preview")}
               alt={current.fileName}
               draggable={false}
               decoding="async"
-              onLoad={() => setPreviewReadyId(current.id)}
+              fetchPriority="high"
+              onLoad={() => {
+                loadedPreviewIds.add(current.id);
+                setPreviewReadyId(current.id);
+              }}
               style={{
                 filter: cssFilter,
                 transform: cssTransform,
                 transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
-                transition: loupeActive ? "none" : "transform 160ms ease-out, opacity 90ms ease-out",
-                opacity: previewReadyId === current.id ? 1 : 0,
+                transition: loupeActive ? "none" : "transform 160ms ease-out",
+                opacity: isPreviewReady ? 1 : 0,
               }}
-              className="relative w-screen h-screen object-contain"
+              className="relative z-[1] w-screen h-screen object-contain"
             />
           </div>
         )}
@@ -483,7 +564,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           >
             <Trash2 className="w-4 h-4" />
           </button>
-          <button onClick={onClose} title="Exit Fullscreen (Esc / Double-click)" className="p-1.5 rounded-lg hover:bg-white/15 ml-1">
+          <button onClick={handleClose} title="Exit Fullscreen (Esc / Double-click)" className="p-1.5 rounded-lg hover:bg-white/15 ml-1">
             <X className="w-5 h-5" />
           </button>
         </div>

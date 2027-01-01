@@ -880,8 +880,8 @@ pub fn ensure_derivative(
 ) -> Result<(PathBuf, u32, u32, bool), String> {
     let max_edge = match variant {
         "thumb" => 320u32,
-        "preview" => 1600u32,
-        _ => 1600u32,
+        "preview" => 2048u32,
+        _ => 2048u32,
     };
     let out_dir = cache_dir.join(variant);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
@@ -900,11 +900,11 @@ pub fn ensure_derivative(
 
     match decode_image_with_raw_fallback(source_path, media_type) {
         Ok((raw_img, used_fallback)) => {
-            // AVX2 SIMD resize FIRST, then apply orientation on the resized image!
-            let resized = fast_resize_simd(&raw_img, max_edge, variant != "thumb");
+            // Fast AVX2 Bilinear SIMD resize FIRST (4x faster than Lanczos3 for interactive previews!), then orient
+            let resized = fast_resize_simd(&raw_img, max_edge, false);
             let oriented = apply_orientation(resized, orientation);
             let (rw, rh) = oriented.dimensions();
-            let bytes = encode_jpeg_bytes(&oriented, if variant == "thumb" { 80 } else { 88 })?;
+            let bytes = encode_jpeg_bytes(&oriented, if variant == "thumb" { 80 } else { 86 })?;
             fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
             Ok((out_path, rw, rh, used_fallback))
         }
