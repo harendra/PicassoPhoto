@@ -184,6 +184,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const holdTimerRef = useRef<number | null>(null);
   const cancelActiveDecodeRef = useRef<(() => void) | null>(null);
   const cancelPreloadRef = useRef<(() => void) | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const closingRef = useRef(false);
 
   const edit: AssetEdit = useMemo(() => ({ ...DEFAULT_EDIT, ...(current?.edit || {}) }), [current]);
@@ -198,10 +199,25 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     }
   }, []);
 
-  // Idempotent instant exit: abort pending decodes/preloads, unmount immediately (<16ms), and exit OS fullscreen cleanly
+  // Release HTML5 video decoder cleanly before unmounting to prevent WebView2 media-pipeline crashes
+  const teardownVideo = useCallback(() => {
+    const v = videoRef.current;
+    if (v) {
+      try {
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+  }, []);
+
+  // Idempotent instant exit: abort pending decodes/preloads, release video, unmount immediately (<16ms), and exit OS fullscreen cleanly
   const handleClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
+    teardownVideo();
     if (cancelActiveDecodeRef.current) {
       cancelActiveDecodeRef.current();
       cancelActiveDecodeRef.current = null;
@@ -211,12 +227,13 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     setNativeFullscreen(false);
     onClose();
-  }, [cancelPreload, onClose]);
+  }, [cancelPreload, teardownVideo, onClose]);
 
   // Enter native OS fullscreen on mount, and guarantee exit on unmount
   useEffect(() => {
     setNativeFullscreen(true);
     return () => {
+      teardownVideo();
       if (cancelActiveDecodeRef.current) {
         cancelActiveDecodeRef.current();
         cancelActiveDecodeRef.current = null;
@@ -227,7 +244,25 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         setNativeFullscreen(false);
       }
     };
-  }, [cancelPreload]);
+  }, [cancelPreload, teardownVideo]);
+
+  // Guarantee reliable autoplay whenever a video is opened or stepped into
+  useEffect(() => {
+    if (!current || current.mediaType !== "video") return;
+    const v = videoRef.current;
+    if (!v) return;
+    v.currentTime = 0;
+    const playPromise = v.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        // If WebView2 autoplay policy blocks unmuted playback, fall back to muted autoplay so playback still starts immediately
+        if (videoRef.current) {
+          videoRef.current.muted = true;
+          videoRef.current.play().catch(() => {});
+        }
+      });
+    }
+  }, [current]);
 
   // Double-buffered zero-blackout image loader:
   // Keeps the previous photo on screen with ZERO black flash while decoding the next photo offscreen via img.decode(),
@@ -363,7 +398,12 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       else if (e.key === "ArrowLeft") step(-1);
       else if (e.key === " ") {
         e.preventDefault();
-        setSlideshowPlaying((p) => !p);
+        if (current.mediaType === "video" && videoRef.current) {
+          if (videoRef.current.paused) videoRef.current.play().catch(() => {});
+          else videoRef.current.pause();
+        } else {
+          setSlideshowPlaying((p) => !p);
+        }
       } else if (e.key.toLowerCase() === "h") {
         onUpdateAsset(current.id, { isFavorite: !current.isFavorite });
       } else if (e.key.toLowerCase() === "p") {
@@ -492,10 +532,24 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       >
         {current.mediaType === "video" ? (
           <video
+            key={`video-${current.id}`}
+            ref={videoRef}
             src={getAssetMediaUrl(current, "original")}
-            poster={getAssetMediaUrl(current, "preview")}
+            poster={getAssetMediaUrl(current, "thumb")}
             controls
             autoPlay
+            playsInline
+            preload="auto"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              handleClose();
+            }}
+            onLoadedMetadata={(e) => {
+              const dur = e.currentTarget.duration;
+              if ((!current.durationMs || current.durationMs <= 0) && Number.isFinite(dur) && dur > 0) {
+                onUpdateAsset(current.id, { durationMs: Math.round(dur * 1000) });
+              }
+            }}
             className="w-screen h-screen object-contain bg-black"
           />
         ) : (

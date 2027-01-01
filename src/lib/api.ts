@@ -106,6 +106,24 @@ export function onThumbReady(assetId: string, cb: () => void): () => void {
   };
 }
 
+export interface ExportProgressEvent {
+  completed: number;
+  total: number;
+  currentFile: string;
+  done: boolean;
+}
+
+export async function subscribeExportProgress(
+  onProgress: (evt: ExportProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ExportProgressEvent>("library://export-progress", (e) => {
+    onProgress(e.payload);
+  });
+  return unlisten;
+}
+
 export async function subscribeThumbsUpdated(
   onUpdated: (assetIds: string[]) => void
 ): Promise<() => void> {
@@ -226,9 +244,16 @@ export const desktopApi = {
     return tauriInvoke("imports_run", { req });
   },
 
-  async exportResize(req: ExportResizeRequest): Promise<{ exportedCount: number; destinationDir: string } | null> {
+  async exportResize(
+    req: ExportResizeRequest
+  ): Promise<{ exportedCount: number; destinationDir: string; outputFiles: string[]; errors: string[] } | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke("assets_export_resize", { req });
+  },
+
+  async openFolderInExplorer(folderPath: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("folder_open_in_explorer", { folderPath });
   },
 
   async batchUpdate(payload: {
@@ -312,10 +337,14 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDuration(ms?: number): string {
-  if (!ms) return "00:00";
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60);
+  if (!ms || ms <= 0 || !Number.isFinite(ms)) return "Video";
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 

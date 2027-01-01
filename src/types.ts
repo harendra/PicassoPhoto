@@ -170,13 +170,21 @@ export interface ImportRequest {
 export interface ExportResizeRequest {
   assetIds: string[];
   destinationDir: string;
+  newSubfolderName?: string;
   maxLongestEdge?: number;
+  maxWidth?: number;
+  maxHeight?: number;
   scalePercent?: number;
-  format: "jpeg" | "webp" | "png";
+  resamplingMethod?: "lanczos3" | "catmull_rom" | "mitchell" | "area";
+  outputSharpening?: boolean;
+  format: "jpeg" | "webp" | "png" | "tiff";
   quality: number;
   targetMaxKb?: number;
   watermarkText?: string;
+  watermarkPosition?: "bottom_right" | "bottom_left" | "top_right" | "center";
+  watermarkOpacity?: number;
   filenameSuffix?: string;
+  conflictPolicy?: "rename" | "skip" | "overwrite";
   preventUpscale: boolean;
   preserveExif: boolean;
   stripGpsOnly: boolean;

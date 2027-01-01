@@ -198,6 +198,120 @@ export const ImportModal: React.FC<{
   );
 };
 
+interface SavedExportPreset {
+  id: string;
+  label: string;
+  mode: "edge" | "box" | "percent";
+  maxLongestEdge: number;
+  maxWidth: number;
+  maxHeight: number;
+  scalePercent: number;
+  resamplingMethod: "lanczos3" | "catmull_rom" | "mitchell" | "area";
+  format: "jpeg" | "webp" | "png" | "tiff";
+  quality: number;
+  targetMaxKb: string;
+  filenameSuffix: string;
+  watermarkText: string;
+  outputSharpening: boolean;
+}
+
+const BUILTIN_EXPORT_PRESETS: SavedExportPreset[] = [
+  {
+    id: "web-2048",
+    label: "Web 2048px",
+    mode: "edge",
+    maxLongestEdge: 2048,
+    maxWidth: 2048,
+    maxHeight: 2048,
+    scalePercent: 50,
+    resamplingMethod: "lanczos3",
+    format: "jpeg",
+    quality: 92,
+    targetMaxKb: "",
+    filenameSuffix: "_2048px",
+    watermarkText: "",
+    outputSharpening: true,
+  },
+  {
+    id: "social-1600",
+    label: "Social 1600px (<2 MB)",
+    mode: "edge",
+    maxLongestEdge: 1600,
+    maxWidth: 1600,
+    maxHeight: 1600,
+    scalePercent: 50,
+    resamplingMethod: "lanczos3",
+    format: "jpeg",
+    quality: 88,
+    targetMaxKb: "2000",
+    filenameSuffix: "_social",
+    watermarkText: "",
+    outputSharpening: true,
+  },
+  {
+    id: "4k-3840",
+    label: "4K Print 3840px",
+    mode: "edge",
+    maxLongestEdge: 3840,
+    maxWidth: 3840,
+    maxHeight: 2160,
+    scalePercent: 100,
+    resamplingMethod: "lanczos3",
+    format: "jpeg",
+    quality: 96,
+    targetMaxKb: "",
+    filenameSuffix: "_4k",
+    watermarkText: "",
+    outputSharpening: true,
+  },
+  {
+    id: "half-50",
+    label: "50% Scale",
+    mode: "percent",
+    maxLongestEdge: 2048,
+    maxWidth: 2048,
+    maxHeight: 2048,
+    scalePercent: 50,
+    resamplingMethod: "lanczos3",
+    format: "jpeg",
+    quality: 92,
+    targetMaxKb: "",
+    filenameSuffix: "_50pct",
+    watermarkText: "",
+    outputSharpening: true,
+  },
+];
+
+function computeDefaultExportDir(assets: Asset[]): string {
+  try {
+    const saved = window.localStorage.getItem("picasso:lastExportDir");
+    if (saved) return saved;
+  } catch {
+    // Ignore storage error
+  }
+  const fp = assets[0]?.filePath || "";
+  if (fp) {
+    const isWin = fp.includes("\\");
+    const sep = isWin ? "\\" : "/";
+    const idx = Math.max(fp.lastIndexOf("\\"), fp.lastIndexOf("/"));
+    if (idx > 0) {
+      return `${fp.slice(0, idx)}${sep}Resized`;
+    }
+  }
+  return "D:\\Exports\\Resized";
+}
+
+function loadCustomExportPresets(): SavedExportPreset[] {
+  try {
+    const raw = window.localStorage.getItem("picasso:exportPresets");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 /* ================= F7: RESIZE, EXPORT PRESETS & QUICK SHARE MODAL ================= */
 export const ExportResizeModal: React.FC<{
   assets: Asset[];
@@ -205,148 +319,433 @@ export const ExportResizeModal: React.FC<{
   onExecute: (req: ExportResizeRequest) => void;
   onCopyClipboard: (asset: Asset) => void;
 }> = ({ assets, onClose, onExecute, onCopyClipboard }) => {
-  const [destinationDir, setDestinationDir] = useState("D:\\Exports\\Web_2048px");
+  const [customPresets, setCustomPresets] = useState<SavedExportPreset[]>(loadCustomExportPresets);
+  const [destinationDir, setDestinationDir] = useState(() => computeDefaultExportDir(assets));
+  const [newSubfolderName, setNewSubfolderName] = useState("");
+  const [resizeMode, setResizeMode] = useState<"edge" | "box" | "percent">("edge");
   const [maxLongestEdge, setMaxLongestEdge] = useState(2048);
-  const [format, setFormat] = useState<"jpeg" | "webp" | "png">("jpeg");
-  const [quality, setQuality] = useState(93);
+  const [maxWidth, setMaxWidth] = useState(1920);
+  const [maxHeight, setMaxHeight] = useState(1080);
+  const [scalePercent, setScalePercent] = useState(50);
+  const [resamplingMethod, setResamplingMethod] = useState<"lanczos3" | "catmull_rom" | "mitchell" | "area">("lanczos3");
+  const [format, setFormat] = useState<"jpeg" | "webp" | "png" | "tiff">("jpeg");
+  const [quality, setQuality] = useState(92);
   const [targetMaxKb, setTargetMaxKb] = useState<string>("");
   const [watermarkText, setWatermarkText] = useState("");
-  const [filenameSuffix, setFilenameSuffix] = useState("_2048px");
+  const [watermarkPosition, setWatermarkPosition] = useState<"bottom_right" | "bottom_left" | "top_right" | "center">(
+    "bottom_right"
+  );
+  const [watermarkOpacity, setWatermarkOpacity] = useState(45);
+  const [filenameSuffix, setFilenameSuffix] = useState("_resized");
+  const [conflictPolicy, setConflictPolicy] = useState<"rename" | "skip" | "overwrite">("rename");
+  const [preventUpscale, setPreventUpscale] = useState(true);
+  const [outputSharpening, setOutputSharpening] = useState(true);
   const [preserveExif, setPreserveExif] = useState(true);
   const [stripGpsOnly, setStripGpsOnly] = useState(false);
   const [suppressDuplicateAlerts, setSuppressDuplicateAlerts] = useState(true);
 
+  const applyPreset = (p: SavedExportPreset) => {
+    setResizeMode(p.mode);
+    setMaxLongestEdge(p.maxLongestEdge);
+    setMaxWidth(p.maxWidth);
+    setMaxHeight(p.maxHeight);
+    setScalePercent(p.scalePercent);
+    setResamplingMethod(p.resamplingMethod);
+    setFormat(p.format);
+    setQuality(p.quality);
+    setTargetMaxKb(p.targetMaxKb);
+    setFilenameSuffix(p.filenameSuffix);
+    setWatermarkText(p.watermarkText);
+    setOutputSharpening(p.outputSharpening);
+  };
+
+  const handleSavePreset = () => {
+    const name = window.prompt("Name for this reusable export preset:", `Custom ${maxLongestEdge}px`);
+    if (!name || !name.trim()) return;
+    const next: SavedExportPreset = {
+      id: `custom-${Date.now()}`,
+      label: name.trim(),
+      mode: resizeMode,
+      maxLongestEdge,
+      maxWidth,
+      maxHeight,
+      scalePercent,
+      resamplingMethod,
+      format,
+      quality,
+      targetMaxKb,
+      filenameSuffix,
+      watermarkText,
+      outputSharpening,
+    };
+    const updated = [...customPresets, next];
+    setCustomPresets(updated);
+    try {
+      window.localStorage.setItem("picasso:exportPresets", JSON.stringify(updated));
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const imageCount = assets.filter((a) => a.mediaType !== "video").length;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-2xl rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <SlidersHorizontal className="w-4 h-4 text-blue-400" />
-            Resize & Export ({assets.length} photo{assets.length > 1 ? "s" : ""})
+            Resize & Export ({imageCount} photo{imageCount === 1 ? "" : "s"})
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-3.5 text-xs">
-          {/* Quick Presets */}
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              { label: "Web 2048px", edge: 2048, suffix: "_2048px", q: 93 },
-              { label: "Social 1600px (<2MB)", edge: 1600, suffix: "_social", q: 88, kb: "2000" },
-              { label: "4K Print 3840px", edge: 3840, suffix: "_4k", q: 96 },
-            ].map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                onClick={() => {
-                  setMaxLongestEdge(p.edge);
-                  setFilenameSuffix(p.suffix);
-                  setQuality(p.q);
-                  setTargetMaxKb(p.kb || "");
-                }}
-                className="px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] hover:bg-blue-600/20 border border-[var(--border-subtle)] text-[11px]"
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[var(--text-secondary)] font-medium">Destination Folder (Non-Destructive)</label>
-            <div className="flex gap-1.5">
-              <input
-                value={destinationDir}
-                onChange={(e) => setDestinationDir(e.target.value)}
-                className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
-              />
+        <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* Reusable Presets (Built-in + User Saved) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                Export Presets (F7)
+              </span>
               <button
                 type="button"
-                onClick={async () => {
-                  const p = await pickNativeFolder("Select Export Destination Folder");
-                  if (p) setDestinationDir(p);
-                }}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]"
+                onClick={handleSavePreset}
+                className="text-[11px] text-blue-400 hover:underline"
               >
-                Browse
+                + Save Current as Preset
               </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[...BUILTIN_EXPORT_PRESETS, ...customPresets].map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p)}
+                  className="px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] hover:bg-blue-600/20 border border-[var(--border-subtle)] text-[11px]"
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          {/* Destination Folder & Optional On-the-Fly Subfolder */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="md:col-span-2 space-y-1">
+              <label className="text-[var(--text-secondary)] font-medium">Destination Folder (Non-Destructive)</label>
+              <div className="flex gap-1.5">
+                <input
+                  value={destinationDir}
+                  onChange={(e) => setDestinationDir(e.target.value)}
+                  className="flex-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const p = await pickNativeFolder("Select Export Destination Folder");
+                    if (p) setDestinationDir(p);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
+                >
+                  Browse
+                </button>
+              </div>
+            </div>
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Longest Edge (px)</label>
+              <label className="text-[var(--text-secondary)] font-medium">New Subfolder (Optional)</label>
+              <input
+                value={newSubfolderName}
+                onChange={(e) => setNewSubfolderName(e.target.value)}
+                placeholder="e.g. Web_Export"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {/* Dimensions & Resampling */}
+          <div className="p-3 rounded-xl bg-[var(--bg-elevated)]/55 border border-[var(--border-subtle)] space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-[var(--text-secondary)] font-medium">Resize Mode</label>
+                <select
+                  value={resizeMode}
+                  onChange={(e) => setResizeMode(e.target.value as typeof resizeMode)}
+                  className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                >
+                  <option value="edge">Longest Edge (px)</option>
+                  <option value="box">Fit Within Width × Height (px)</option>
+                  <option value="percent">Scale by Percentage (%)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[var(--text-secondary)] font-medium">Resampling Algorithm</label>
+                <select
+                  value={resamplingMethod}
+                  onChange={(e) => setResamplingMethod(e.target.value as typeof resamplingMethod)}
+                  className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                >
+                  <option value="lanczos3">Lanczos-3 (Default · Highest Fidelity)</option>
+                  <option value="catmull_rom">Catmull-Rom / Bicubic</option>
+                  <option value="mitchell">Mitchell-Netravali (Smooth)</option>
+                  <option value="area">Area Averaging (Box)</option>
+                </select>
+              </div>
+            </div>
+
+            {resizeMode === "edge" ? (
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Longest Edge (px)</label>
+                  <input
+                    type="number"
+                    min={64}
+                    max={20000}
+                    value={maxLongestEdge}
+                    onChange={(e) => setMaxLongestEdge(Number(e.target.value))}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Format</label>
+                  <select
+                    value={format}
+                    onChange={(e) => setFormat(e.target.value as typeof format)}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  >
+                    <option value="jpeg">JPEG</option>
+                    <option value="webp">WebP</option>
+                    <option value="png">PNG (Lossless)</option>
+                    <option value="tiff">TIFF (Lossless)</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Quality ({quality}%)</label>
+                  <input
+                    type="range"
+                    min={50}
+                    max={100}
+                    value={quality}
+                    disabled={format === "png" || format === "tiff"}
+                    onChange={(e) => setQuality(Number(e.target.value))}
+                    className="w-full accent-blue-500 mt-2 disabled:opacity-40"
+                  />
+                </div>
+              </div>
+            ) : resizeMode === "box" ? (
+              <div className="grid grid-cols-4 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Max Width (px)</label>
+                  <input
+                    type="number"
+                    min={64}
+                    value={maxWidth}
+                    onChange={(e) => setMaxWidth(Number(e.target.value))}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Max Height (px)</label>
+                  <input
+                    type="number"
+                    min={64}
+                    value={maxHeight}
+                    onChange={(e) => setMaxHeight(Number(e.target.value))}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Format</label>
+                  <select
+                    value={format}
+                    onChange={(e) => setFormat(e.target.value as typeof format)}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  >
+                    <option value="jpeg">JPEG</option>
+                    <option value="webp">WebP</option>
+                    <option value="png">PNG</option>
+                    <option value="tiff">TIFF</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Quality ({quality}%)</label>
+                  <input
+                    type="range"
+                    min={50}
+                    max={100}
+                    value={quality}
+                    disabled={format === "png" || format === "tiff"}
+                    onChange={(e) => setQuality(Number(e.target.value))}
+                    className="w-full accent-blue-500 mt-2 disabled:opacity-40"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Scale (%)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={200}
+                    value={scalePercent}
+                    onChange={(e) => setScalePercent(Number(e.target.value))}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Format</label>
+                  <select
+                    value={format}
+                    onChange={(e) => setFormat(e.target.value as typeof format)}
+                    className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                  >
+                    <option value="jpeg">JPEG</option>
+                    <option value="webp">WebP</option>
+                    <option value="png">PNG (Lossless)</option>
+                    <option value="tiff">TIFF (Lossless)</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--text-secondary)]">Quality ({quality}%)</label>
+                  <input
+                    type="range"
+                    min={50}
+                    max={100}
+                    value={quality}
+                    disabled={format === "png" || format === "tiff"}
+                    onChange={(e) => setQuality(Number(e.target.value))}
+                    className="w-full accent-blue-500 mt-2 disabled:opacity-40"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Target File Size, Suffix, Conflict Policy */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)]">Target Max Size (KB, JPEG)</label>
               <input
                 type="number"
-                value={maxLongestEdge}
-                onChange={(e) => setMaxLongestEdge(Number(e.target.value))}
+                min={50}
+                value={targetMaxKb}
+                onChange={(e) => setTargetMaxKb(e.target.value)}
+                placeholder="Optional, e.g. 2000"
+                disabled={format !== "jpeg"}
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-40"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)]">Filename Suffix</label>
+              <input
+                value={filenameSuffix}
+                onChange={(e) => setFilenameSuffix(e.target.value)}
+                placeholder="e.g. _2048px"
                 className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Format</label>
+              <label className="text-[var(--text-secondary)]">If File Exists</label>
               <select
-                value={format}
-                onChange={(e) => setFormat(e.target.value as typeof format)}
+                value={conflictPolicy}
+                onChange={(e) => setConflictPolicy(e.target.value as typeof conflictPolicy)}
                 className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
               >
-                <option value="jpeg">JPEG (Lanczos-3)</option>
-                <option value="webp">WebP</option>
-                <option value="png">PNG Lossless</option>
+                <option value="rename">Auto-Rename (_1, _2)</option>
+                <option value="skip">Skip Existing</option>
+                <option value="overwrite">Overwrite</option>
               </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Quality ({quality}%)</label>
-              <input
-                type="range"
-                min={60}
-                max={100}
-                value={quality}
-                onChange={(e) => setQuality(Number(e.target.value))}
-                className="w-full accent-blue-500 mt-2"
-              />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
+          {/* Optional Text Watermark */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Target Max Size (KB, optional)</label>
-              <input
-                value={targetMaxKb}
-                onChange={(e) => setTargetMaxKb(e.target.value)}
-                placeholder="e.g. 2000"
-                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Optional Watermark Text</label>
+              <label className="text-[var(--text-secondary)]">Watermark Text (Optional)</label>
               <input
                 value={watermarkText}
                 onChange={(e) => setWatermarkText(e.target.value)}
-                placeholder="© Picasso Photo"
+                placeholder="e.g. © Picasso Photo"
                 className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)]">Position</label>
+              <select
+                value={watermarkPosition}
+                disabled={!watermarkText.trim()}
+                onChange={(e) => setWatermarkPosition(e.target.value as typeof watermarkPosition)}
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-40"
+              >
+                <option value="bottom_right">Bottom Right</option>
+                <option value="bottom_left">Bottom Left</option>
+                <option value="top_right">Top Right</option>
+                <option value="center">Center</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)]">Opacity ({watermarkOpacity}%)</label>
+              <input
+                type="range"
+                min={15}
+                max={85}
+                value={watermarkOpacity}
+                disabled={!watermarkText.trim()}
+                onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
+                className="w-full accent-blue-500 mt-2 disabled:opacity-40"
               />
             </div>
           </div>
 
-          <div className="space-y-1.5 pt-1">
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={preserveExif} onChange={(e) => setPreserveExif(e.target.checked)} className="accent-blue-500" />
-              <span>Preserve full EXIF, IPTC, XMP & ICC color profile (F7)</span>
+          {/* Quality, Metadata & Provenance Toggles */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preventUpscale}
+                onChange={(e) => setPreventUpscale(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>Do not upscale smaller photos</span>
             </label>
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={stripGpsOnly} onChange={(e) => setStripGpsOnly(e.target.checked)} className="accent-blue-500" />
-              <span>Strip GPS coordinates only for privacy</span>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputSharpening}
+                onChange={(e) => setOutputSharpening(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>Subtle output sharpening after downscale</span>
             </label>
-            <label className="flex items-center gap-2">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preserveExif}
+                onChange={(e) => setPreserveExif(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>Preserve EXIF, IPTC, XMP & ICC profile</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={stripGpsOnly}
+                disabled={!preserveExif}
+                onChange={(e) => setStripGpsOnly(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span className={!preserveExif ? "opacity-50" : ""}>Strip GPS coordinates only (privacy)</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer sm:col-span-2">
               <input
                 type="checkbox"
                 checked={suppressDuplicateAlerts}
                 onChange={(e) => setSuppressDuplicateAlerts(e.target.checked)}
                 className="accent-blue-500"
               />
-              <span>Suppress F9 duplicate alerts if exported into a watched library folder</span>
+              <span>Suppress F9 duplicate alerts when exporting into a watched library folder</span>
             </label>
           </div>
         </div>
@@ -358,7 +757,7 @@ export const ExportResizeModal: React.FC<{
               onClick={() => onCopyClipboard(assets[0])}
               className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-xs flex items-center gap-1.5"
             >
-              <ClipboardCopy className="w-3.5 h-3.5" /> Copy to Clipboard
+              <ClipboardCopy className="w-3.5 h-3.5" /> Copy Image to Clipboard
             </button>
           ) : (
             <span />
@@ -368,25 +767,40 @@ export const ExportResizeModal: React.FC<{
               Cancel
             </button>
             <button
-              onClick={() =>
+              disabled={imageCount === 0 || !destinationDir.trim()}
+              onClick={() => {
+                try {
+                  window.localStorage.setItem("picasso:lastExportDir", destinationDir.trim());
+                } catch {
+                  // Ignore storage error
+                }
                 onExecute({
-                  assetIds: assets.map((a) => a.id),
-                  destinationDir,
-                  maxLongestEdge,
+                  assetIds: assets.filter((a) => a.mediaType !== "video").map((a) => a.id),
+                  destinationDir: destinationDir.trim(),
+                  newSubfolderName: newSubfolderName.trim() || undefined,
+                  maxLongestEdge: resizeMode === "edge" ? maxLongestEdge : undefined,
+                  maxWidth: resizeMode === "box" ? maxWidth : undefined,
+                  maxHeight: resizeMode === "box" ? maxHeight : undefined,
+                  scalePercent: resizeMode === "percent" ? scalePercent : undefined,
+                  resamplingMethod,
+                  outputSharpening,
                   format,
                   quality,
-                  targetMaxKb: targetMaxKb ? Number(targetMaxKb) : undefined,
-                  watermarkText: watermarkText || undefined,
+                  targetMaxKb: format === "jpeg" && targetMaxKb ? Number(targetMaxKb) : undefined,
+                  watermarkText: watermarkText.trim() || undefined,
+                  watermarkPosition,
+                  watermarkOpacity: watermarkOpacity / 100,
                   filenameSuffix,
-                  preventUpscale: true,
+                  conflictPolicy,
+                  preventUpscale,
                   preserveExif,
                   stripGpsOnly,
                   suppressDuplicateAlerts,
-                })
-              }
-              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+                });
+              }}
+              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
             >
-              Export with Lanczos-3
+              Resize & Export ({imageCount})
             </button>
           </div>
         </div>

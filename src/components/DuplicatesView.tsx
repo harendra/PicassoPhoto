@@ -30,6 +30,7 @@ interface DuplicatesViewProps {
   onRequestDelete: (assetIds: string[]) => void;
   onReveal: (assetId: string) => void;
   onOpenAsset: (asset: Asset) => void;
+  onContextMenuAsset?: (asset: Asset, e: React.MouseEvent) => void;
 }
 
 const GAP = 8;
@@ -75,6 +76,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   onRequestDelete,
   onReveal,
   onOpenAsset,
+  onContextMenuAsset,
 }) => {
   const [folderFilter, setFolderFilter] = useState<string>("all");
   const [yearFilter, setYearFilter] = useState<string>("all");
@@ -496,6 +498,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           key={g.hash}
                           onClick={(e) => handleTileClick(g, e)}
                           onDoubleClick={() => onOpenAsset(g.cover)}
+                          onContextMenu={(e) => onContextMenuAsset?.(g.cover, e)}
                           style={{ width: `${tileSize}px`, height: `${tileSize}px` }}
                           className={`group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 transition ${
                             isActive

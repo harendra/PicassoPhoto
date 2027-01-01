@@ -7,7 +7,8 @@ mod watcher;
 use commands::AppState;
 use db::Database;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use tauri::{Emitter, Manager};
@@ -29,6 +30,105 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./picasso_data"))
 }
 
+/// Serve a video file using RFC 7233 HTTP 206 Partial Content Range streaming with a hard 2 MB chunk cap.
+/// Prevents multi-GB OOM crashes when opening 4K MP4/MOV/MKV videos in WebView2 and enables instant seeking!
+fn serve_video_range(
+    file_path: &str,
+    mime_type: &str,
+    range_header: Option<&str>,
+) -> Option<tauri::http::Response<Vec<u8>>> {
+    let mut file = File::open(file_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    const MAX_CHUNK: u64 = 2 * 1024 * 1024; // 2 MB cap per Range response (zero OOM on multi-GB 4K videos!)
+
+    if let Some(raw) = range_header.and_then(|h| h.strip_prefix("bytes=")) {
+        let first_range = raw.split(',').next()?.trim();
+        let (start_str, end_str) = first_range.split_once('-')?;
+        let (start, end) = if start_str.is_empty() {
+            // Suffix range: bytes=-SUFFIX (commonly used by <video> to fetch moov atom at EOF)
+            let suffix: u64 = end_str.trim().parse().ok()?;
+            let s = file_len.saturating_sub(suffix.min(MAX_CHUNK));
+            (s, file_len - 1)
+        } else {
+            let s: u64 = start_str.trim().parse().ok()?;
+            if s >= file_len {
+                return tauri::http::Response::builder()
+                    .status(416)
+                    .header("Content-Range", format!("bytes */{}", file_len))
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(Vec::new())
+                    .ok();
+            }
+            let max_end = s.saturating_add(MAX_CHUNK - 1).min(file_len - 1);
+            let e = if end_str.trim().is_empty() {
+                max_end
+            } else {
+                end_str.trim().parse::<u64>().ok()?.min(max_end)
+            };
+            (s, e)
+        };
+
+        if start > end || end >= file_len {
+            return tauri::http::Response::builder()
+                .status(416)
+                .header("Content-Range", format!("bytes */{}", file_len))
+                .header("Access-Control-Allow-Origin", "*")
+                .body(Vec::new())
+                .ok();
+        }
+
+        let chunk_len = (end - start + 1) as usize;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; chunk_len];
+        file.read_exact(&mut buf).ok()?;
+
+        return tauri::http::Response::builder()
+            .status(206)
+            .header("Content-Type", mime_type)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes {}-{}/{}", start, end, file_len))
+            .header("Content-Length", chunk_len.to_string())
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .ok();
+    }
+
+    // No Range header: serve whole file only if small (<= 8 MB), otherwise stream initial 2 MB 206 chunk
+    if file_len <= 8 * 1024 * 1024 {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", mime_type)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", buf.len().to_string())
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .ok()
+    } else {
+        let end = (MAX_CHUNK - 1).min(file_len - 1);
+        let chunk_len = (end + 1) as usize;
+        let mut buf = vec![0u8; chunk_len];
+        file.read_exact(&mut buf).ok()?;
+        tauri::http::Response::builder()
+            .status(206)
+            .header("Content-Type", mime_type)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes 0-{}/{}", end, file_len))
+            .header("Content-Length", chunk_len.to_string())
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .ok()
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -40,6 +140,11 @@ pub fn run() {
             let app = ctx.app_handle().clone();
             let raw_path = req.uri().path().to_string();
             let query = req.uri().query().unwrap_or("").to_string();
+            let range_header = req
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
 
             rayon::spawn(move || {
                 let state = app.state::<AppState>();
@@ -112,12 +217,57 @@ pub fn run() {
                 };
 
                 if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
+                    // VIDEO STREAMING PATH: HTTP 206 Range streaming (2 MB chunk cap) — NEVER fs::read() an entire video!
+                    if media_type == "video" && variant == "original" {
+                        if let Some(resp) = serve_video_range(&fp, &mime_type, range_header.as_deref()) {
+                            responder.respond(resp);
+                            return;
+                        }
+                        if let Ok(resp) = tauri::http::Response::builder()
+                            .status(404)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-store")
+                            .body(Vec::new())
+                        {
+                            responder.respond(resp);
+                        }
+                        return;
+                    }
+
+                    // VIDEO THUMBNAIL / POSTER PATH: extract JPEG frame thumbnail (never send raw video bytes as image!)
+                    if media_type == "video" {
+                        if let Some(thumb_bytes) =
+                            media::generate_video_thumb_jpeg_bytes(std::path::Path::new(&fp), 320)
+                        {
+                            state.db.put_thumb_blob(&asset_id, &thumb_bytes);
+                            if let Ok(resp) = tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", "image/jpeg")
+                                .header("Access-Control-Allow-Origin", "*")
+                                .header("Cache-Control", "public, max-age=86400")
+                                .body(thumb_bytes)
+                            {
+                                responder.respond(resp);
+                                return;
+                            }
+                        }
+                        if let Ok(resp) = tauri::http::Response::builder()
+                            .status(404)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-store")
+                            .body(Vec::new())
+                        {
+                            responder.respond(resp);
+                        }
+                        return;
+                    }
+
                     let is_browser_renderable = matches!(
                         mime_type.as_str(),
                         "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/avif"
                     );
                     let resolved: Option<(Vec<u8>, String, &'static str)> =
-                        if media_type == "video" || variant == "original" {
+                        if variant == "original" {
                             fs::read(&fp)
                                 .ok()
                                 .filter(|b| !b.is_empty())
@@ -274,11 +424,21 @@ pub fn run() {
                 }
             }
 
-            // Quietly backfill any thumbnails still missing in thumbnails.db after initial UI load settles
+            // Quietly backfill missing video durations + thumbnails after initial UI load settles
             let db_backfill = Arc::clone(&db);
             let app_backfill = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                if db_backfill.backfill_missing_video_durations() > 0 {
+                    let _ = app_backfill.emit(
+                        "library://fs-delta",
+                        crate::models::FsDeltaEvent {
+                            event_type: "modified".to_string(),
+                            folder_id: String::new(),
+                            paths: Vec::new(),
+                        },
+                    );
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 let _ = db_backfill.backfill_missing_thumbnails(cancel, |asset_ids| {
                     let _ = app_backfill.emit("library://thumbs-updated", asset_ids);
@@ -309,6 +469,7 @@ pub fn run() {
             commands::trash_restore,
             commands::trash_empty,
             commands::assets_reveal,
+            commands::folder_open_in_explorer,
             commands::assets_copy_to_folder,
             commands::stats_get,
             commands::external_program_launch,

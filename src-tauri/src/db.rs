@@ -29,6 +29,7 @@ struct PreparedAsset {
     mime_type: String,
     media_type: String,
     is_embedded_jpeg_fallback: bool,
+    duration_ms: Option<i64>,
     file_size_bytes: i64,
     sha256_hash: String,
     width: i32,
@@ -176,7 +177,63 @@ impl Database {
         }
     }
 
-    /// Quietly backfill thumbnails for any already-indexed non-video assets missing from `thumbnails.db`
+    /// Quietly backfill total playtime (`duration_ms`) for already-indexed videos missing duration.
+    /// Uses fast seek-only pure-Rust MP4/MOV atom parsing (<0.5ms per file) with ffprobe fallback.
+    pub fn backfill_missing_video_durations(&self) -> usize {
+        let missing: Vec<(String, PathBuf)> = {
+            let Ok(conn) = self.conn.lock() else {
+                return 0;
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, file_path
+                 FROM assets
+                 WHERE is_trashed = 0 AND media_type = 'video' AND (duration_ms IS NULL OR duration_ms <= 0)",
+            ) else {
+                return 0;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+            }) else {
+                return 0;
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        if missing.is_empty() {
+            return 0;
+        }
+
+        let resolved: Vec<(String, i64)> = missing
+            .into_iter()
+            .filter_map(|(id, path)| {
+                if !path.exists() {
+                    return None;
+                }
+                media::parse_video_duration_ms(&path).map(|ms| (id, ms))
+            })
+            .collect();
+
+        if resolved.is_empty() {
+            return 0;
+        }
+
+        if let Ok(mut conn) = self.conn.lock() {
+            if let Ok(tx) = conn.transaction() {
+                if let Ok(mut stmt) =
+                    tx.prepare_cached("UPDATE assets SET duration_ms = ?1 WHERE id = ?2")
+                {
+                    for (id, ms) in &resolved {
+                        let _ = stmt.execute(params![ms, id]);
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
+
+        resolved.len()
+    }
+
+    /// Quietly backfill thumbnails for any already-indexed assets (including videos) missing from `thumbnails.db`
     /// (e.g., if the app was closed during Phase 2 or a previous scan skipped them).
     pub fn backfill_missing_thumbnails<F>(
         &self,
@@ -194,8 +251,9 @@ impl Database {
             let Ok(mut stmt) = conn.prepare(
                 "SELECT id, file_path, media_type, orientation
                  FROM assets
-                 WHERE is_trashed = 0 AND media_type != 'video'
-                 ORDER BY COALESCE(effective_date_override, effective_date) DESC",
+                 WHERE is_trashed = 0
+                 ORDER BY CASE WHEN media_type = 'video' THEN 0 ELSE 1 END,
+                          COALESCE(effective_date_override, effective_date) DESC",
             ) else {
                 return 0;
             };
@@ -756,7 +814,7 @@ impl Database {
                             existing_map.get(&path_str)
                         {
                             if *old_sz == file_size && *old_mtime == file_modified_at {
-                                let missing_thumb = old_mtype != "video" && !existing_thumbs.contains(existing_id);
+                                let missing_thumb = !existing_thumbs.contains(existing_id);
                                 return Some(Err((
                                     existing_id.clone(),
                                     missing_thumb.then(|| (path.clone(), old_mtype.clone(), *old_orient)),
@@ -797,6 +855,7 @@ impl Database {
                             mime_type: mime_type.to_string(),
                             media_type: media_type.to_string(),
                             is_embedded_jpeg_fallback: *media_type == "raw",
+                            duration_ms: hdr.duration_ms,
                             file_size_bytes: file_size,
                             sha256_hash: hdr.fingerprint,
                             width: hdr.width,
@@ -844,11 +903,12 @@ impl Database {
                                 let insert_ok = tx.execute(
                                     "INSERT INTO assets (
                                         id, folder_id, file_path, file_name, mime_type, media_type, is_embedded_jpeg_fallback,
-                                        file_size_bytes, sha256_hash, width, height, orientation,
+                                        duration_ms, file_size_bytes, sha256_hash, width, height, orientation,
                                         captured_at, file_created_at, file_modified_at, effective_date, effective_date_source,
                                         location_lat, location_lon, location_source, imported_at
-                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                                      ON CONFLICT(file_path) DO UPDATE SET
+                                        duration_ms = COALESCE(excluded.duration_ms, assets.duration_ms),
                                         file_size_bytes = excluded.file_size_bytes,
                                         sha256_hash = excluded.sha256_hash,
                                         width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
@@ -867,6 +927,7 @@ impl Database {
                                         item.mime_type,
                                         item.media_type,
                                         item.is_embedded_jpeg_fallback as i32,
+                                        item.duration_ms,
                                         item.file_size_bytes,
                                         item.sha256_hash,
                                         item.width,
@@ -920,7 +981,7 @@ impl Database {
                                     if let Some(bytes) = item.thumb_bytes {
                                         chunk_preview_id = Some(actual_id.clone());
                                         thumb_batch.push((actual_id, bytes));
-                                    } else if item.media_type != "video" {
+                                    } else {
                                         needs_phase2_thumbs.push((
                                             actual_id,
                                             PathBuf::from(item.file_path),
@@ -1111,13 +1172,18 @@ impl Database {
         }
         let phash: Option<String> = None;
         let used_raw_fallback = media_type == "raw";
+        let duration_ms = if media_type == "video" {
+            media::parse_video_duration_ms(path)
+        } else {
+            None
+        };
 
-        // Fast thumbnail into thumbnails.db (embedded EXIF/RAW first, AVX2 fallback)
+        // Fast thumbnail into thumbnails.db (embedded EXIF/RAW first, AVX2 or native video thumb fallback)
         let thumb_bytes = if media_type != "video" {
             media::try_phase1_embedded_thumb(path, media_type, orientation)
                 .or_else(|| media::generate_thumb_jpeg_bytes(path, media_type, orientation).ok().map(|v| v.0))
         } else {
-            None
+            media::generate_video_thumb_jpeg_bytes(path, 320)
         };
 
         // Resolve GPS: EXIF takes precedence, otherwise optional import fallback location
@@ -1140,11 +1206,12 @@ impl Database {
         conn.execute(
             "INSERT INTO assets (
                 id, folder_id, file_path, file_name, mime_type, media_type, is_embedded_jpeg_fallback,
-                file_size_bytes, sha256_hash, perceptual_hash, width, height, orientation,
+                duration_ms, file_size_bytes, sha256_hash, perceptual_hash, width, height, orientation,
                 captured_at, file_created_at, file_modified_at, effective_date, effective_date_source,
                 location_lat, location_lon, location_source, location_place_name, imported_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(file_path) DO UPDATE SET
+                duration_ms = COALESCE(excluded.duration_ms, assets.duration_ms),
                 file_size_bytes = excluded.file_size_bytes,
                 sha256_hash = excluded.sha256_hash,
                 perceptual_hash = excluded.perceptual_hash,
@@ -1159,6 +1226,7 @@ impl Database {
                 mime_type,
                 media_type,
                 used_raw_fallback as i32,
+                duration_ms,
                 file_size,
                 sha256,
                 phash,

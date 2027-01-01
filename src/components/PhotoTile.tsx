@@ -16,6 +16,7 @@ interface PhotoTileProps {
   showQualityBadges: boolean;
   onClick: (asset: Asset, e: React.MouseEvent) => void;
   onDoubleClick: (asset: Asset) => void;
+  onContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
 }
 
 export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
@@ -28,16 +29,17 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     showQualityBadges,
     onClick,
     onDoubleClick,
+    onContextMenu,
   }) => {
     const isVideo = a.mediaType === "video";
-    const baseSrc = isVideo ? "" : getAssetMediaUrl(a, "thumb");
+    const baseSrc = getAssetMediaUrl(a, "thumb");
     const imgRef = useRef<HTMLImageElement | null>(null);
     const prevIdRef = useRef<string>(a.id);
 
     const [retryCount, setRetryCount] = useState(0);
     const [backfillBump, setBackfillBump] = useState(0);
     const [status, setStatus] = useState<"loading" | "loaded" | "error">(() => {
-      if (isVideo || !baseSrc) return "error";
+      if (!baseSrc) return "error";
       return renderedThumbIds.has(a.id) ? "loaded" : "loading";
     });
 
@@ -47,44 +49,44 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         prevIdRef.current = a.id;
         setRetryCount(0);
         setBackfillBump(0);
-        if (isVideo || !baseSrc) {
+        if (!baseSrc) {
           setStatus("error");
         } else {
           setStatus(renderedThumbIds.has(a.id) ? "loaded" : "loading");
         }
       }
-    }, [a.id, isVideo, baseSrc]);
+    }, [a.id, baseSrc]);
 
     // Immediately detect synchronously cached images (complete && naturalWidth > 0) before paint
     useLayoutEffect(() => {
       const img = imgRef.current;
-      if (!isVideo && img && img.complete && img.naturalWidth > 0) {
+      if (img && img.complete && img.naturalWidth > 0) {
         renderedThumbIds.add(a.id);
         if (status !== "loaded") {
           setStatus("loaded");
         }
       }
-    }, [a.id, isVideo, baseSrc, retryCount, backfillBump, status]);
+    }, [a.id, baseSrc, retryCount, backfillBump, status]);
 
     // Subscribe to background Phase-2 / startup thumbnail backfill ONLY when this tile isn't loaded yet
     useEffect(() => {
-      if (isVideo || !baseSrc || status === "loaded") return;
+      if (!baseSrc || status === "loaded") return;
       return onThumbReady(a.id, () => {
         setBackfillBump((n) => n + 1);
         setStatus("loading");
       });
-    }, [a.id, isVideo, baseSrc, status]);
+    }, [a.id, baseSrc, status]);
 
     // Bounded automatic retry on transient errors (e.g., during heavy scan I/O contention)
     useEffect(() => {
-      if (isVideo || !baseSrc || status !== "error" || retryCount >= 2) return;
+      if (!baseSrc || status !== "error" || retryCount >= 2) return;
       const delayMs = retryCount === 0 ? 800 : 2200;
       const timer = window.setTimeout(() => {
         setRetryCount((c) => c + 1);
         setStatus("loading");
       }, delayMs);
       return () => window.clearTimeout(timer);
-    }, [isVideo, baseSrc, status, retryCount]);
+    }, [baseSrc, status, retryCount]);
 
     const src =
       baseSrc && (retryCount > 0 || backfillBump > 0)
@@ -97,6 +99,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
       <div
         onClick={(e) => onClick(a, e)}
         onDoubleClick={() => onDoubleClick(a)}
+        onContextMenu={(e) => onContextMenu?.(a, e)}
         style={{ width: `${width}px`, height: `${height}px` }}
         className={`photo-tile group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 ${
           selected ? "border-blue-500 ring-2 ring-blue-500/30" : "border-transparent hover:border-white/30"
@@ -130,8 +133,8 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           </div>
         )}
 
-        {/* Actual Thumbnail Image — always visible (never hidden with opacity-0) so cached tiles render on frame 0 */}
-        {!isVideo && src && status !== "error" && (
+        {/* Actual Thumbnail Image (both photos & videos!) — always visible so cached tiles render on frame 0 */}
+        {src && status !== "error" && (
           <img
             ref={imgRef}
             src={src}
@@ -150,6 +153,15 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           />
         )}
 
+        {/* Subtle Center Play Button Indicator on Video Thumbnails */}
+        {isVideo && status === "loaded" && (
+          <div className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center">
+            <div className="w-10 h-10 rounded-full bg-black/55 border border-white/25 backdrop-blur-[2px] flex items-center justify-center text-white shadow-lg group-hover:scale-110 transition-transform">
+              <Play className="w-4 h-4 fill-current ml-0.5" />
+            </div>
+          </div>
+        )}
+
         {/* Burst Count Badge (F13) */}
         {groupBursts && a.burstGroupId && (a.burstCount || 0) > 1 && (
           <span className="absolute top-1.5 left-1.5 z-[2] px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold flex items-center gap-1">
@@ -157,10 +169,10 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           </span>
         )}
 
-        {/* Video Duration Badge (F21) */}
+        {/* Video Total Playtime Badge (F21) */}
         {isVideo && (
-          <span className="absolute top-1.5 left-1.5 z-[2] px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold flex items-center gap-1">
-            <Play className="w-2.5 h-2.5 fill-current" /> {formatDuration(a.durationMs)}
+          <span className="absolute top-1.5 left-1.5 z-[2] px-1.5 py-0.5 rounded bg-black/80 border border-white/10 text-white text-[10px] font-mono font-semibold flex items-center gap-1 shadow">
+            <Play className="w-2.5 h-2.5 fill-current text-teal-300" /> {formatDuration(a.durationMs)}
           </span>
         )}
 

@@ -3,7 +3,7 @@ use crate::media;
 use crate::models::*;
 use crate::watcher::LibraryWatcher;
 use chrono::{DateTime, Duration, Utc};
-use image::{imageops::FilterType, ImageFormat};
+use image::ImageFormat;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::fs;
@@ -305,95 +305,229 @@ pub fn imports_run(
     })
 }
 
-/// F7: Quality-preserving Lanczos-3 resize & export applying F18 non-destructive edits.
+/// F7: Quality-preserving asynchronous Resize & Export applying F18 non-destructive edits,
+/// selectable resampling (Lanczos-3 / Catmull-Rom / Mitchell / Area), target file-size compression,
+/// subtle sharpening, EXIF/ICC/XMP metadata preservation (with optional GPS-only strip), watermarks,
+/// on-the-fly subfolder creation, and clean conflict handling.
 #[tauri::command]
-pub fn assets_export_resize(
+pub async fn assets_export_resize(
+    app: AppHandle,
     state: State<'_, AppState>,
     req: ExportResizeRequest,
 ) -> Result<ExportResizeResult, String> {
-    let dest = Path::new(&req.destination_dir);
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-
-    let mut exported_count = 0usize;
-    let mut output_files = Vec::new();
-    let mut errors = Vec::new();
-
-    for asset_id in &req.asset_ids {
-        let row: Result<(String, String, String, i32, Option<String>), _> = {
-            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-            conn.query_row(
-                "SELECT a.file_path, a.file_name, a.media_type, a.orientation, ed.edit_json
-                 FROM assets a LEFT JOIN asset_edits ed ON ed.asset_id = a.id
-                 WHERE a.id = ?1",
-                params![asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let base_dest = PathBuf::from(&req.destination_dir);
+        let dest = match req.new_subfolder_name.as_deref().map(str::trim) {
+            Some(sub) if !sub.is_empty() => base_dest.join(sub.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")),
+            _ => base_dest,
         };
+        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
 
-        let Ok((fp, fname, mtype, orient, edit_json)) = row else {
-            errors.push(format!("Asset not found: {}", asset_id));
-            continue;
-        };
-        if mtype == "video" {
-            continue;
-        }
+        let resampling = req.resampling_method.as_deref().unwrap_or("lanczos3");
+        let conflict_policy = req.conflict_policy.as_deref().unwrap_or("rename");
+        let sharpen = req.output_sharpening.unwrap_or(false);
+        let wm_pos = req.watermark_position.as_deref().unwrap_or("bottom_right");
+        let wm_opacity = req.watermark_opacity.unwrap_or(0.45);
+        let total = req.asset_ids.len();
 
-        let (raw_img, _) = match media::decode_image_with_raw_fallback(Path::new(&fp), &mtype) {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("{}: {}", fname, e));
+        let mut exported_count = 0usize;
+        let mut output_files = Vec::new();
+        let mut errors = Vec::new();
+
+        for (idx, asset_id) in req.asset_ids.iter().enumerate() {
+            let row: Result<(String, String, String, i32, Option<String>), _> = {
+                let conn = db.conn.lock().map_err(|e| e.to_string())?;
+                conn.query_row(
+                    "SELECT a.file_path, a.file_name, a.media_type, a.orientation, ed.edit_json
+                     FROM assets a LEFT JOIN asset_edits ed ON ed.asset_id = a.id
+                     WHERE a.id = ?1",
+                    params![asset_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+            };
+
+            let Ok((fp, fname, mtype, orient, edit_json)) = row else {
+                errors.push(format!("Asset not found: {}", asset_id));
+                continue;
+            };
+            if mtype == "video" {
                 continue;
             }
-        };
-        let mut img = media::apply_orientation(raw_img, orient);
-        if let Some(ej) = edit_json {
-            if let Ok(ed) = serde_json::from_str::<AssetEdit>(&ej) {
-                img = media::apply_non_destructive_edits(img, &ed);
-            }
-        }
 
-        let (w, h) = (img.width(), img.height());
-        let target_edge = if let Some(max_e) = req.max_longest_edge {
-            if req.prevent_upscale && w.max(h) <= max_e {
-                w.max(h)
+            let _ = app.emit(
+                "library://export-progress",
+                ExportProgressEvent {
+                    completed: idx,
+                    total,
+                    current_file: fname.clone(),
+                    done: false,
+                },
+            );
+
+            let (raw_img, _) = match media::decode_image_with_raw_fallback(Path::new(&fp), &mtype) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("{}: {}", fname, e));
+                    continue;
+                }
+            };
+            let mut img = media::apply_orientation(raw_img, orient);
+            if let Some(ej) = edit_json {
+                if let Ok(ed) = serde_json::from_str::<AssetEdit>(&ej) {
+                    img = media::apply_non_destructive_edits(img, &ed);
+                }
+            }
+
+            let (w, h) = (img.width(), img.height());
+            let (target_w, target_h) = if let (Some(mw), Some(mh)) = (req.max_width, req.max_height) {
+                let scale_w = mw as f64 / w.max(1) as f64;
+                let scale_h = mh as f64 / h.max(1) as f64;
+                let mut scale = scale_w.min(scale_h);
+                if req.prevent_upscale && scale > 1.0 {
+                    scale = 1.0;
+                }
+                (
+                    ((w as f64 * scale).round() as u32).max(1),
+                    ((h as f64 * scale).round() as u32).max(1),
+                )
+            } else if let Some(max_e) = req.max_longest_edge.filter(|&v| v > 0) {
+                let cur_max = w.max(h).max(1);
+                let mut scale = max_e as f64 / cur_max as f64;
+                if req.prevent_upscale && scale > 1.0 {
+                    scale = 1.0;
+                }
+                (
+                    ((w as f64 * scale).round() as u32).max(1),
+                    ((h as f64 * scale).round() as u32).max(1),
+                )
+            } else if let Some(pct) = req.scale_percent.filter(|&v| v > 0.0) {
+                let mut scale = pct / 100.0;
+                if req.prevent_upscale && scale > 1.0 {
+                    scale = 1.0;
+                }
+                (
+                    ((w as f64 * scale).round() as u32).max(1),
+                    ((h as f64 * scale).round() as u32).max(1),
+                )
             } else {
-                max_e
+                (w, h)
+            };
+
+            if target_w != w || target_h != h {
+                img = media::resize_with_method(&img, target_w, target_h, resampling);
+                if sharpen {
+                    img = img.unsharpen(0.8, 2);
+                }
             }
-        } else if let Some(pct) = req.scale_percent {
-            ((w.max(h) as f64) * (pct / 100.0)).round().max(16.0) as u32
-        } else {
-            w.max(h)
-        };
 
-        if target_edge < w.max(h) || (!req.prevent_upscale && target_edge != w.max(h)) {
-            img = img.resize(target_edge, target_edge, FilterType::Lanczos3);
+            if let Some(ref wm) = req.watermark_text {
+                if !wm.trim().is_empty() {
+                    img = media::apply_text_watermark(img, wm, wm_pos, wm_opacity);
+                }
+            }
+
+            let stem = Path::new(&fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo");
+            let suffix = req.filename_suffix.as_deref().unwrap_or("");
+            let ext = match req.format.as_str() {
+                "png" => "png",
+                "webp" => "webp",
+                "tiff" | "tif" => "tiff",
+                _ => "jpg",
+            };
+
+            let mut out_path = dest.join(format!("{}{}.{}", stem, suffix, ext));
+            if out_path.exists() {
+                match conflict_policy {
+                    "skip" => continue,
+                    "overwrite" => {}
+                    _ => {
+                        let mut n = 1usize;
+                        while out_path.exists() && n < 10_000 {
+                            out_path = dest.join(format!("{}{}_{}.{}", stem, suffix, n, ext));
+                            n += 1;
+                        }
+                    }
+                }
+            }
+
+            let save_res = match ext {
+                "jpg" => media::encode_jpeg_with_target_kb(&img, req.quality, req.target_max_kb)
+                    .map(|bytes| {
+                        if req.preserve_exif {
+                            media::preserve_jpeg_metadata(Path::new(&fp), bytes, req.strip_gps_only)
+                        } else {
+                            bytes
+                        }
+                    })
+                    .and_then(|bytes| fs::write(&out_path, bytes).map_err(|e| e.to_string())),
+                "png" => img.save_with_format(&out_path, ImageFormat::Png).map_err(|e| e.to_string()),
+                "webp" => img.save_with_format(&out_path, ImageFormat::WebP).map_err(|e| e.to_string()),
+                "tiff" => img.save_with_format(&out_path, ImageFormat::Tiff).map_err(|e| e.to_string()),
+                _ => img.save_with_format(&out_path, ImageFormat::Jpeg).map_err(|e| e.to_string()),
+            };
+
+            if let Err(e) = save_res {
+                errors.push(format!("Save {:?}: {}", out_path, e));
+                continue;
+            }
+            output_files.push(out_path.to_string_lossy().to_string());
+            exported_count += 1;
         }
 
-        let stem = Path::new(&fname)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("photo");
-        let suffix = req.filename_suffix.as_deref().unwrap_or("");
-        let (ext, fmt) = match req.format.as_str() {
-            "png" => ("png", ImageFormat::Png),
-            "webp" => ("webp", ImageFormat::WebP),
-            _ => ("jpg", ImageFormat::Jpeg),
-        };
-        let out_path = dest.join(format!("{}{}.{}", stem, suffix, ext));
-        if let Err(e) = img.save_with_format(&out_path, fmt) {
-            errors.push(format!("Save {:?}: {}", out_path, e));
-            continue;
-        }
-        output_files.push(out_path.to_string_lossy().to_string());
-        exported_count += 1;
-    }
+        let _ = app.emit(
+            "library://export-progress",
+            ExportProgressEvent {
+                completed: total,
+                total,
+                current_file: String::new(),
+                done: true,
+            },
+        );
 
-    Ok(ExportResizeResult {
-        exported_count,
-        destination_dir: req.destination_dir,
-        output_files,
-        errors,
+        Ok(ExportResizeResult {
+            exported_count,
+            destination_dir: dest.to_string_lossy().to_string(),
+            output_files,
+            errors,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Open any folder directly in the native OS file manager (used for F7 "Open Destination Folder").
+#[tauri::command]
+pub fn folder_open_in_explorer(folder_path: String) -> Result<(), String> {
+    let p = Path::new(&folder_path);
+    if !p.exists() {
+        return Err(format!("Folder does not exist: {}", folder_path));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&folder_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&folder_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&folder_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// F14 / F19 / F16: Batch update culling, canonical quality tier (protecting user overrides), or location.

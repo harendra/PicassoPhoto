@@ -32,6 +32,7 @@ interface VirtualizedTimelineProps {
   topSlot?: React.ReactNode;
   onTileClick: (asset: Asset, e: React.MouseEvent) => void;
   onTileDoubleClick: (asset: Asset) => void;
+  onTileContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
   onVisibleDateChange?: (info: VisibleDateInfo | null) => void;
 }
 
@@ -79,6 +80,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       topSlot,
       onTileClick,
       onTileDoubleClick,
+      onTileContextMenu,
       onVisibleDateChange,
     },
     ref
@@ -348,6 +350,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
                     showQualityBadges={showQualityBadges}
                     onClick={onTileClick}
                     onDoubleClick={onTileDoubleClick}
+                    onContextMenu={onTileContextMenu}
                   />
                 ))}
               </div>

@@ -141,6 +141,351 @@ pub fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, Str
     Ok(buf)
 }
 
+/// F7: High-fidelity SIMD resampling supporting Lanczos-3 (default), Catmull-Rom, Mitchell-Netravali, and Area averaging.
+pub fn resize_with_method(img: &DynamicImage, target_w: u32, target_h: u32, method: &str) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let nw = target_w.max(1);
+    let nh = target_h.max(1);
+    if w == 0 || h == 0 || (w == nw && h == nh) {
+        return img.clone();
+    }
+
+    let filter = match method {
+        "catmull_rom" => FirFilter::CatmullRom,
+        "mitchell" => FirFilter::Mitchell,
+        "area" => FirFilter::Box,
+        _ => FirFilter::Lanczos3,
+    };
+
+    let rgb = img.to_rgb8();
+    if let Ok(src_img) = Image::from_vec_u8(w, h, rgb.into_raw(), PixelType::U8x3) {
+        let mut dst_img = Image::new(nw, nh, PixelType::U8x3);
+        let mut resizer = Resizer::new();
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+        if resizer.resize(&src_img, &mut dst_img, Some(&opts)).is_ok() {
+            if let Some(out_rgb) = RgbImage::from_raw(nw, nh, dst_img.into_vec()) {
+                return DynamicImage::ImageRgb8(out_rgb);
+            }
+        }
+    }
+
+    let fallback = match method {
+        "catmull_rom" => FilterType::CatmullRom,
+        "mitchell" => FilterType::Gaussian,
+        "area" => FilterType::Triangle,
+        _ => FilterType::Lanczos3,
+    };
+    img.resize_exact(nw, nh, fallback)
+}
+
+/// F7: Encode JPEG honoring user quality (10-100) and optional Target File-Size Compression (binary search under KB budget).
+pub fn encode_jpeg_with_target_kb(
+    img: &DynamicImage,
+    initial_quality: u8,
+    target_max_kb: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let max_q = initial_quality.clamp(30, 100);
+    let first = encode_jpeg_bytes(img, max_q)?;
+    let Some(kb) = target_max_kb.filter(|&v| v > 0) else {
+        return Ok(first);
+    };
+    let budget = (kb * 1024) as usize;
+    if first.len() <= budget {
+        return Ok(first);
+    }
+
+    let mut lo: u8 = 25;
+    let mut hi: u8 = max_q.saturating_sub(1).max(25);
+    let mut best: Option<Vec<u8>> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = encode_jpeg_bytes(img, mid)?;
+        if candidate.len() <= budget {
+            best = Some(candidate);
+            if mid == 100 {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid <= 25 {
+                if best.is_none() {
+                    best = Some(candidate);
+                }
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    Ok(best.unwrap_or(first))
+}
+
+/// Patch TIFF Orientation tag (0x0112) to 1 (upright) and optionally strip GPS IFD pointer (0x8825) inside an APP1 EXIF segment.
+fn patch_exif_app1_payload(payload: &mut [u8], strip_gps_only: bool) {
+    // APP1 EXIF payload begins with b"Exif\0\0" followed by TIFF header ("II" or "MM")
+    if payload.len() < 16 || &payload[0..6] != b"Exif\0\0" {
+        return;
+    }
+    let tiff = &mut payload[6..];
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return,
+    };
+    let read_u16 = |b: &[u8]| -> u16 {
+        if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let read_u32 = |b: &[u8]| -> u32 {
+        if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+
+    let ifd0_off = read_u32(&tiff[4..8]) as usize;
+    if ifd0_off + 2 > tiff.len() {
+        return;
+    }
+    let entry_count = read_u16(&tiff[ifd0_off..ifd0_off + 2]) as usize;
+    for idx in 0..entry_count {
+        let e = ifd0_off + 2 + idx * 12;
+        if e + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(&tiff[e..e + 2]);
+        if tag == 0x0112 {
+            // Orientation = 1 (pixels were already oriented upright during export)
+            let val = if little { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
+            tiff[e + 8] = val[0];
+            tiff[e + 9] = val[1];
+            tiff[e + 10] = 0;
+            tiff[e + 11] = 0;
+        } else if strip_gps_only && tag == 0x8825 {
+            // Redact GPSInfo IFD pointer cleanly so GPS coordinates are stripped while preserving all other EXIF
+            let gps_off = read_u32(&tiff[e + 8..e + 12]) as usize;
+            if gps_off + 2 <= tiff.len() {
+                let gps_cnt = read_u16(&tiff[gps_off..gps_off + 2]) as usize;
+                let end = (gps_off + 2 + gps_cnt * 12).min(tiff.len());
+                for byte in &mut tiff[gps_off..end] {
+                    *byte = 0;
+                }
+            }
+            // Rewrite tag to unused private tag + zero offset
+            tiff[e..e + 12].fill(0);
+        }
+    }
+}
+
+/// F7: Preserve original JPEG APP1 (EXIF/XMP), APP2 (ICC Profile), and APP13 (IPTC) metadata segments into exported JPEGs.
+pub fn preserve_jpeg_metadata(
+    source_path: &Path,
+    encoded_jpeg: Vec<u8>,
+    strip_gps_only: bool,
+) -> Vec<u8> {
+    if encoded_jpeg.len() < 4 || encoded_jpeg[0] != 0xFF || encoded_jpeg[1] != 0xD8 {
+        return encoded_jpeg;
+    }
+    let Ok(mut file) = File::open(source_path) else {
+        return encoded_jpeg;
+    };
+    let mut header = Vec::new();
+    // 512 KB covers EXIF, XMP, IPTC, and ICC profiles in virtually all JPEGs
+    let _ = file.by_ref().take(512 * 1024).read_to_end(&mut header);
+    if header.len() < 4 || header[0] != 0xFF || header[1] != 0xD8 {
+        return encoded_jpeg;
+    }
+
+    let mut preserved: Vec<u8> = Vec::new();
+    let mut pos = 2usize;
+    while pos + 4 <= header.len() {
+        if header[pos] != 0xFF {
+            break;
+        }
+        while pos < header.len() && header[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= header.len() {
+            break;
+        }
+        let marker = header[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > header.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([header[pos], header[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > header.len() {
+            break;
+        }
+        // Keep APP1 (EXIF & XMP), APP2 (ICC_PROFILE), and APP13 (IPTC)
+        if marker == 0xE1 || marker == 0xE2 || marker == 0xED {
+            let mut seg = Vec::with_capacity(2 + seg_len);
+            seg.push(0xFF);
+            seg.push(marker);
+            seg.extend_from_slice(&header[pos..pos + seg_len]);
+            if marker == 0xE1 && seg.len() > 10 && &seg[4..10] == b"Exif\0\0" {
+                patch_exif_app1_payload(&mut seg[4..], strip_gps_only);
+            }
+            preserved.extend_from_slice(&seg);
+        }
+        pos += seg_len;
+    }
+
+    if preserved.is_empty() {
+        return encoded_jpeg;
+    }
+
+    // Insert right after SOI (and after APP0 JFIF if present)
+    let mut insert_at = 2usize;
+    if encoded_jpeg.len() >= 6 && encoded_jpeg[2] == 0xFF && encoded_jpeg[3] == 0xE0 {
+        let app0_len = u16::from_be_bytes([encoded_jpeg[4], encoded_jpeg[5]]) as usize;
+        if 4 + app0_len <= encoded_jpeg.len() {
+            insert_at = 4 + app0_len;
+        }
+    }
+
+    let mut out = Vec::with_capacity(encoded_jpeg.len() + preserved.len());
+    out.extend_from_slice(&encoded_jpeg[..insert_at]);
+    out.extend_from_slice(&preserved);
+    out.extend_from_slice(&encoded_jpeg[insert_at..]);
+    out
+}
+
+/// Minimal 5x7 uppercase/ASCII bitmap font for zero-dependency subtle F7 corner watermarks.
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x11, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '@' | '©' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+/// F7: Apply a subtle, configurable-opacity text watermark to an exported image.
+pub fn apply_text_watermark(
+    img: DynamicImage,
+    text: &str,
+    position: &str,
+    opacity: f32,
+) -> DynamicImage {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return img;
+    }
+    let mut rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 64 || h < 64 {
+        return DynamicImage::ImageRgb8(rgb);
+    }
+
+    let chars: Vec<char> = trimmed.chars().take(48).collect();
+    let scale = ((w.min(h) / 360).max(2)).min(8);
+    let char_w = 6 * scale;
+    let text_w = (chars.len() as u32) * char_w;
+    let text_h = 7 * scale;
+    let pad_x = scale * 4;
+    let pad_y = scale * 3;
+    let box_w = (text_w + pad_x * 2).min(w);
+    let box_h = (text_h + pad_y * 2).min(h);
+    let margin = (w.min(h) / 36).max(12);
+
+    let (bx, by) = match position {
+        "bottom_left" => (margin.min(w - box_w), h.saturating_sub(box_h + margin)),
+        "top_right" => (w.saturating_sub(box_w + margin), margin.min(h - box_h)),
+        "center" => ((w - box_w) / 2, (h - box_h) / 2),
+        _ => (w.saturating_sub(box_w + margin), h.saturating_sub(box_h + margin)),
+    };
+
+    let alpha = opacity.clamp(0.1, 0.95);
+    let bg_alpha = (alpha * 0.55).clamp(0.08, 0.65);
+
+    // Translucent dark backdrop pill for legibility on bright skies/snow
+    for py in by..(by + box_h).min(h) {
+        for px in bx..(bx + box_w).min(w) {
+            let p = rgb.get_pixel_mut(px, py);
+            p[0] = ((p[0] as f32) * (1.0 - bg_alpha)) as u8;
+            p[1] = ((p[1] as f32) * (1.0 - bg_alpha)) as u8;
+            p[2] = ((p[2] as f32) * (1.0 - bg_alpha)) as u8;
+        }
+    }
+
+    // Crisp blended white watermark glyphs
+    let start_x = bx + pad_x;
+    let start_y = by + pad_y;
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(*ch);
+        let gx = start_x + (ci as u32) * char_w;
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = gx + rx * scale + sx;
+                            let py = start_y + (ry as u32) * scale + sy;
+                            if px < w && py < h {
+                                let p = rgb.get_pixel_mut(px, py);
+                                p[0] = ((p[0] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                p[1] = ((p[1] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                p[2] = ((p[2] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(rgb)
+}
+
 /// Single-open Phase 1 header inspector: opens the file ONCE (instead of 4 times!), reads only the header
 /// (192 KB for JPEG/images, 2.5 MB for RAW), and extracts fast fingerprint + EXIF + dimensions + embedded thumbnail
 /// from that single in-memory buffer with ZERO extra syscalls and ZERO EOF disk seeks!
@@ -151,6 +496,7 @@ pub struct FastHeaderScan {
     pub orientation: i32,
     pub width: i32,
     pub height: i32,
+    pub duration_ms: Option<i64>,
     pub thumb_bytes: Option<Vec<u8>>,
 }
 
@@ -288,7 +634,7 @@ pub fn scan_header_single_open(path: &Path, media_type: &str, file_size: u64) ->
     hasher.update(&data[..fp_len]);
     let fingerprint = hex::encode(hasher.finalize());
 
-    if media_type == "video" || data.is_empty() {
+    if media_type == "video" {
         return FastHeaderScan {
             fingerprint,
             exif: None,
@@ -296,6 +642,20 @@ pub fn scan_header_single_open(path: &Path, media_type: &str, file_size: u64) ->
             orientation: 1,
             width: 0,
             height: 0,
+            duration_ms: parse_video_duration_ms(path),
+            thumb_bytes: None,
+        };
+    }
+
+    if data.is_empty() {
+        return FastHeaderScan {
+            fingerprint,
+            exif: None,
+            captured_at: None,
+            orientation: 1,
+            width: 0,
+            height: 0,
+            duration_ms: None,
             thumb_bytes: None,
         };
     }
@@ -345,6 +705,7 @@ pub fn scan_header_single_open(path: &Path, media_type: &str, file_size: u64) ->
         orientation,
         width,
         height,
+        duration_ms: None,
         thumb_bytes,
     }
 }
@@ -583,13 +944,282 @@ try { $enc.Save($fs) } finally { $fs.Dispose() }
     None
 }
 
+fn has_ffprobe() -> bool {
+    static FFPROBE_OK: OnceLock<bool> = OnceLock::new();
+    *FFPROBE_OK.get_or_init(|| {
+        let mut cmd = Command::new("ffprobe");
+        cmd.arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    })
+}
+
+/// Pure-Rust zero-dependency ISO BMFF (MP4 / MOV / M4V) duration parser: walks top-level atoms via seek
+/// (only reads ~1 KB even on a 10 GB 4K video!) to read `moov -> mvhd` timescale & duration.
+pub fn parse_mp4_duration_ms(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 8];
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = &hdr[4..8];
+        let (box_size, header_len) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (file_len.saturating_sub(pos), 8u64)
+        } else {
+            (size32, 8u64)
+        };
+        if box_size < header_len || pos.saturating_add(box_size) > file_len {
+            break;
+        }
+
+        if box_type == b"moov" {
+            let moov_end = pos + box_size;
+            let mut cpos = pos + header_len;
+            while cpos + 8 <= moov_end {
+                file.seek(SeekFrom::Start(cpos)).ok()?;
+                if file.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let csize32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let ctype = &hdr[4..8];
+                let (csize, cheader) = if csize32 == 1 {
+                    let mut ext = [0u8; 8];
+                    file.read_exact(&mut ext).ok()?;
+                    (u64::from_be_bytes(ext), 16u64)
+                } else if csize32 == 0 {
+                    (moov_end.saturating_sub(cpos), 8u64)
+                } else {
+                    (csize32, 8u64)
+                };
+                if csize < cheader || cpos.saturating_add(csize) > moov_end {
+                    break;
+                }
+                if ctype == b"mvhd" {
+                    let mut payload = [0u8; 32];
+                    let to_read = ((csize - cheader) as usize).min(32);
+                    if to_read < 20 {
+                        return None;
+                    }
+                    file.read_exact(&mut payload[..to_read]).ok()?;
+                    let version = payload[0];
+                    let (timescale, duration): (u64, u64) = if version == 1 && to_read >= 32 {
+                        let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]) as u64;
+                        let dur = u64::from_be_bytes([
+                            payload[24], payload[25], payload[26], payload[27],
+                            payload[28], payload[29], payload[30], payload[31],
+                        ]);
+                        (ts, dur)
+                    } else {
+                        let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]) as u64;
+                        let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]) as u64;
+                        (ts, dur)
+                    };
+                    if timescale > 0 && duration > 0 {
+                        let ms = ((duration as u128 * 1000) / timescale as u128) as i64;
+                        if ms > 0 {
+                            return Some(ms);
+                        }
+                    }
+                    return None;
+                }
+                cpos = cpos.saturating_add(csize);
+            }
+            break;
+        }
+        pos = pos.saturating_add(box_size);
+    }
+    None
+}
+
+/// Extract total video playtime in milliseconds (fast pure-Rust MP4/MOV parser first, ffprobe fallback for MKV/AVI/WebM/MTS).
+pub fn parse_video_duration_ms(path: &Path) -> Option<i64> {
+    if let Some(ms) = parse_mp4_duration_ms(path) {
+        return Some(ms);
+    }
+    if has_ffprobe() {
+        let mut cmd = Command::new("ffprobe");
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout);
+                if let Ok(secs) = s.trim().parse::<f64>() {
+                    if secs.is_finite() && secs > 0.0 {
+                        return Some((secs * 1000.0).round() as i64);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a crisp JPEG frame thumbnail for a video file using ffmpeg (if present) or native OS shell thumbnailers
+/// (Windows `IShellItemImageFactory` — works out of the box on Windows 10/11 with zero installs!).
+pub fn generate_video_thumb_jpeg_bytes(path: &Path, max_edge: u32) -> Option<Vec<u8>> {
+    // 1. Try ffmpeg if installed on PATH (seek to 1s for non-black frame, fall back to 0s for short clips)
+    if has_ffprobe() || has_ffmpeg() {
+        if has_ffmpeg() {
+            let scale_filter = format!(
+                "scale='min({},iw)':'min({},ih)':force_original_aspect_ratio=decrease",
+                max_edge, max_edge
+            );
+            for ss in ["00:00:01", "00:00:00"] {
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-v", "error", "-ss", ss, "-i"])
+                    .arg(path)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        &scale_filter,
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "-q:v",
+                        "4",
+                        "-",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                if let Ok(output) = cmd.output() {
+                    if output.status.success() && is_valid_jpeg_structure(&output.stdout) {
+                        return Some(output.stdout);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Native Windows Explorer video thumbnailer via IShellItemImageFactory (zero third-party tools needed!)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let tmp_out = std::env::temp_dir().join(format!(
+            "picasso_vthumb_{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        let ps_script = r#"
+Add-Type -AssemblyName System.Drawing
+$code = @"
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+
+public static class ShellThumb {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SIZE { public int cx; public int cy; }
+
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemImageFactory {
+        void GetImage([In, MarshalAs(UnmanagedType.Struct)] SIZE size, [In] int flags, out IntPtr phbm);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItemImageFactory ppv);
+
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteObject(IntPtr hObject);
+
+    public static void SaveJpeg(string src, string dst, int maxEdge) {
+        Guid iid = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+        IShellItemImageFactory factory;
+        SHCreateItemFromParsingName(src, IntPtr.Zero, ref iid, out factory);
+        SIZE sz = new SIZE { cx = maxEdge, cy = maxEdge };
+        IntPtr hbmp = IntPtr.Zero;
+        factory.GetImage(sz, 0x00000000, out hbmp);
+        if (hbmp == IntPtr.Zero) throw new Exception("No thumbnail");
+        try {
+            using (Bitmap bmp = Image.FromHbitmap(hbmp)) {
+                bmp.Save(dst, System.Drawing.Imaging.ImageFormat.Jpeg);
+            }
+        } finally {
+            DeleteObject(hbmp);
+        }
+    }
+}
+"@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Drawing
+[ShellThumb]::SaveJpeg($env:PICASSO_SRC_PATH, $env:PICASSO_DST_PATH, [int]$env:PICASSO_MAX_EDGE)
+"#;
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
+        .env("PICASSO_SRC_PATH", path)
+        .env("PICASSO_DST_PATH", &tmp_out)
+        .env("PICASSO_MAX_EDGE", max_edge.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000);
+
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        let bytes = if ok { fs::read(&tmp_out).ok() } else { None };
+        let _ = fs::remove_file(&tmp_out);
+        if let Some(b) = bytes {
+            if is_valid_jpeg_structure(&b) {
+                return Some(b);
+            }
+        }
+    }
+
+    None
+}
+
 /// Full thumbnail generator used by Phase 2 background backfill and on-demand `media://` cache misses.
-/// Tries embedded thumbnail first, then full decode + AVX2 SIMD resize, then OS/CLI codec fallback (HEIC/AVIF/RAW).
+/// Handles images, RAWs, HEIC/AVIF, AND videos cleanly.
 pub fn generate_thumb_jpeg_bytes(
     path: &Path,
     media_type: &str,
     orientation: i32,
 ) -> Result<(Vec<u8>, i32, i32, bool), String> {
+    if media_type == "video" {
+        if let Some(bytes) = generate_video_thumb_jpeg_bytes(path, 320) {
+            return Ok((bytes, 0, 0, false));
+        }
+        return Err("Video thumbnail extraction unavailable".to_string());
+    }
     // 1. Try fast structurally validated embedded EXIF/RAW thumbnail first
     if let Some(embedded) = extract_fast_embedded_thumbnail(path, media_type) {
         if orientation <= 1 && embedded.len() <= 180 * 1024 {

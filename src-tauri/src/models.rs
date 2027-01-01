@@ -170,17 +170,47 @@ pub struct ImportResult {
 pub struct ExportResizeRequest {
     pub asset_ids: Vec<String>,
     pub destination_dir: String,
+    #[serde(default)]
+    pub new_subfolder_name: Option<String>,
+    #[serde(default)]
     pub max_longest_edge: Option<u32>,
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
     pub scale_percent: Option<f64>,
-    pub format: String, // jpeg | webp | png
+    #[serde(default)]
+    pub resampling_method: Option<String>, // lanczos3 | catmull_rom | mitchell | area
+    #[serde(default)]
+    pub output_sharpening: Option<bool>,
+    pub format: String, // jpeg | webp | png | tiff
     pub quality: u8,
+    #[serde(default)]
     pub target_max_kb: Option<u64>,
+    #[serde(default)]
     pub watermark_text: Option<String>,
+    #[serde(default)]
+    pub watermark_position: Option<String>, // bottom_right | bottom_left | top_right | center
+    #[serde(default)]
+    pub watermark_opacity: Option<f32>,
+    #[serde(default)]
     pub filename_suffix: Option<String>,
+    #[serde(default)]
+    pub conflict_policy: Option<String>, // rename | skip | overwrite
     pub prevent_upscale: bool,
     pub preserve_exif: bool,
     pub strip_gps_only: bool,
     pub suppress_duplicate_alerts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

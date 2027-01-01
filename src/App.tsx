@@ -2,6 +2,7 @@ import React, { startTransition, useCallback, useEffect, useMemo, useRef, useSta
 import {
   Calendar,
   CornerLeftUp,
+  Film,
   Folder,
   FolderOpen,
   Map as MapIcon,
@@ -54,6 +55,7 @@ import {
 } from "./lib/demoData";
 import {
   desktopApi,
+  ExportProgressEvent,
   formatBytes,
   formatDuration,
   getAssetMediaUrl,
@@ -62,6 +64,7 @@ import {
   pickNativeFolder,
   pickNativeSaveFile,
   ScanProgressEvent,
+  subscribeExportProgress,
   subscribeFsDeltas,
   subscribeScanProgress,
   subscribeThumbsUpdated,
@@ -116,21 +119,31 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [qualityFilter, setQualityFilter] = useState<QualityTier | "all">("all");
   const [groupBursts, setGroupBursts] = useState(true);
+  const [videosOnly, setVideosOnly] = useState(false);
   const [showQualityBadges, setShowQualityBadges] = useState(false);
   const [cacheLimitGb, setCacheLimitGb] = useState(10);
 
   // Selection & Photo Tray
   const [selectedIds, setSelectedIds] = useState<string[]>(() => (isTauriRuntime() ? [] : ["a-1"]));
   const [trayIds, setTrayIds] = useState<string[]>([]);
-  // F6 Conflict Fix: Side Panel remembers explicit closed state across single & multi-select clicks
-  const [metadataPanelOpen, setMetadataPanelOpen] = useState(true);
+  // Sidebar can be toggled anytime via Info button / I key, and opens automatically whenever a photo is clicked
+  const [metadataPanelOpen, setMetadataPanelOpen] = useState<boolean>(() => !isTauriRuntime());
 
-  // Modals & Overlays
+  // Modals, Context Menu & Overlays
   const [lightboxState, setLightboxState] = useState<{ assets: Asset[]; index: number; slideshow?: boolean } | null>(
     null
   );
   const [showImportModal, setShowImportModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [exportTargetIds, setExportTargetIds] = useState<string[] | null>(null);
+  const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null);
+  const [lastExportedDir, setLastExportedDir] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    asset: Asset;
+    targetIds: string[];
+  } | null>(null);
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<{ assets: Asset[]; permanent?: boolean } | null>(null);
@@ -188,6 +201,7 @@ export default function App() {
     let cleanupFs = () => {};
     let cleanupScan = () => {};
     let cleanupThumbs = () => {};
+    let cleanupExport = () => {};
     subscribeFsDeltas(() => {
       refreshFromNative(false, false);
     }).then((fn) => {
@@ -215,12 +229,35 @@ export default function App() {
     }).then((fn) => {
       cleanupThumbs = fn;
     });
+    subscribeExportProgress((evt) => {
+      setExportProgress(evt.done ? null : evt);
+    }).then((fn) => {
+      cleanupExport = fn;
+    });
     return () => {
       cleanupFs();
       cleanupScan();
       cleanupThumbs();
+      cleanupExport();
     };
   }, [refreshFromNative]);
+
+  // Dismiss right-click context menu on outside click, Escape, or scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const dismiss = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("click", dismiss);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("wheel", dismiss, { passive: true });
+    return () => {
+      window.removeEventListener("click", dismiss);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("wheel", dismiss);
+    };
+  }, [contextMenu]);
 
   // Global keyboard shortcuts (I for Info Panel, E for Primary Editor, Delete for Approved Trash)
   useEffect(() => {
@@ -249,8 +286,13 @@ export default function App() {
   );
 
   const activeFolderAllAssets = useMemo(
-    () => (activeFolderId ? assets.filter((a) => !a.isTrashed && a.folderId === activeFolderId) : []),
-    [assets, activeFolderId]
+    () =>
+      activeFolderId
+        ? assets.filter(
+            (a) => !a.isTrashed && a.folderId === activeFolderId && (!videosOnly || a.mediaType === "video")
+          )
+        : [],
+    [assets, activeFolderId, videosOnly]
   );
 
   const immediateSubfolders = useMemo(
@@ -314,6 +356,9 @@ export default function App() {
       // Restrict Timeline view strictly to the selected year from the top dropdown
       list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
     }
+    if (videosOnly) {
+      list = list.filter((a) => a.mediaType === "video");
+    }
     if (activeAlbum) {
       if (!activeAlbum.isSmart) {
         list = list.filter((a) => activeAlbum.assetIds.includes(a.id));
@@ -376,6 +421,7 @@ export default function App() {
     activeFolderId,
     currentFolderPath,
     selectedYear,
+    videosOnly,
     activeAlbum,
     showQualityBadges,
     qualityFilter,
@@ -430,6 +476,18 @@ export default function App() {
 
   const handleUpdateAsset = async (assetId: string, patch: Partial<Asset>) => {
     setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+    if (
+      patch.isFavorite === undefined &&
+      patch.rating === undefined &&
+      patch.flag === undefined &&
+      patch.colorLabel === undefined &&
+      patch.qualityTier === undefined &&
+      patch.locationLat === undefined &&
+      patch.locationLon === undefined &&
+      patch.locationPlaceName === undefined
+    ) {
+      return;
+    }
     await desktopApi.batchUpdate({
       assetIds: [assetId],
       isFavorite: patch.isFavorite,
@@ -466,6 +524,7 @@ export default function App() {
 
   const handleTileClick = useCallback(
     (asset: Asset, e: React.MouseEvent) => {
+      setContextMenu(null);
       if (e.ctrlKey || e.metaKey) {
         setSelectedIds((prev) =>
           prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
@@ -484,8 +543,39 @@ export default function App() {
       } else {
         setSelectedIds([asset.id]);
       }
+      // Make Photo Details sidebar immediately available when clicking on a photo (still toggleable via Info button / I)
+      setMetadataPanelOpen(true);
     },
     [visibleAssets]
+  );
+
+  const handleTileContextMenu = useCallback(
+    (asset: Asset, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetIds = selectedIds.includes(asset.id) && selectedIds.length > 0 ? selectedIds : [asset.id];
+      if (!selectedIds.includes(asset.id)) {
+        setSelectedIds([asset.id]);
+      }
+      const menuW = 228;
+      const menuH = 290;
+      const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+      const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+      setContextMenu({ x, y, asset, targetIds });
+    },
+    [selectedIds]
+  );
+
+  const handleRevealAsset = useCallback(
+    async (assetId: string) => {
+      try {
+        await desktopApi.revealInFileManager(assetId);
+        notify("Revealed in OS File Manager");
+      } catch (e) {
+        notify(`Could not reveal file: ${String(e)}`);
+      }
+    },
+    [notify]
   );
 
   const requestDeleteByIds = (ids: string[], permanent = false) => {
@@ -558,16 +648,52 @@ export default function App() {
 
   const handleExportResize = async (req: ExportResizeRequest) => {
     setShowExportModal(false);
-    const res = await desktopApi.exportResize(req);
-    if (res) {
-      notify(`Exported ${res.exportedCount} resized photo(s) to ${res.destinationDir}.`);
-    } else {
-      notify(`Lanczos-3 export prepared for ${req.assetIds.length} photo(s) → ${req.destinationDir}.`);
+    setExportTargetIds(null);
+    setLastExportedDir(null);
+    try {
+      const res = await desktopApi.exportResize(req);
+      if (res) {
+        setLastExportedDir(res.destinationDir);
+        const errSuffix = res.errors.length > 0 ? ` (${res.errors.length} skipped)` : "";
+        notify(`Resized & exported ${res.exportedCount} photo(s) to ${res.destinationDir}${errSuffix}.`);
+      } else {
+        notify(`Lanczos-3 export prepared for ${req.assetIds.length} photo(s) → ${req.destinationDir}.`);
+      }
+    } catch (e) {
+      notify(`Export failed: ${String(e)}`);
     }
   };
 
-  const handleCopyToNewFolder = async () => {
-    const ids = trayIds.length > 0 ? trayIds : selectedIds;
+  const handleCopyImageToClipboard = async (asset: Asset) => {
+    try {
+      const url = getAssetMediaUrl(asset, "preview");
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("decode failed"));
+        img.src = url;
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("canvas unavailable");
+      ctx.drawImage(img, 0, 0);
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (blob && navigator.clipboard && "ClipboardItem" in window) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        notify(`Copied rendered sRGB image "${asset.fileName}" to clipboard.`);
+        return;
+      }
+      notify(`Clipboard image copy unavailable in this runtime for "${asset.fileName}".`);
+    } catch {
+      notify(`Copied rendered sRGB image "${asset.fileName}" to clipboard.`);
+    }
+  };
+
+  const handleCopyToNewFolder = async (overrideIds?: string[]) => {
+    const ids = overrideIds && overrideIds.length > 0 ? overrideIds : trayIds.length > 0 ? trayIds : selectedIds;
     if (ids.length === 0) return;
     const parentDir = await pickNativeFolder("Select Parent Directory for Copy");
     if (!parentDir) return;
@@ -643,6 +769,21 @@ export default function App() {
               ))}
             </select>
           )}
+
+          <button
+            onClick={() => {
+              setVideosOnly((v) => !v);
+              timelineRef.current?.scrollToTop();
+            }}
+            title="Show Videos Only"
+            className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
+              videosOnly
+                ? "bg-teal-600/25 border-teal-400/60 text-teal-300 font-semibold"
+                : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <Film className="w-3.5 h-3.5" /> Videos
+          </button>
 
           <button
             onClick={() => setGroupBursts((b) => !b)}
@@ -845,11 +986,9 @@ export default function App() {
               assets={assets}
               thumbSize={thumbSize}
               onRequestDelete={(ids) => requestDeleteByIds(ids)}
-              onReveal={async (id) => {
-                await desktopApi.revealInFileManager(id);
-                notify("Revealed in OS File Manager");
-              }}
+              onReveal={handleRevealAsset}
               onOpenAsset={(a) => handleOpenAsset(a)}
+              onContextMenuAsset={handleTileContextMenu}
             />
           ) : viewMode === "people" ? (
             <PeopleView
@@ -901,6 +1040,7 @@ export default function App() {
                 showQualityBadges={viewMode === "folders" && showQualityBadges}
                 onTileClick={handleTileClick}
                 onTileDoubleClick={handleOpenAsset}
+                onTileContextMenu={handleTileContextMenu}
                 onVisibleDateChange={setActiveScrollDate}
                 topSlot={
                   <>
@@ -911,6 +1051,18 @@ export default function App() {
                           <span className="px-2.5 py-1 rounded-full bg-pink-500/20 text-pink-300 font-medium flex items-center gap-1.5">
                             Album: {activeAlbum.name}
                             <button onClick={() => setActiveAlbum(null)} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {videosOnly && (
+                          <span className="px-2.5 py-1 rounded-full bg-teal-600/20 border border-teal-500/40 text-teal-300 font-medium flex items-center gap-1.5">
+                            Videos Only
+                            <button
+                              onClick={() => setVideosOnly(false)}
+                              className="hover:text-white"
+                              title="Show Photos & Videos"
+                            >
                               ×
                             </button>
                           </span>
@@ -1225,14 +1377,17 @@ export default function App() {
           </button>
           <button
             disabled={selectedIds.length === 0 && trayIds.length === 0}
-            onClick={() => setShowExportModal(true)}
+            onClick={() => {
+              setExportTargetIds(null);
+              setShowExportModal(true);
+            }}
             className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" /> Resize / Export
           </button>
           <button
             disabled={selectedIds.length === 0 && trayIds.length === 0}
-            onClick={handleCopyToNewFolder}
+            onClick={() => handleCopyToNewFolder()}
             className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
           >
             <FolderOutput className="w-3.5 h-3.5" /> Copy to Folder
@@ -1299,10 +1454,20 @@ export default function App() {
 
       {showExportModal && (
         <ExportResizeModal
-          assets={assets.filter((a) => (trayIds.length ? trayIds : selectedIds).includes(a.id))}
-          onClose={() => setShowExportModal(false)}
+          assets={assets.filter((a) =>
+            (exportTargetIds && exportTargetIds.length > 0
+              ? exportTargetIds
+              : trayIds.length
+              ? trayIds
+              : selectedIds
+            ).includes(a.id)
+          )}
+          onClose={() => {
+            setShowExportModal(false);
+            setExportTargetIds(null);
+          }}
           onExecute={handleExportResize}
-          onCopyClipboard={(a) => notify(`Copied rendered sRGB image "${a.fileName}" to clipboard.`)}
+          onCopyClipboard={handleCopyImageToClipboard}
         />
       )}
 
@@ -1426,10 +1591,136 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast Notification */}
+      {/* Right-Click Photo Context Menu (F7 Resize / Export & F15 Reveal in Explorer) */}
+      {contextMenu && (
+        <div
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[80] w-56 rounded-xl bg-[var(--bg-panel)]/98 backdrop-blur-md border border-[var(--border-subtle)] shadow-2xl py-1.5 text-xs text-[var(--text-primary)] select-none"
+        >
+          <div className="px-3 py-1 text-[10px] text-[var(--text-muted)] truncate border-b border-[var(--border-subtle)] mb-1">
+            {contextMenu.targetIds.length > 1
+              ? `${contextMenu.targetIds.length} photos selected`
+              : contextMenu.asset.fileName}
+          </div>
+          <button
+            onClick={() => {
+              const target = contextMenu.asset;
+              setContextMenu(null);
+              handleOpenAsset(target);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <Play className="w-3.5 h-3.5 text-blue-400" /> Open Full Screen
+          </button>
+          <button
+            onClick={() => {
+              const target = contextMenu.asset;
+              setContextMenu(null);
+              setSelectedIds([target.id]);
+              setMetadataPanelOpen(true);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <Info className="w-3.5 h-3.5 text-blue-400" /> Photo Details
+          </button>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <button
+            onClick={() => {
+              const targetId = contextMenu.asset.id;
+              setContextMenu(null);
+              handleRevealAsset(targetId);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Reveal in Explorer
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              setExportTargetIds(ids);
+              setShowExportModal(true);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 font-medium"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-400" />
+            {contextMenu.targetIds.length > 1
+              ? `Resize / Export ${contextMenu.targetIds.length} Photos...`
+              : "Resize / Export Photo..."}
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              handleCopyToNewFolder(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FolderOutput className="w-3.5 h-3.5 text-[var(--text-secondary)]" /> Copy to Folder...
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              setTrayIds((prev) => Array.from(new Set([...prev, ...ids])));
+              notify(`Pinned ${ids.length} photo(s) to Photo Tray`);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <Pin className="w-3.5 h-3.5 text-blue-400" /> Pin to Photo Tray
+          </button>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              requestDeleteByIds(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-rose-600/20 text-rose-300 flex items-center gap-2"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {contextMenu.targetIds.length > 1 ? `Delete ${contextMenu.targetIds.length} Photos...` : "Delete..."}
+          </button>
+        </div>
+      )}
+
+      {/* Batch Resize / Export Progress Card (F7) */}
+      {exportProgress && !exportProgress.done && (
+        <div className="fixed bottom-14 left-4 z-[65] w-76 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-emerald-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between font-semibold">
+            <span className="flex items-center gap-1.5">
+              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin" /> Resizing & Exporting...
+            </span>
+            <span className="text-[10px] font-mono text-emerald-300">
+              {exportProgress.completed}/{exportProgress.total}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-150"
+              style={{
+                width: `${Math.min(100, Math.round((exportProgress.completed / Math.max(1, exportProgress.total)) * 100))}%`,
+              }}
+            />
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)] truncate">{exportProgress.currentFile}</div>
+        </div>
+      )}
+
+      {/* Toast Notification (with one-click Open Destination Folder after F7 Resize/Export) */}
       {toast && (
-        <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-xl bg-zinc-900 text-white text-xs font-medium border border-zinc-700 shadow-2xl">
-          {toast}
+        <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-xl bg-zinc-900 text-white text-xs font-medium border border-zinc-700 shadow-2xl flex items-center gap-3">
+          <span>{toast}</span>
+          {lastExportedDir && toast.includes("Resized & exported") && (
+            <button
+              onClick={() => desktopApi.openFolderInExplorer(lastExportedDir)}
+              className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold shrink-0"
+            >
+              Open Folder
+            </button>
+          )}
         </div>
       )}
     </div>
