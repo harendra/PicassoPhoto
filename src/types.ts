@@ -200,6 +200,11 @@ export interface TrashPreview {
   qualityBreakdown: Record<string, number>;
 }
 
+export interface SavedExternalProgram {
+  name: string;
+  path: string;
+}
+
 export interface UserSettings {
   theme?: ThemeMode;
   scrollWheelMode?: ScrollWheelMode;
@@ -210,6 +215,7 @@ export interface UserSettings {
   onboardingCompleted?: boolean;
   pendingAddFolder?: string | null;
   pendingOpenFile?: string | null;
+  externalPrograms?: SavedExternalProgram[];
 }
 
 export interface OpenMediaFileResult {

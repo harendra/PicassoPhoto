@@ -1027,19 +1027,73 @@ pub fn stats_get(state: State<'_, AppState>) -> Result<LibraryStats, String> {
     })
 }
 
-/// F10: External Program Launch (FastStone-style Open/Edit With).
+/// F10: External Program Launch (Open With saved or user-chosen external application).
 #[tauri::command]
 pub fn external_program_launch(
     executable_path: String,
     file_paths: Vec<String>,
 ) -> Result<(), String> {
-    if !Path::new(&executable_path).exists() {
-        return Err(format!("External program not found: {}", executable_path));
+    let exe = executable_path.trim();
+    if exe.is_empty() {
+        return Err("No program selected.".to_string());
     }
-    Command::new(&executable_path)
+    let exe_path = Path::new(exe);
+    if !exe_path.exists() {
+        return Err(format!("Program not found: {}", exe));
+    }
+    if file_paths.is_empty() {
+        return Err("No photo file specified to open.".to_string());
+    }
+
+    let ext = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if ext == "lnk" {
+            Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(exe)
+                .args(&file_paths)
+                .creation_flags(0x08000000)
+                .spawn()
+                .map_err(|e| format!("Failed to launch shortcut: {}", e))?;
+            return Ok(());
+        }
+        if ext == "bat" || ext == "cmd" {
+            Command::new("cmd")
+                .arg("/C")
+                .arg(exe)
+                .args(&file_paths)
+                .creation_flags(0x08000000)
+                .spawn()
+                .map_err(|e| format!("Failed to launch script: {}", e))?;
+            return Ok(());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if ext == "app" || exe_path.is_dir() {
+            Command::new("open")
+                .arg("-a")
+                .arg(exe)
+                .args(&file_paths)
+                .spawn()
+                .map_err(|e| format!("Failed to launch application: {}", e))?;
+            return Ok(());
+        }
+    }
+
+    let _ = ext;
+    Command::new(exe)
         .args(&file_paths)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Failed to launch program: {}", e))?;
     Ok(())
 }
 

@@ -18,19 +18,24 @@ import {
   FolderOpen,
   Sparkles,
 } from "lucide-react";
-import { Asset, AssetEdit, QualityTier, ScrollWheelMode } from "../types";
+import { Asset, AssetEdit, QualityTier, SavedExternalProgram, ScrollWheelMode } from "../types";
 import { formatBytes, getAssetMediaUrl, isTauriRuntime } from "../lib/api";
+import { OpenWithMenuItem } from "./OpenWithMenuItem";
 
 interface LightboxViewerProps {
   assets: Asset[];
   initialIndex: number;
   scrollWheelMode: ScrollWheelMode;
   autoStartSlideshow?: boolean;
+  externalPrograms: SavedExternalProgram[];
   onClose: () => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onSaveEdit: (assetId: string, edit: AssetEdit) => void;
   onRequestDelete: (assetIds: string[]) => void;
   onReveal: (assetId: string) => void;
+  onOpenWithProgram: (assetIds: string[], program: SavedExternalProgram) => void;
+  onChooseExternalProgram: (assetIds: string[]) => void;
+  onRemoveExternalProgram: (programPath: string) => void;
 }
 
 const DEFAULT_EDIT: AssetEdit = {
@@ -147,11 +152,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   initialIndex,
   scrollWheelMode,
   autoStartSlideshow = false,
+  externalPrograms,
   onClose,
   onUpdateAsset,
   onSaveEdit,
   onRequestDelete,
   onReveal,
+  onOpenWithProgram,
+  onChooseExternalProgram,
+  onRemoveExternalProgram,
 }) => {
   const [index, setIndex] = useState(initialIndex);
   const current = assets[index];
@@ -185,6 +194,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   // FastStone edge-reveal HUD states (all hidden by default for pure edge-to-edge viewing)
   const [hudZone, setHudZone] = useState<"none" | "top" | "bottom" | "left" | "right">("none");
   const [cursorHidden, setCursorHidden] = useState(false);
+  const [viewerContextMenu, setViewerContextMenu] = useState<{ x: number; y: number } | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const lastWheelRef = useRef(0);
   const holdTimerRef = useRef<number | null>(null);
@@ -388,6 +398,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   useEffect(() => {
     if (!slideshowPlaying) return;
     const timer = window.setInterval(() => {
+      setViewerContextMenu(null);
       setIndex((prev) => (prev + 1) % assets.length);
       setActualRawMode(false);
       setZoom(1);
@@ -399,6 +410,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const step = useCallback(
     (delta: number) => {
       cancelPreload();
+      setViewerContextMenu(null);
       setIndex((prev) => Math.max(0, Math.min(assets.length - 1, prev + delta)));
       setActualRawMode(false);
       setZoom(1);
@@ -411,6 +423,11 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!current) return;
+      if (e.key === "Escape" && viewerContextMenu) {
+        e.preventDefault();
+        setViewerContextMenu(null);
+        return;
+      }
       if (e.key === "Escape" || e.key === "F11" || e.key === "Enter") {
         e.preventDefault();
         handleClose();
@@ -451,7 +468,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, edit, step, handleClose, onUpdateAsset, onSaveEdit, onRequestDelete]);
+  }, [current, edit, viewerContextMenu, step, handleClose, onUpdateAsset, onSaveEdit, onRequestDelete]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -468,6 +485,10 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const handleContainerMouseMove = (e: React.MouseEvent) => {
     setCursorHidden(false);
     if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+
+    if (viewerContextMenu) {
+      return;
+    }
 
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -496,6 +517,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   // Configurable & trackpad-debounced mouse-wheel navigation + zoom-pan awareness
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
+    if (viewerContextMenu) setViewerContextMenu(null);
     if (e.ctrlKey || scrollWheelMode === "zoom") {
       setZoom((z) => Math.max(1, Math.min(8, +(z - Math.sign(e.deltaY) * 0.25).toFixed(2))));
       return;
@@ -529,20 +551,44 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   return (
     <div
       className={`fixed inset-0 z-[100] bg-black text-zinc-100 overflow-hidden select-none ${
-        cursorHidden && hudZone === "none" && !showEditDrawer ? "cursor-none" : ""
+        cursorHidden && hudZone === "none" && !showEditDrawer && !viewerContextMenu ? "cursor-none" : ""
       }`}
       onMouseMove={handleContainerMouseMove}
       onWheel={handleWheel}
+      onClick={() => {
+        if (viewerContextMenu) setViewerContextMenu(null);
+      }}
     >
       {/* PURE EDGE-TO-EDGE FULL-SCREEN IMAGE CANVAS (100vw x 100vh, ZERO CHROME) */}
       <div
         className="w-screen h-screen flex items-center justify-center overflow-hidden"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+          setLoupeActive(false);
+          setCursorHidden(false);
+          if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+          const menuW = 224;
+          const menuH = isVideo ? 190 : 340;
+          const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+          const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+          setViewerContextMenu({ x, y });
+        }}
         onDoubleClick={() => {
+          if (viewerContextMenu) {
+            setViewerContextMenu(null);
+            return;
+          }
           if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
           setLoupeActive(false);
           handleClose();
         }}
         onMouseDown={(e) => {
+          if (viewerContextMenu) {
+            if (e.button === 0) setViewerContextMenu(null);
+            return;
+          }
           if (current.mediaType === "video" || e.button !== 0) return;
           const x = (e.clientX / window.innerWidth) * 100;
           const y = (e.clientY / window.innerHeight) * 100;
@@ -889,6 +935,135 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           })()}
         </div>
       </div>
+      )}
+      {/* FULL-SCREEN RIGHT-CLICK CONTEXT MENU */}
+      {viewerContextMenu && (
+        <div
+          style={{ left: `${viewerContextMenu.x}px`, top: `${viewerContextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[120] w-56 rounded-xl bg-zinc-950/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-xs text-zinc-100 select-none"
+        >
+          <div
+            className="px-3 py-1 text-[10px] text-zinc-400 truncate border-b border-white/10 mb-1"
+            title={current.fileName}
+          >
+            {current.fileName}
+          </div>
+          <OpenWithMenuItem
+            programs={externalPrograms}
+            menuX={viewerContextMenu.x}
+            menuWidth={224}
+            darkFullscreen
+            onOpenWithProgram={(program) => {
+              const id = current.id;
+              setViewerContextMenu(null);
+              onOpenWithProgram([id], program);
+            }}
+            onChooseProgram={() => {
+              const id = current.id;
+              setViewerContextMenu(null);
+              onChooseExternalProgram([id]);
+            }}
+            onRemoveProgram={onRemoveExternalProgram}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const id = current.id;
+              setViewerContextMenu(null);
+              onReveal(id);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Reveal in Explorer
+          </button>
+
+          {!isVideo && (
+            <>
+              <div className="my-1 border-t border-white/10" />
+              {current.mediaType === "raw" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewerContextMenu(null);
+                    setActualRawMode((m) => !m);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  {actualRawMode ? "Switch to Embedded Preview (A)" : "Decode Actual RAW (A)"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setViewerContextMenu(null);
+                  onSaveEdit(current.id, { ...edit, rotateDeg: (edit.rotateDeg + 90) % 360 });
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+              >
+                <RotateCw className="w-3.5 h-3.5 text-zinc-300" /> Rotate 90° Right (R)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewerContextMenu(null);
+                  setShowEditDrawer((d) => !d);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+              >
+                <Sliders className="w-3.5 h-3.5 text-blue-400" /> Quick Edits
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewerContextMenu(null);
+                  onUpdateAsset(current.id, { isFavorite: !current.isFavorite });
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+              >
+                <Heart className={`w-3.5 h-3.5 ${current.isFavorite ? "text-rose-400 fill-current" : "text-zinc-300"}`} />
+                {current.isFavorite ? "Remove Favorite (H)" : "Favorite (H)"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewerContextMenu(null);
+                  onUpdateAsset(current.id, { flag: current.flag === "pick" ? "none" : "pick" });
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-white/10 flex items-center gap-2"
+              >
+                <Flag className={`w-3.5 h-3.5 ${current.flag === "pick" ? "text-emerald-400" : "text-zinc-300"}`} />
+                {current.flag === "pick" ? "Unpick (P)" : "Pick (P)"}
+              </button>
+            </>
+          )}
+
+          <div className="my-1 border-t border-white/10" />
+          <button
+            type="button"
+            onClick={() => {
+              const id = current.id;
+              setViewerContextMenu(null);
+              onRequestDelete([id]);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-rose-600/25 text-rose-300 flex items-center gap-2"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Delete...
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewerContextMenu(null);
+              handleClose();
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-white/10 text-zinc-300 flex items-center gap-2"
+          >
+            <X className="w-3.5 h-3.5" /> Exit Fullscreen (Esc)
+          </button>
+        </div>
       )}
     </div>
   );

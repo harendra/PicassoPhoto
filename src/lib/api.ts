@@ -96,6 +96,34 @@ export async function pickNativeSaveFile(defaultName: string): Promise<string | 
   return window.prompt("Backup destination file path:", `C:\\Backups\\${defaultName}`);
 }
 
+export async function pickNativeProgramFile(title = "Choose Program"): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      ...(isWindowsWebView()
+        ? {
+            filters: [
+              { name: "Programs", extensions: ["exe", "bat", "cmd", "lnk"] },
+              { name: "All Files", extensions: ["*"] },
+            ],
+          }
+        : {}),
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  return window.prompt(title, "C:\\Program Files\\GIMP 2\\bin\\gimp-2.10.exe");
+}
+
+export function deriveProgramName(programPath: string): string {
+  const cleaned = programPath.trim().replace(/[\\/]+$/, "");
+  const leaf = cleaned.split(/[\\/]/).pop() || cleaned;
+  const withoutExt = leaf.replace(/\.(exe|app|lnk|bat|cmd)$/i, "").trim();
+  return withoutExt || "External Program";
+}
+
 export interface ScanProgressEvent {
   folderId: string;
   folderName: string;

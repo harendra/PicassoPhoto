@@ -365,6 +365,13 @@ pub struct ScanProgressEvent {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedExternalProgram {
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSettings {
@@ -377,6 +384,8 @@ pub struct UserSettings {
     pub onboarding_completed: Option<bool>,
     pub pending_add_folder: Option<String>,
     pub pending_open_file: Option<String>,
+    #[serde(default)]
+    pub external_programs: Option<Vec<SavedExternalProgram>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

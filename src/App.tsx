@@ -42,6 +42,7 @@ import {
   ImportRequest,
   LibraryFolder,
   QualityTier,
+  SavedExternalProgram,
   ScrollWheelMode,
   SetDataDirResult,
   StorageConfigInfo,
@@ -54,6 +55,7 @@ import {
   DEMO_FOLDERS,
 } from "./lib/demoData";
 import {
+  deriveProgramName,
   desktopApi,
   ExportProgressEvent,
   getAssetMediaUrl,
@@ -61,6 +63,7 @@ import {
   isTauriRuntime,
   pickNativeFolder,
   pickNativeMediaFile,
+  pickNativeProgramFile,
   pickNativeSaveFile,
   ScanProgressEvent,
   subscribeExportProgress,
@@ -77,6 +80,7 @@ import {
 } from "./lib/folderTree";
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
+import { OpenWithMenuItem } from "./components/OpenWithMenuItem";
 import { MetadataPanel } from "./components/MetadataPanel";
 import {
   VirtualizedTimeline,
@@ -181,6 +185,23 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showOnboardingModal, setShowOnboardingModal] = useState(false);
   const [onboardingCompleted, setOnboardingCompleted] = useState(false);
+  const [externalPrograms, setExternalPrograms] = useState<SavedExternalProgram[]>(() => {
+    try {
+      const raw = window.localStorage.getItem("picasso:externalPrograms");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (p): p is SavedExternalProgram =>
+              Boolean(p && typeof p.name === "string" && typeof p.path === "string" && p.path.trim())
+          );
+        }
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return [];
+  });
   const [storageConfig, setStorageConfig] = useState<StorageConfigInfo | null>(null);
   const settingsLoadedRef = useRef<boolean>(false);
   const [pendingDelete, setPendingDelete] = useState<{ assets: Asset[]; permanent?: boolean } | null>(null);
@@ -201,6 +222,8 @@ export default function App() {
   contextMenuRef.current = contextMenu;
   const folderContextMenuRef = useRef(folderContextMenu);
   folderContextMenuRef.current = folderContextMenu;
+  const externalProgramsRef = useRef<SavedExternalProgram[]>(externalPrograms);
+  externalProgramsRef.current = externalPrograms;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -246,6 +269,14 @@ export default function App() {
           }
           if (typeof saved.groupBursts === "boolean") {
             setGroupBursts(saved.groupBursts);
+          }
+          if (Array.isArray(saved.externalPrograms)) {
+            setExternalPrograms(
+              saved.externalPrograms.filter(
+                (p): p is SavedExternalProgram =>
+                  Boolean(p && typeof p.name === "string" && typeof p.path === "string" && p.path.trim())
+              )
+            );
           }
           resolvedOnboardingDone = Boolean(saved.onboardingCompleted);
           pendingFolder = saved.pendingAddFolder || null;
@@ -311,11 +342,21 @@ export default function App() {
           cacheLimitGb,
           groupBursts,
           onboardingCompleted,
+          externalPrograms,
         })
         .catch(() => {});
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted]);
+  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted, externalPrograms]);
+
+  // Mirror saved external programs in localStorage (ensures persistence in browser mode too)
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("picasso:externalPrograms", JSON.stringify(externalPrograms));
+    } catch {
+      // Ignore storage error
+    }
+  }, [externalPrograms]);
 
   // Persist user-created albums in localStorage
   useEffect(() => {
@@ -904,11 +945,109 @@ export default function App() {
       setSelectedIds([asset.id]);
     }
     const menuW = 240;
-    const menuH = 360;
+    const menuH = 400;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
     setContextMenu({ x, y, asset, targetIds });
   }, []);
+
+  const persistExternalProgramsNow = useCallback(
+    (next: SavedExternalProgram[]) => {
+      setExternalPrograms(next);
+      if (isTauriRuntime() && settingsLoadedRef.current) {
+        desktopApi
+          .saveUserSettings({
+            theme,
+            scrollWheelMode,
+            gridLayout,
+            thumbSize,
+            cacheLimitGb,
+            groupBursts,
+            onboardingCompleted,
+            externalPrograms: next,
+          })
+          .catch(() => {});
+      }
+    },
+    [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted]
+  );
+
+  const handleOpenWithProgram = useCallback(
+    async (assetIds: string[], program: SavedExternalProgram) => {
+      const targetAssets = assetIds
+        .map((id) => assetsRef.current.find((a) => a.id === id))
+        .filter((a): a is Asset => Boolean(a && a.filePath));
+      if (targetAssets.length === 0) return;
+
+      const filePaths = targetAssets.map((a) => a.filePath);
+      try {
+        await desktopApi.launchExternalProgram(program.path, filePaths);
+        // Move used program to the top of saved list (deduplicated by normalized path)
+        const key = pathCompareKey(program.path);
+        const updated = [program, ...externalProgramsRef.current.filter((p) => pathCompareKey(p.path) !== key)];
+        persistExternalProgramsNow(updated);
+        notify(
+          targetAssets.length > 1
+            ? `Opened ${targetAssets.length} photos in ${program.name}`
+            : `Opened ${targetAssets[0].fileName} in ${program.name}`
+        );
+      } catch (err) {
+        notify(`Could not open in ${program.name}: ${String(err)}`);
+      }
+    },
+    [persistExternalProgramsNow, notify]
+  );
+
+  const handleChooseExternalProgram = useCallback(
+    async (assetIds: string[]) => {
+      const targetAssets = assetIds
+        .map((id) => assetsRef.current.find((a) => a.id === id))
+        .filter((a): a is Asset => Boolean(a && a.filePath));
+      if (targetAssets.length === 0) return;
+
+      const picked = await pickNativeProgramFile("Choose Program to Open Photo");
+      const trimmed = picked?.trim();
+      if (!trimmed) return;
+
+      const program: SavedExternalProgram = {
+        name: deriveProgramName(trimmed),
+        path: trimmed,
+      };
+      const filePaths = targetAssets.map((a) => a.filePath);
+      try {
+        await desktopApi.launchExternalProgram(program.path, filePaths);
+        const key = pathCompareKey(program.path);
+        const currentList = externalProgramsRef.current;
+        const alreadySaved = currentList.some((p) => pathCompareKey(p.path) === key);
+        const updated = [program, ...currentList.filter((p) => pathCompareKey(p.path) !== key)];
+        persistExternalProgramsNow(updated);
+        notify(
+          `${
+            targetAssets.length > 1
+              ? `Opened ${targetAssets.length} photos`
+              : `Opened ${targetAssets[0].fileName}`
+          } in ${program.name}${alreadySaved ? "" : " (saved for future use)"}`
+        );
+      } catch (err) {
+        notify(`Could not launch ${program.name}: ${String(err)}`);
+      }
+    },
+    [persistExternalProgramsNow, notify]
+  );
+
+  const handleRemoveExternalProgram = useCallback(
+    (programPath: string) => {
+      const key = pathCompareKey(programPath);
+      const currentList = externalProgramsRef.current;
+      const removed = currentList.find((p) => pathCompareKey(p.path) === key);
+      const updated = currentList.filter((p) => pathCompareKey(p.path) !== key);
+      persistExternalProgramsNow(updated);
+      if (removed) {
+        notify(`Removed ${removed.name} from Open With`);
+      }
+    },
+    [persistExternalProgramsNow, notify]
+  );
 
   const handleRevealAsset = useCallback(
     async (assetId: string) => {
@@ -1066,6 +1205,7 @@ export default function App() {
         onboardingCompleted: true,
         pendingAddFolder: opts.folderToAdd,
         pendingOpenFile: opts.fileToOpen,
+        externalPrograms,
       });
       await desktopApi.setDataDir(opts.customDataDir, true);
       setShowOnboardingModal(false);
@@ -1085,6 +1225,7 @@ export default function App() {
           onboardingCompleted: true,
           pendingAddFolder: null,
           pendingOpenFile: null,
+          externalPrograms,
         })
         .catch(() => {});
     }
@@ -1977,11 +2118,15 @@ export default function App() {
           initialIndex={lightboxState.index}
           scrollWheelMode={scrollWheelMode}
           autoStartSlideshow={lightboxState.slideshow}
+          externalPrograms={externalPrograms}
           onClose={() => setLightboxState(null)}
           onUpdateAsset={handleUpdateAsset}
           onSaveEdit={handleSaveEdit}
           onRequestDelete={(ids) => requestDeleteByIds(ids)}
           onReveal={(id) => desktopApi.revealInFileManager(id)}
+          onOpenWithProgram={handleOpenWithProgram}
+          onChooseExternalProgram={handleChooseExternalProgram}
+          onRemoveExternalProgram={handleRemoveExternalProgram}
         />
       )}
 
@@ -2189,6 +2334,22 @@ export default function App() {
           >
             <Play className="w-3.5 h-3.5 text-blue-400" /> Open Full Screen
           </button>
+          <OpenWithMenuItem
+            programs={externalPrograms}
+            menuX={contextMenu.x}
+            menuWidth={224}
+            onOpenWithProgram={(program) => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              handleOpenWithProgram(ids, program);
+            }}
+            onChooseProgram={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              handleChooseExternalProgram(ids);
+            }}
+            onRemoveProgram={handleRemoveExternalProgram}
+          />
           <button
             onClick={() => {
               const target = contextMenu.asset;
@@ -2366,7 +2527,7 @@ export default function App() {
 
       {/* Toast Notification (with one-click Open Destination Folder after F7 Resize/Export) */}
       {toast && (
-        <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-xl bg-zinc-900 text-white text-xs font-medium border border-zinc-700 shadow-2xl flex items-center gap-3">
+        <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[140] px-4 py-2 rounded-xl bg-zinc-900 text-white text-xs font-medium border border-zinc-700 shadow-2xl flex items-center gap-3">
           <span>{toast}</span>
           {lastExportedDir && toast.includes("Resized & exported") && (
             <button
