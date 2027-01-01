@@ -266,6 +266,7 @@ export const desktopApi = {
     locationLat?: number;
     locationLon?: number;
     locationPlaceName?: string;
+    clearLocation?: boolean;
   }): Promise<void> {
     if (!isTauriRuntime()) return;
     await tauriInvoke("assets_batch_update", payload);

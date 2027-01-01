@@ -435,6 +435,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   }, []);
 
   if (!current) return null;
+  const isVideo = current.mediaType === "video";
 
   // Detect FastStone screen edges for auto-revealing floating HUDs
   const handleContainerMouseMove = (e: React.MouseEvent) => {
@@ -444,14 +445,17 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     const w = window.innerWidth;
     const h = window.innerHeight;
     if (e.clientY <= 52) setHudZone("top");
-    else if (e.clientY >= h - 92) setHudZone("bottom");
+    else if (!isVideo && e.clientY >= h - 92) setHudZone("bottom");
     else if (e.clientX <= 64) setHudZone("left");
     else if (e.clientX >= w - 64 && !showEditDrawer) setHudZone("right");
     else {
       setHudZone("none");
-      idleTimerRef.current = window.setTimeout(() => {
-        setCursorHidden(true);
-      }, 1800);
+      // Never auto-hide cursor while hovering over native bottom video controls
+      if (!(isVideo && e.clientY >= h - 100)) {
+        idleTimerRef.current = window.setTimeout(() => {
+          setCursorHidden(true);
+        }, 1800);
+      }
     }
 
     if (loupeActive) {
@@ -493,7 +497,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       }deg) scaleX(${edit.flipH ? -1 : 1}) scaleY(${edit.flipV ? -1 : 1})`;
 
   const showTopHud = hudZone === "top" || showEditDrawer;
-  const showBottomHud = hudZone === "bottom";
+  const showBottomHud = !isVideo && hudZone === "bottom";
 
   return (
     <div
@@ -788,7 +792,8 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         </div>
       )}
 
-      {/* FASTSTONE-STYLE FLOATING BOTTOM FILMSTRIP & CULLING HUD (Reveals only when cursor moves to bottom edge) */}
+      {/* FASTSTONE-STYLE FLOATING BOTTOM FILMSTRIP & CULLING HUD (Hidden completely during video playback so native video controls stay clickable) */}
+      {!isVideo && (
       <div
         onMouseEnter={() => setHudZone("bottom")}
         className={`fixed bottom-0 inset-x-0 z-30 bg-gradient-to-t from-black/95 via-black/80 to-transparent backdrop-blur-sm px-4 py-2.5 flex flex-col gap-2 transition-all duration-150 ${
@@ -875,6 +880,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           })()}
         </div>
       </div>
+      )}
     </div>
   );
 };

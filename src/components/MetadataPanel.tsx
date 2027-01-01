@@ -24,6 +24,7 @@ interface MetadataPanelProps {
   onReveal: (assetId: string) => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onJumpToDuplicates: () => void;
+  onOpenBatchLocation?: () => void;
 }
 
 export const MetadataPanel: React.FC<MetadataPanelProps> = ({
@@ -33,6 +34,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onReveal,
   onUpdateAsset,
   onJumpToDuplicates,
+  onOpenBatchLocation,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [previewErr, setPreviewErr] = useState(false);
@@ -227,16 +229,25 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
 
         {/* Location & OpenStreetMap Editor (F16) */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
               <MapPin className="w-3.5 h-3.5 text-blue-400" /> Location (OpenStreetMap)
             </span>
-            <button
-              onClick={() => setEditingLocation((v) => !v)}
-              className="text-[11px] text-blue-400 hover:underline"
-            >
-              {editingLocation ? "Done" : asset.locationLat != null ? "Edit Pin" : "Assign Location"}
-            </button>
+            {selectedCount > 1 && onOpenBatchLocation ? (
+              <button
+                onClick={onOpenBatchLocation}
+                className="text-[11px] text-blue-400 hover:underline font-medium"
+              >
+                Assign to all {selectedCount}…
+              </button>
+            ) : (
+              <button
+                onClick={() => setEditingLocation((v) => !v)}
+                className="text-[11px] text-blue-400 hover:underline"
+              >
+                {editingLocation ? "Done" : asset.locationLat != null ? "Edit Pin" : "Assign Location"}
+              </button>
+            )}
           </div>
 
           {!editingLocation ? (

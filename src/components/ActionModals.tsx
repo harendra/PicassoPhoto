@@ -1113,3 +1113,181 @@ export const SettingsToolsModal: React.FC<{
     </div>
   );
 };
+
+/* ================= F16: BATCH GEOLOCATION MODAL (OPENSTREETMAP) ================= */
+export const BatchLocationModal: React.FC<{
+  assets: Asset[];
+  onClose: () => void;
+  onApply: (payload: {
+    assetIds: string[];
+    lat: number;
+    lon: number;
+    placeName: string;
+  }) => void;
+  onClear: (assetIds: string[]) => void;
+}> = ({ assets, onClose, onApply, onClear }) => {
+  const firstWithGeo = assets.find((a) => a.locationLat != null && a.locationLon != null);
+  const [lat, setLat] = useState<number | undefined>(firstWithGeo?.locationLat);
+  const [lon, setLon] = useState<number | undefined>(firstWithGeo?.locationLon);
+  const [placeName, setPlaceName] = useState<string>(firstWithGeo?.locationPlaceName || "");
+  const [onlyMissingGps, setOnlyMissingGps] = useState(false);
+
+  const missingGpsCount = assets.filter((a) => a.locationLat == null || a.locationLon == null).length;
+  const existingGpsCount = assets.length - missingGpsCount;
+  const targetAssets = onlyMissingGps
+    ? assets.filter((a) => a.locationLat == null || a.locationLon == null)
+    : assets;
+
+  const canApply =
+    targetAssets.length > 0 &&
+    lat != null &&
+    lon != null &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
+          <div className="flex items-center gap-2 font-semibold text-sm">
+            <MapPin className="w-4 h-4 text-blue-400" />
+            Assign Geolocation ({assets.length.toLocaleString()} photo{assets.length === 1 ? "" : "s"} selected)
+          </div>
+          <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* Selected Photos Preview Strip */}
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+              {assets.slice(0, 8).map((a) => (
+                <div
+                  key={a.id}
+                  className="w-12 h-10 shrink-0 rounded overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                >
+                  <img
+                    src={getAssetMediaUrl(a, "thumb")}
+                    alt={a.fileName}
+                    decoding="async"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              ))}
+              {assets.length > 8 && (
+                <div className="w-12 h-10 shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center justify-center text-[10px] font-semibold text-[var(--text-secondary)]">
+                  +{(assets.length - 8).toLocaleString()}
+                </div>
+              )}
+            </div>
+            <div className="text-[11px] text-[var(--text-secondary)] shrink-0 text-right">
+              <div>{missingGpsCount.toLocaleString()} without GPS</div>
+              <div>{existingGpsCount.toLocaleString()} already geotagged</div>
+            </div>
+          </div>
+
+          {/* Interactive OpenStreetMap Picker */}
+          <OsmLocationPicker
+            lat={lat}
+            lon={lon}
+            placeName={placeName}
+            onChange={(nextLat, nextLon, nextPlace) => {
+              setLat(nextLat);
+              setLon(nextLon);
+              setPlaceName(nextPlace);
+            }}
+          />
+
+          {/* Editable Place Name & Exact Lat/Lon Inputs */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="md:col-span-1 space-y-1">
+              <label className="text-[var(--text-secondary)] font-medium">Place Name</label>
+              <input
+                value={placeName}
+                onChange={(e) => setPlaceName(e.target.value)}
+                placeholder="e.g. Kyoto, Japan"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)] font-medium">Latitude (-90 to 90)</label>
+              <input
+                type="number"
+                step="0.0001"
+                value={lat ?? ""}
+                onChange={(e) => setLat(e.target.value === "" ? undefined : parseFloat(e.target.value))}
+                placeholder="35.0116"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[var(--text-secondary)] font-medium">Longitude (-180 to 180)</label>
+              <input
+                type="number"
+                step="0.0001"
+                value={lon ?? ""}
+                onChange={(e) => setLon(e.target.value === "" ? undefined : parseFloat(e.target.value))}
+                placeholder="135.7681"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {existingGpsCount > 0 && (
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyMissingGps}
+                onChange={(e) => setOnlyMissingGps(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>Only geotag photos missing GPS (preserve existing EXIF/assigned GPS on {existingGpsCount} photo{existingGpsCount === 1 ? "" : "s"})</span>
+            </label>
+          )}
+          <p className="text-[11px] text-[var(--text-muted)]">
+            Saved non-destructively in your local catalog database—original image files are never modified, and photos appear immediately on the OpenStreetMap Map View.
+          </p>
+        </div>
+
+        <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+          {existingGpsCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => onClear(assets.map((a) => a.id))}
+              className="px-3 py-1.5 rounded-lg bg-rose-600/15 hover:bg-rose-600/30 text-rose-300 text-xs font-medium"
+            >
+              Clear Location ({existingGpsCount})
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex gap-2">
+            <button onClick={onClose} className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs">
+              Cancel
+            </button>
+            <button
+              disabled={!canApply}
+              onClick={() => {
+                if (!canApply || lat == null || lon == null) return;
+                onApply({
+                  assetIds: targetAssets.map((a) => a.id),
+                  lat,
+                  lon,
+                  placeName: placeName.trim() || `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+                });
+              }}
+              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold"
+            >
+              Apply Location to {targetAssets.length.toLocaleString()} Photo{targetAssets.length === 1 ? "" : "s"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

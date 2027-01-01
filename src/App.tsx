@@ -6,6 +6,7 @@ import {
   Folder,
   FolderOpen,
   Map as MapIcon,
+  MapPin,
   Users,
   FolderHeart,
   BarChart3,
@@ -91,6 +92,7 @@ import {
   TrashView,
 } from "./components/StatsAndSecondaryViews";
 import {
+  BatchLocationModal,
   CompareModal,
   DeleteApprovalModal,
   ExportResizeModal,
@@ -136,6 +138,7 @@ export default function App() {
   const [showImportModal, setShowImportModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportTargetIds, setExportTargetIds] = useState<string[] | null>(null);
+  const [locationTargetIds, setLocationTargetIds] = useState<string[] | null>(null);
   const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null);
   const [lastExportedDir, setLastExportedDir] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -258,21 +261,6 @@ export default function App() {
       window.removeEventListener("wheel", dismiss);
     };
   }, [contextMenu]);
-
-  // Global keyboard shortcuts (I for Info Panel, E for Primary Editor, Delete for Approved Trash)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (lightboxState || showImportModal || showExportModal || showSettingsModal || pendingDelete) return;
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
-      if (e.key.toLowerCase() === "i") setMetadataPanelOpen((v) => !v);
-      else if (e.key === "Delete" && selectedIds.length > 0) {
-        const targets = assets.filter((a) => selectedIds.includes(a.id) && !a.isTrashed);
-        if (targets.length > 0) setPendingDelete({ assets: targets });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxState, showImportModal, showExportModal, showSettingsModal, pendingDelete, selectedIds, assets]);
 
   // Folder View hierarchy state (scoped strictly to active folder / subfolder)
   const activeFolder = useMemo(
@@ -429,6 +417,46 @@ export default function App() {
     groupBursts,
   ]);
 
+  // Global keyboard shortcuts (I for Info Panel, Ctrl+A to select all in view, Delete for Approved Trash)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        lightboxState ||
+        showImportModal ||
+        showExportModal ||
+        showSettingsModal ||
+        locationTargetIds ||
+        pendingDelete
+      ) {
+        return;
+      }
+      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (viewMode === "chronological" || viewMode === "folders") {
+          e.preventDefault();
+          setSelectedIds(visibleAssets.map((a) => a.id));
+        }
+      } else if (e.key.toLowerCase() === "i") setMetadataPanelOpen((v) => !v);
+      else if (e.key === "Delete" && selectedIds.length > 0) {
+        const targets = assets.filter((a) => selectedIds.includes(a.id) && !a.isTrashed);
+        if (targets.length > 0) setPendingDelete({ assets: targets });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    lightboxState,
+    showImportModal,
+    showExportModal,
+    showSettingsModal,
+    locationTargetIds,
+    pendingDelete,
+    selectedIds,
+    assets,
+    viewMode,
+    visibleAssets,
+  ]);
+
   // Group by Year -> Month -> Day (F5)
   const dayGroups = useMemo(() => {
     const groups: Array<{ dayKey: string; year: string; label: string; items: Asset[] }> = [];
@@ -501,6 +529,56 @@ export default function App() {
     });
   };
 
+  const handleBatchAssignLocation = async (payload: {
+    assetIds: string[];
+    lat: number;
+    lon: number;
+    placeName: string;
+  }) => {
+    setLocationTargetIds(null);
+    const idSet = new Set(payload.assetIds);
+    setAssets((prev) =>
+      prev.map((a) =>
+        idSet.has(a.id)
+          ? {
+              ...a,
+              locationLat: payload.lat,
+              locationLon: payload.lon,
+              locationSource: "user",
+              locationPlaceName: payload.placeName,
+            }
+          : a
+      )
+    );
+    await desktopApi.batchUpdate({
+      assetIds: payload.assetIds,
+      locationLat: payload.lat,
+      locationLon: payload.lon,
+      locationPlaceName: payload.placeName,
+    });
+    notify(`Assigned location "${payload.placeName}" to ${payload.assetIds.length.toLocaleString()} photo(s).`);
+  };
+
+  const handleBatchClearLocation = async (assetIds: string[]) => {
+    setLocationTargetIds(null);
+    const idSet = new Set(assetIds);
+    setAssets((prev) =>
+      prev.map((a) =>
+        idSet.has(a.id)
+          ? {
+              ...a,
+              locationLat: undefined,
+              locationLon: undefined,
+              locationSource: undefined,
+              locationPlaceName: undefined,
+            }
+          : a
+      )
+    );
+    await desktopApi.batchUpdate({ assetIds, clearLocation: true });
+    notify(`Cleared location from ${assetIds.length.toLocaleString()} photo(s).`);
+  };
+
   const handleSaveEdit = async (assetId: string, edit: AssetEdit) => {
     setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, edit } : a)));
     await desktopApi.saveEdit(assetId, edit);
@@ -557,8 +635,8 @@ export default function App() {
       if (!selectedIds.includes(asset.id)) {
         setSelectedIds([asset.id]);
       }
-      const menuW = 228;
-      const menuH = 290;
+      const menuW = 240;
+      const menuH = 330;
       const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
       const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
       setContextMenu({ x, y, asset, targetIds });
@@ -1341,6 +1419,7 @@ export default function App() {
             }}
             onUpdateAsset={handleUpdateAsset}
             onJumpToDuplicates={() => setViewMode("duplicates")}
+            onOpenBatchLocation={() => setLocationTargetIds(selectedIds)}
           />
         )}
       </div>
@@ -1374,6 +1453,14 @@ export default function App() {
             className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
           >
             <Columns2 className="w-3.5 h-3.5" /> Compare
+          </button>
+          <button
+            disabled={selectedIds.length === 0 && trayIds.length === 0}
+            onClick={() => setLocationTargetIds(trayIds.length > 0 ? trayIds : selectedIds)}
+            title="Assign OpenStreetMap Geolocation to Selected Photo(s)"
+            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
+          >
+            <MapPin className="w-3.5 h-3.5 text-blue-400" /> Location
           </button>
           <button
             disabled={selectedIds.length === 0 && trayIds.length === 0}
@@ -1468,6 +1555,15 @@ export default function App() {
           }}
           onExecute={handleExportResize}
           onCopyClipboard={handleCopyImageToClipboard}
+        />
+      )}
+
+      {locationTargetIds && locationTargetIds.length > 0 && (
+        <BatchLocationModal
+          assets={assets.filter((a) => !a.isTrashed && locationTargetIds.includes(a.id))}
+          onClose={() => setLocationTargetIds(null)}
+          onApply={handleBatchAssignLocation}
+          onClear={handleBatchClearLocation}
         />
       )}
 
@@ -1635,6 +1731,19 @@ export default function App() {
             className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
           >
             <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Reveal in Explorer
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              setLocationTargetIds(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <MapPin className="w-3.5 h-3.5 text-blue-400" />
+            {contextMenu.targetIds.length > 1
+              ? `Assign Location to ${contextMenu.targetIds.length} Photos...`
+              : "Assign Location..."}
           </button>
           <button
             onClick={() => {
