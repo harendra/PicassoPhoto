@@ -4,6 +4,7 @@ import {
   CornerLeftUp,
   Film,
   Folder,
+  FolderMinus,
   FolderOpen,
   Map as MapIcon,
   MapPin,
@@ -42,6 +43,8 @@ import {
   LibraryFolder,
   QualityTier,
   ScrollWheelMode,
+  SetDataDirResult,
+  StorageConfigInfo,
   ThemeMode,
   ViewMode,
 } from "./types";
@@ -75,6 +78,7 @@ import {
   getImmediateSubfolders,
   isDirectChildAsset,
   normalizePath,
+  pathCompareKey,
 } from "./lib/folderTree";
 import { MapView } from "./components/MapView";
 import { LightboxViewer } from "./components/LightboxViewer";
@@ -97,6 +101,7 @@ import {
   DeleteApprovalModal,
   ExportResizeModal,
   ImportModal,
+  RemoveFolderModal,
   SettingsToolsModal,
 } from "./components/ActionModals";
 
@@ -147,9 +152,18 @@ export default function App() {
     asset: Asset;
     targetIds: string[];
   } | null>(null);
+  const [folderContextMenu, setFolderContextMenu] = useState<{
+    x: number;
+    y: number;
+    folder: LibraryFolder;
+  } | null>(null);
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [storageConfig, setStorageConfig] = useState<StorageConfigInfo | null>(null);
+  const settingsLoadedRef = useRef<boolean>(false);
   const [pendingDelete, setPendingDelete] = useState<{ assets: Asset[]; permanent?: boolean } | null>(null);
+  const [pendingRemoveFolder, setPendingRemoveFolder] = useState<LibraryFolder | null>(null);
+  const [isRemovingFolder, setIsRemovingFolder] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const lastScanRefreshRef = useRef<number>(0);
@@ -165,6 +179,109 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // Load persisted settings.json and storage config from the active data folder on startup
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    Promise.all([desktopApi.loadUserSettings(), desktopApi.getStorageConfig()])
+      .then(([saved, cfg]) => {
+        if (cancelled) return;
+        if (saved) {
+          if (saved.theme === "neutral" || saved.theme === "oled" || saved.theme === "light") {
+            setTheme(saved.theme);
+          }
+          if (saved.scrollWheelMode === "navigate" || saved.scrollWheelMode === "zoom") {
+            setScrollWheelMode(saved.scrollWheelMode);
+          }
+          if (saved.gridLayout === "justified" || saved.gridLayout === "square") {
+            setGridLayout(saved.gridLayout);
+          }
+          if (typeof saved.thumbSize === "number" && saved.thumbSize >= 120 && saved.thumbSize <= 340) {
+            setThumbSize(saved.thumbSize);
+          }
+          if (typeof saved.cacheLimitGb === "number" && saved.cacheLimitGb >= 0.5) {
+            setCacheLimitGb(saved.cacheLimitGb);
+          }
+          if (typeof saved.groupBursts === "boolean") {
+            setGroupBursts(saved.groupBursts);
+          }
+        }
+        if (cfg) setStorageConfig(cfg);
+      })
+      .finally(() => {
+        if (!cancelled) settingsLoadedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist user settings to <dataDir>/settings.json whenever preferences change
+  useEffect(() => {
+    if (!isTauriRuntime() || !settingsLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      desktopApi
+        .saveUserSettings({
+          theme,
+          scrollWheelMode,
+          gridLayout,
+          thumbSize,
+          cacheLimitGb,
+          groupBursts,
+        })
+        .catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts]);
+
+  // Refresh live storage sizes whenever Settings modal opens
+  useEffect(() => {
+    if (!showSettingsModal || !isTauriRuntime()) return;
+    desktopApi.getStorageConfig().then((cfg) => {
+      if (cfg) setStorageConfig(cfg);
+    });
+  }, [showSettingsModal]);
+
+  const handleUpdateDataDir = useCallback(
+    async (newDir: string | null, migrateExisting: boolean): Promise<SetDataDirResult | null> => {
+      if (!isTauriRuntime()) {
+        const nextDir = newDir || "Default AppData Folder";
+        setStorageConfig({
+          activeDataDir: nextDir,
+          defaultDataDir: "Default AppData Folder",
+          configuredDataDir: newDir,
+          isCustom: Boolean(newDir),
+          isPortable: false,
+          restartRequired: true,
+          catalogDbPath: `${nextDir}/picasso_catalog.db`,
+          thumbsDbPath: `${nextDir}/thumbnails.db`,
+          settingsFilePath: `${nextDir}/settings.json`,
+          cacheDirPath: `${nextDir}/derivatives_cache`,
+          trashDirPath: `${nextDir}/in_app_trash`,
+          catalogBytes: 0,
+          thumbsBytes: 0,
+          cacheBytes: 0,
+        });
+        notify(`Index & settings folder set to "${nextDir}" (Preview mode).`);
+        return null;
+      }
+      const res = await desktopApi.setDataDir(newDir, migrateExisting);
+      if (res) {
+        setStorageConfig(res.config);
+        const target = res.config.configuredDataDir || res.config.defaultDataDir;
+        if (res.restartRequired) {
+          const migNote =
+            res.migratedFiles > 0 ? ` (${res.migratedFiles.toLocaleString()} file(s) copied)` : "";
+          notify(`Index & settings folder saved to "${target}"${migNote}. Restart to switch.`);
+        } else {
+          notify(`Already using "${target}" for index & settings.`);
+        }
+      }
+      return res;
+    },
+    [notify]
+  );
 
   // Native Tauri v2 load & live filesystem delta subscription (F3)
   // Progressively streams ALL pages (no 10k cutoff!) so 64,000+ photos across all years appear seamlessly.
@@ -245,12 +362,15 @@ export default function App() {
     };
   }, [refreshFromNative]);
 
-  // Dismiss right-click context menu on outside click, Escape, or scroll
+  // Dismiss right-click context menus on outside click, Escape, or scroll
   useEffect(() => {
-    if (!contextMenu) return;
-    const dismiss = () => setContextMenu(null);
+    if (!contextMenu && !folderContextMenu) return;
+    const dismiss = () => {
+      setContextMenu(null);
+      setFolderContextMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key === "Escape") dismiss();
     };
     window.addEventListener("click", dismiss);
     window.addEventListener("keydown", onKey);
@@ -260,7 +380,7 @@ export default function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("wheel", dismiss);
     };
-  }, [contextMenu]);
+  }, [contextMenu, folderContextMenu]);
 
   // Folder View hierarchy state (scoped strictly to active folder / subfolder)
   const activeFolder = useMemo(
@@ -689,8 +809,25 @@ export default function App() {
     if (!picked) return;
     const added = await desktopApi.addFolder(picked, true, true);
     if (added) {
+      const pickedNorm = normalizePath(picked);
+      const addedNorm = normalizePath(added.rootPath);
+      const isExistingSubfolder = pathCompareKey(pickedNorm) !== pathCompareKey(addedNorm);
+      const wasAlreadyListed = folders.some((f) => f.id === added.id);
       await refreshFromNative();
-      notify(`Added & watching "${added.name}"`);
+      if (isExistingSubfolder) {
+        // Jump straight to the requested subfolder using the already-indexed parent catalog (zero duplicate index!)
+        setViewMode("folders");
+        setActiveFolderId(added.id);
+        setActiveSubfolderPath(pickedNorm);
+        setSelectedFolderCardKey(null);
+        setActiveAlbum(null);
+        notify(`Already indexed under "${added.name}" — opened subfolder using existing data.`);
+      } else if (wasAlreadyListed) {
+        openLibraryFolder(added);
+        notify(`"${added.name}" is already indexed — reused existing catalog.`);
+      } else {
+        notify(`Added & watching "${added.name}"`);
+      }
     } else {
       const fake: LibraryFolder = {
         id: `f-${Date.now()}`,
@@ -704,6 +841,51 @@ export default function App() {
       };
       setFolders((prev) => [...prev, fake]);
       notify(`Added "${fake.name}" (Preview mode)`);
+    }
+  };
+
+  const handleFolderContextMenu = (e: React.MouseEvent, folder: LibraryFolder) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu(null);
+    const menuWidth = 216;
+    const menuHeight = 176;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setFolderContextMenu({ x, y, folder });
+  };
+
+  const executeRemoveFolder = async () => {
+    if (!pendingRemoveFolder || isRemovingFolder) return;
+    const target = pendingRemoveFolder;
+    setIsRemovingFolder(true);
+    try {
+      await desktopApi.removeFolder(target.id);
+      const removedAssetIds = new Set(assets.filter((a) => a.folderId === target.id).map((a) => a.id));
+      setFolders((prev) => prev.filter((f) => f.id !== target.id));
+      setAssets((prev) => prev.filter((a) => a.folderId !== target.id));
+      setSelectedIds((prev) => prev.filter((id) => !removedAssetIds.has(id)));
+      setTrayIds((prev) => prev.filter((id) => !removedAssetIds.has(id)));
+      setLightboxState((cur) =>
+        cur && cur.assets.some((a) => a.folderId === target.id) ? null : cur
+      );
+      if (activeFolderId === target.id) {
+        setActiveFolderId(null);
+        setActiveSubfolderPath(null);
+        setSelectedFolderCardKey(null);
+      }
+      if (scanProgress?.folderId === target.id) {
+        setScanProgress(null);
+      }
+      setPendingRemoveFolder(null);
+      if (isTauriRuntime()) {
+        await refreshFromNative();
+      }
+      notify(`Removed "${target.name}" from library (files on disk untouched).`);
+    } catch (e) {
+      notify(`Failed to remove folder: ${String(e)}`);
+    } finally {
+      setIsRemovingFolder(false);
     }
   };
 
@@ -1006,6 +1188,8 @@ export default function App() {
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                   }`}
                   onClick={() => openLibraryFolder(f)}
+                  onContextMenu={(e) => handleFolderContextMenu(e, f)}
+                  title={f.rootPath}
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span
@@ -1015,7 +1199,7 @@ export default function App() {
                     />
                     <span className="truncate">{f.name}</span>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 shrink-0">
                     <span className="text-[10px] text-[var(--text-muted)]">{f.assetCount}</span>
                     <button
                       onClick={(e) => {
@@ -1024,9 +1208,19 @@ export default function App() {
                         notify(`Rescanning ${f.name}...`);
                       }}
                       title="Rescan Folder"
-                      className="opacity-0 group-hover:opacity-100 p-0.5 hover:text-blue-400"
+                      className="opacity-0 group-hover:opacity-100 p-0.5 hover:text-blue-400 transition"
                     >
                       <RefreshCw className="w-3 h-3" />
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPendingRemoveFolder(f);
+                      }}
+                      title="Remove Folder from Library"
+                      className="opacity-0 group-hover:opacity-100 p-0.5 hover:text-rose-400 transition"
+                    >
+                      <FolderMinus className="w-3 h-3" />
                     </button>
                   </div>
                 </div>
@@ -1227,11 +1421,22 @@ export default function App() {
                               );
                             })}
                           </div>
-                          {(!activeFolder || immediateSubfolders.length > 0) && (
-                            <span className="text-[11px] text-[var(--text-muted)]">
-                              Double-click a folder to open
-                            </span>
-                          )}
+                          <div className="flex items-center gap-2">
+                            {(!activeFolder || immediateSubfolders.length > 0) && (
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                Double-click a folder to open
+                              </span>
+                            )}
+                            {activeFolder && (
+                              <button
+                                onClick={() => setPendingRemoveFolder(activeFolder)}
+                                title={`Remove "${activeFolder.name}" from Library (files on disk untouched)`}
+                                className="px-2 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-rose-600/20 border border-[var(--border-subtle)] hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-rose-300 flex items-center gap-1 transition"
+                              >
+                                <FolderMinus className="w-3.5 h-3.5" /> Remove from Library
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {/* Root Library Folders (when at All Indexed Folders) */}
@@ -1241,11 +1446,17 @@ export default function App() {
                               const cover = assets.find((a) => a.id === f.coverAssetId && !a.isTrashed);
                               const isSelected = selectedFolderCardKey === f.id;
                               return (
-                                <button
+                                <div
                                   key={f.id}
+                                  role="button"
+                                  tabIndex={0}
                                   onClick={() => setSelectedFolderCardKey(f.id)}
                                   onDoubleClick={() => openLibraryFolder(f)}
-                                  className={`rounded-xl overflow-hidden border text-left transition select-none ${
+                                  onContextMenu={(e) => handleFolderContextMenu(e, f)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") openLibraryFolder(f);
+                                  }}
+                                  className={`group rounded-xl overflow-hidden border text-left transition select-none cursor-pointer ${
                                     isSelected
                                       ? "border-blue-500 ring-2 ring-blue-500/30"
                                       : "border-[var(--border-subtle)] hover:border-blue-400/60"
@@ -1265,6 +1476,17 @@ export default function App() {
                                     <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-blue-300 text-[10px] font-semibold flex items-center gap-1">
                                       <Folder className="w-3 h-3" /> Root
                                     </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setPendingRemoveFolder(f);
+                                      }}
+                                      title="Remove Folder from Library"
+                                      className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 p-1 rounded-md bg-black/75 hover:bg-rose-600 text-zinc-200 hover:text-white transition"
+                                    >
+                                      <FolderMinus className="w-3.5 h-3.5" />
+                                    </button>
                                   </div>
                                   <div className="p-2.5 text-xs">
                                     <div className="font-semibold truncate">{f.name}</div>
@@ -1272,7 +1494,7 @@ export default function App() {
                                       {f.assetCount.toLocaleString()} items
                                     </div>
                                   </div>
-                                </button>
+                                </div>
                               );
                             })}
                           </div>
@@ -1582,6 +1804,11 @@ export default function App() {
           backupTargets={DEMO_BACKUP_TARGETS}
           aiProviders={DEMO_AI_PROVIDERS}
           selectedAssetIds={selectedIds}
+          storageConfig={storageConfig}
+          onUpdateDataDir={handleUpdateDataDir}
+          onRestartApp={() => {
+            desktopApi.restartApp();
+          }}
           onChangeScrollMode={setScrollWheelMode}
           onShiftSelectedDates={async (hours) => {
             await desktopApi.shiftDate(selectedIds, hours * 3600);
@@ -1605,6 +1832,17 @@ export default function App() {
           isPermanentPurge={pendingDelete.permanent}
           onCancel={() => setPendingDelete(null)}
           onApprove={executeApprovedDelete}
+        />
+      )}
+
+      {pendingRemoveFolder && (
+        <RemoveFolderModal
+          folder={pendingRemoveFolder}
+          isRemoving={isRemovingFolder}
+          onCancel={() => {
+            if (!isRemovingFolder) setPendingRemoveFolder(null);
+          }}
+          onConfirm={executeRemoveFolder}
         />
       )}
 
@@ -1791,6 +2029,62 @@ export default function App() {
           >
             <Trash2 className="w-3.5 h-3.5" />
             {contextMenu.targetIds.length > 1 ? `Delete ${contextMenu.targetIds.length} Photos...` : "Delete..."}
+          </button>
+        </div>
+      )}
+
+      {/* Right-Click Library Folder Context Menu */}
+      {folderContextMenu && (
+        <div
+          style={{ left: `${folderContextMenu.x}px`, top: `${folderContextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[80] w-54 rounded-xl bg-[var(--bg-panel)]/98 backdrop-blur-md border border-[var(--border-subtle)] shadow-2xl py-1.5 text-xs text-[var(--text-primary)] select-none"
+        >
+          <div className="px-3 py-1 text-[10px] text-[var(--text-muted)] truncate border-b border-[var(--border-subtle)] mb-1">
+            {folderContextMenu.folder.name}
+          </div>
+          <button
+            onClick={() => {
+              const target = folderContextMenu.folder;
+              setFolderContextMenu(null);
+              openLibraryFolder(target);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-blue-400" /> Open Folder
+          </button>
+          <button
+            onClick={() => {
+              const target = folderContextMenu.folder;
+              setFolderContextMenu(null);
+              desktopApi.openFolderInExplorer(target.rootPath);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FolderOutput className="w-3.5 h-3.5 text-amber-400" /> Reveal in Explorer
+          </button>
+          <button
+            onClick={() => {
+              const target = folderContextMenu.folder;
+              setFolderContextMenu(null);
+              desktopApi.rescanFolder(target.id).then(() => refreshFromNative());
+              notify(`Rescanning ${target.name}...`);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-emerald-400" /> Rescan Folder
+          </button>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <button
+            onClick={() => {
+              const target = folderContextMenu.folder;
+              setFolderContextMenu(null);
+              setPendingRemoveFolder(target);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-rose-600/20 text-rose-300 flex items-center gap-2"
+          >
+            <FolderMinus className="w-3.5 h-3.5" /> Remove from Library...
           </button>
         </div>
       )}

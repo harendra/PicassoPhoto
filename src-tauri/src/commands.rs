@@ -1,7 +1,8 @@
-use crate::db::Database;
+use crate::db::{self, Database};
 use crate::media;
 use crate::models::*;
 use crate::watcher::LibraryWatcher;
+use crate::write_bootstrap_data_dir;
 use chrono::{DateTime, Duration, Utc};
 use image::ImageFormat;
 use rusqlite::params;
@@ -21,6 +22,9 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub watcher: Arc<LibraryWatcher>,
     pub scan_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub default_data_dir: PathBuf,
+    pub is_portable: bool,
+    pub pending_data_dir: Mutex<Option<String>>,
 }
 
 #[tauri::command]
@@ -37,13 +41,25 @@ pub fn folders_add(
     watch_enabled: bool,
     exclude_from_duplicate_alerts: Option<bool>,
 ) -> Result<LibraryFolder, String> {
-    // Register instantly so the UI never freezes; run recursive scan on a background thread
-    let folder = state.db.register_folder(
+    // Register with overlap deduplication: subfolders of already-indexed recursive folders reuse existing data!
+    let reg = state.db.register_folder_dedup(
         &root_path,
         is_recursive,
         watch_enabled,
         exclude_from_duplicate_alerts.unwrap_or(false),
     )?;
+    let folder = reg.folder;
+
+    // Clean up watchers/scans for any narrower child folders absorbed into a newly added parent root
+    for old_id in &reg.absorbed_folder_ids {
+        if let Ok(map) = state.scan_cancellations.lock() {
+            if let Some(flag) = map.get(old_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        state.watcher.unwatch_folder(old_id);
+    }
+
     if watch_enabled {
         let _ = state.watcher.watch_folder(
             app.clone(),
@@ -52,6 +68,11 @@ pub fn folders_add(
             folder.root_path.clone(),
             folder.is_recursive,
         );
+    }
+
+    // If this folder (or a parent covering this subfolder) is already indexed, reuse existing data — no duplicate scan!
+    if reg.reused_existing {
+        return Ok(folder);
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -81,8 +102,8 @@ pub fn folders_add(
 
 #[tauri::command]
 pub fn folders_remove(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
-    if let Ok(map) = state.scan_cancellations.lock() {
-        if let Some(flag) = map.get(&folder_id) {
+    if let Ok(mut map) = state.scan_cancellations.lock() {
+        if let Some(flag) = map.remove(&folder_id) {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -1030,4 +1051,128 @@ pub fn maintenance_backup_catalog(
     dest_path: String,
 ) -> Result<String, String> {
     state.db.export_catalog_backup(Path::new(&dest_path))
+}
+
+fn build_storage_config(state: &AppState) -> StorageConfigInfo {
+    let active_str = state.db.data_dir.to_string_lossy().to_string();
+    let default_str = state.default_data_dir.to_string_lossy().to_string();
+    let configured = state
+        .pending_data_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let target_str = configured.as_deref().unwrap_or(&default_str);
+    let active_key = db::normalize_path_key(&active_str);
+    let default_key = db::normalize_path_key(&default_str);
+    let target_key = db::normalize_path_key(target_str);
+
+    let restart_required = active_key != target_key;
+    let is_custom = active_key != default_key || target_key != default_key;
+
+    StorageConfigInfo {
+        active_data_dir: active_str,
+        default_data_dir: default_str,
+        configured_data_dir: configured,
+        is_custom,
+        is_portable: state.is_portable,
+        restart_required,
+        catalog_db_path: state.db.db_path.to_string_lossy().to_string(),
+        thumbs_db_path: state.db.thumb_db_path.to_string_lossy().to_string(),
+        settings_file_path: state.db.settings_path.to_string_lossy().to_string(),
+        cache_dir_path: state.db.cache_dir.to_string_lossy().to_string(),
+        trash_dir_path: state.db.trash_dir.to_string_lossy().to_string(),
+        catalog_bytes: Database::get_file_size_with_wal(&state.db.db_path),
+        thumbs_bytes: Database::get_file_size_with_wal(&state.db.thumb_db_path),
+        cache_bytes: Database::get_dir_size_bytes(&state.db.cache_dir),
+    }
+}
+
+#[tauri::command]
+pub fn settings_get_storage_config(state: State<'_, AppState>) -> Result<StorageConfigInfo, String> {
+    Ok(build_storage_config(&state))
+}
+
+/// Configure a custom folder for PicassoPhoto's index DB, thumbnail store, derivative cache,
+/// in-app trash, and settings.json. Pass `new_dir: None` (or the default path) to reset to default.
+#[tauri::command]
+pub fn settings_set_data_dir(
+    state: State<'_, AppState>,
+    new_dir: Option<String>,
+    migrate_existing: bool,
+) -> Result<SetDataDirResult, String> {
+    let default_str = state.default_data_dir.to_string_lossy().to_string();
+    let active_str = state.db.data_dir.to_string_lossy().to_string();
+
+    let requested = new_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (target_path, bootstrap_value): (PathBuf, Option<String>) = match requested {
+        Some(ref dir_str)
+            if db::normalize_path_key(dir_str) != db::normalize_path_key(&default_str) =>
+        {
+            (PathBuf::from(dir_str), Some(dir_str.clone()))
+        }
+        _ => (state.default_data_dir.clone(), None),
+    };
+
+    let target_str = target_path.to_string_lossy().to_string();
+
+    // Prevent copying a data directory into a subdirectory of itself
+    if migrate_existing && db::is_strict_descendant_path(&target_str, &active_str) {
+        return Err(
+            "Target folder cannot be a subfolder inside the current index folder when migrating data."
+                .to_string(),
+        );
+    }
+
+    // Create target folder and verify write permissions before changing bootstrap.json
+    fs::create_dir_all(&target_path)
+        .map_err(|e| format!("Cannot create folder \"{}\": {}", target_str, e))?;
+    let probe = target_path.join(".picasso_write_test");
+    fs::write(&probe, b"ok")
+        .map_err(|e| format!("Folder \"{}\" is not writable: {}", target_str, e))?;
+    let _ = fs::remove_file(&probe);
+
+    let same_as_active = db::normalize_path_key(&target_str) == db::normalize_path_key(&active_str);
+    let migrated_files = if migrate_existing && !same_as_active {
+        state.db.migrate_data_to(&target_path)?
+    } else {
+        0
+    };
+
+    write_bootstrap_data_dir(&state.default_data_dir, bootstrap_value.as_deref())?;
+    if let Ok(mut guard) = state.pending_data_dir.lock() {
+        *guard = bootstrap_value;
+    }
+
+    let config = build_storage_config(&state);
+    let restart_required = config.restart_required;
+    Ok(SetDataDirResult {
+        config,
+        migrated_files,
+        restart_required,
+    })
+}
+
+#[tauri::command]
+pub fn settings_load_user_settings(state: State<'_, AppState>) -> Result<UserSettings, String> {
+    Ok(state.db.load_user_settings())
+}
+
+#[tauri::command]
+pub fn settings_save_user_settings(
+    state: State<'_, AppState>,
+    settings: UserSettings,
+) -> Result<(), String> {
+    state.db.save_user_settings(&settings)
+}
+
+#[tauri::command]
+pub fn app_restart(app: AppHandle) -> Result<(), String> {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app.restart();
+    });
+    Ok(())
 }

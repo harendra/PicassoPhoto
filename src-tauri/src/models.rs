@@ -364,3 +364,41 @@ pub struct ScanProgressEvent {
     pub done: bool,
     pub cancelled: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSettings {
+    pub theme: Option<String>,
+    pub scroll_wheel_mode: Option<String>,
+    pub grid_layout: Option<String>,
+    pub thumb_size: Option<u32>,
+    pub cache_limit_gb: Option<f64>,
+    pub group_bursts: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageConfigInfo {
+    pub active_data_dir: String,
+    pub default_data_dir: String,
+    pub configured_data_dir: Option<String>,
+    pub is_custom: bool,
+    pub is_portable: bool,
+    pub restart_required: bool,
+    pub catalog_db_path: String,
+    pub thumbs_db_path: String,
+    pub settings_file_path: String,
+    pub cache_dir_path: String,
+    pub trash_dir_path: String,
+    pub catalog_bytes: i64,
+    pub thumbs_bytes: i64,
+    pub cache_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDataDirResult {
+    pub config: StorageConfigInfo,
+    pub migrated_files: usize,
+    pub restart_required: bool,
+}

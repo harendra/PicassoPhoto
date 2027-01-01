@@ -16,10 +16,69 @@ use walkdir::WalkDir;
 pub struct Database {
     pub conn: Mutex<Connection>,
     pub thumb_conn: Mutex<Connection>,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub thumb_db_path: PathBuf,
+    pub settings_path: PathBuf,
     pub cache_dir: PathBuf,
     pub trash_dir: PathBuf,
+}
+
+pub struct FolderRegistration {
+    pub folder: LibraryFolder,
+    pub reused_existing: bool,
+    pub absorbed_folder_ids: Vec<String>,
+}
+
+/// Normalize Windows (`\`) and POSIX (`/`) paths for reliable cross-platform overlap detection.
+pub fn normalize_path_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_unc = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+    let mut s = trimmed.replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if is_unc {
+        s = format!("/{}", s);
+    }
+    let is_drive_root = s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && s.as_bytes()[2] == b'/';
+    if s.len() > 1 && !is_drive_root {
+        while s.ends_with('/') {
+            s.pop();
+        }
+    }
+    let is_win = (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+        || s.starts_with("//");
+    if is_win {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+pub fn is_same_or_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    let c = normalize_path_key(candidate);
+    let a = normalize_path_key(ancestor);
+    if c.is_empty() || a.is_empty() {
+        return false;
+    }
+    if c == a {
+        return true;
+    }
+    let prefix = if a.ends_with('/') { a } else { format!("{}/", a) };
+    c.starts_with(&prefix)
+}
+
+pub fn is_strict_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    let c = normalize_path_key(candidate);
+    let a = normalize_path_key(ancestor);
+    !c.is_empty() && !a.is_empty() && c != a && is_same_or_descendant_path(&c, &a)
 }
 
 struct PreparedAsset {
@@ -50,12 +109,17 @@ struct PreparedAsset {
 impl Database {
     pub fn open(app_data_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
+        let data_dir = app_data_dir.to_path_buf();
         let db_path = app_data_dir.join("picasso_catalog.db");
         let thumb_db_path = app_data_dir.join("thumbnails.db");
+        let settings_path = app_data_dir.join("settings.json");
         let cache_dir = app_data_dir.join("derivatives_cache");
         let trash_dir = app_data_dir.join("in_app_trash");
         fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
+        if !settings_path.exists() {
+            let _ = fs::write(&settings_path, "{}\n");
+        }
 
         let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
         conn.execute_batch(
@@ -87,8 +151,10 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             thumb_conn: Mutex::new(thumb_conn),
+            data_dir,
             db_path,
             thumb_db_path,
+            settings_path,
             cache_dir,
             trash_dir,
         };
@@ -516,18 +582,38 @@ impl Database {
         Ok(())
     }
 
-    /// Instant non-blocking folder registration (sets status = 'scanning' so UI stays responsive).
-    pub fn register_folder(
+    /// Instant non-blocking folder registration with automatic overlap deduplication:
+    /// - Adding a subfolder of an already-indexed recursive folder (or re-adding the same folder)
+    ///   reuses the existing folder & indexed data without creating duplicate entries or re-indexing.
+    /// - Adding a recursive parent folder of an existing subfolder absorbs the child's existing assets
+    ///   (preserving IDs, EXIF, thumbnails, ratings, and locations) and removes the redundant child entry.
+    pub fn register_folder_dedup(
         &self,
         root_path: &str,
         is_recursive: bool,
         watch_enabled: bool,
         exclude_from_duplicate_alerts: bool,
-    ) -> Result<LibraryFolder, String> {
+    ) -> Result<FolderRegistration, String> {
         let path = Path::new(root_path);
         if !path.exists() {
             return Err(format!("Folder does not exist: {}", root_path));
         }
+
+        let existing_folders = self.list_folders()?;
+        let cand_key = normalize_path_key(root_path);
+
+        // Case A: Exact match OR subfolder of an already-indexed recursive folder -> reuse existing index!
+        if let Some(existing) = existing_folders.iter().find(|f| {
+            let f_key = normalize_path_key(&f.root_path);
+            f_key == cand_key || (f.is_recursive && is_strict_descendant_path(root_path, &f.root_path))
+        }) {
+            return Ok(FolderRegistration {
+                folder: existing.clone(),
+                reused_existing: true,
+                absorbed_folder_ids: Vec::new(),
+            });
+        }
+
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -535,9 +621,21 @@ impl Database {
             .to_string();
         let id = Uuid::new_v4().to_string();
 
-        {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
+        // Case B: If adding a recursive parent of existing narrower subfolder(s), absorb their assets cleanly!
+        let child_ids: Vec<String> = if is_recursive {
+            existing_folders
+                .iter()
+                .filter(|f| is_strict_descendant_path(&f.root_path, root_path))
+                .map(|f| f.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let folder_id = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO library_folders (id, root_path, name, is_recursive, watch_enabled, exclude_from_duplicate_alerts, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'scanning')
                  ON CONFLICT(root_path) DO UPDATE SET
@@ -555,22 +653,61 @@ impl Database {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        }
 
-        let folder_id = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.query_row(
-                "SELECT id FROM library_folders WHERE root_path = ?1",
-                params![root_path],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| e.to_string())?
+            let actual_id: String = tx
+                .query_row(
+                    "SELECT id FROM library_folders WHERE root_path = ?1",
+                    params![root_path],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| e.to_string())?;
+
+            for child_id in &child_ids {
+                if child_id != &actual_id {
+                    let _ = tx.execute(
+                        "UPDATE assets SET folder_id = ?1 WHERE folder_id = ?2",
+                        params![&actual_id, child_id],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM library_folders WHERE id = ?1",
+                        params![child_id],
+                    );
+                }
+            }
+
+            tx.commit().map_err(|e| e.to_string())?;
+            actual_id
         };
 
-        self.list_folders()?
+        let folder = self
+            .list_folders()?
             .into_iter()
             .find(|f| f.id == folder_id)
-            .ok_or_else(|| "Folder not found after insert".to_string())
+            .ok_or_else(|| "Folder not found after insert".to_string())?;
+
+        Ok(FolderRegistration {
+            folder,
+            reused_existing: false,
+            absorbed_folder_ids: child_ids,
+        })
+    }
+
+    /// Instant non-blocking folder registration (sets status = 'scanning' so UI stays responsive).
+    pub fn register_folder(
+        &self,
+        root_path: &str,
+        is_recursive: bool,
+        watch_enabled: bool,
+        exclude_from_duplicate_alerts: bool,
+    ) -> Result<LibraryFolder, String> {
+        Ok(self
+            .register_folder_dedup(
+                root_path,
+                is_recursive,
+                watch_enabled,
+                exclude_from_duplicate_alerts,
+            )?
+            .folder)
     }
 
     pub fn add_folder(
@@ -580,16 +717,18 @@ impl Database {
         watch_enabled: bool,
         exclude_from_duplicate_alerts: bool,
     ) -> Result<LibraryFolder, String> {
-        let folder = self.register_folder(
+        let reg = self.register_folder_dedup(
             root_path,
             is_recursive,
             watch_enabled,
             exclude_from_duplicate_alerts,
         )?;
-        self.scan_folder(&folder.id)?;
+        if !reg.reused_existing {
+            self.scan_folder(&reg.folder.id)?;
+        }
         self.list_folders()?
             .into_iter()
-            .find(|f| f.id == folder.id)
+            .find(|f| f.id == reg.folder.id)
             .ok_or_else(|| "Folder not found after scan".to_string())
     }
 
@@ -633,9 +772,53 @@ impl Database {
     }
 
     pub fn remove_folder(&self, folder_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM library_folders WHERE id = ?1", params![folder_id])
-            .map_err(|e| e.to_string())?;
+        let removed_asset_ids: Vec<String> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let ids = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM assets WHERE folder_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![folder_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
+            };
+            conn.execute("DELETE FROM library_folders WHERE id = ?1", params![folder_id])
+                .map_err(|e| e.to_string())?;
+            ids
+        };
+
+        if !removed_asset_ids.is_empty() {
+            // Reclaim cached thumbnails from thumbnails.db in one batched transaction
+            if let Ok(mut tconn) = self.thumb_conn.lock() {
+                if let Ok(tx) = tconn.transaction() {
+                    if let Ok(mut stmt) =
+                        tx.prepare_cached("DELETE FROM thumbs WHERE asset_id = ?1")
+                    {
+                        for id in &removed_asset_ids {
+                            let _ = stmt.execute(params![id]);
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+
+            // Reclaim any cached full-screen previews in derivatives_cache/preview/
+            let preview_dir = self.cache_dir.join("preview");
+            if let Ok(entries) = fs::read_dir(&preview_dir) {
+                let id_set: HashSet<&str> =
+                    removed_asset_ids.iter().map(|s| s.as_str()).collect();
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if id_set.contains(stem) {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -726,18 +909,19 @@ impl Database {
             return Ok(0);
         }
 
-        // Pre-load existing files & existing thumb IDs in TWO fast queries so unchanged files skip re-hashing
-        // while still queuing any missing thumbnails into Phase 2 backfill!
+        // Pre-load ALL existing indexed files (keyed by normalized path across the entire catalog) & existing thumb IDs
+        // so already-indexed files from overlapping/absorbed folders are reused in O(1) without duplicate indexing!
         let existing_thumbs = self.get_existing_thumb_ids();
         let existing_map: HashMap<String, (String, i64, Option<String>, String, i32)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT file_path, id, file_size_bytes, file_modified_at, media_type, orientation FROM assets WHERE folder_id = ?1")
+                .prepare("SELECT file_path, id, file_size_bytes, file_modified_at, media_type, orientation FROM assets")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![folder_id], |r| {
+                .query_map([], |r| {
+                    let fp: String = r.get(0)?;
                     Ok((
-                        r.get::<_, String>(0)?,
+                        normalize_path_key(&fp),
                         (
                             r.get::<_, String>(1)?,
                             r.get::<_, i64>(2)?,
@@ -809,9 +993,10 @@ impl Database {
                             .ok()
                             .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
 
-                        // Zero-lock skip check for unchanged files (still report missing thumb for Phase 2 repair!)
+                        // Zero-lock skip check for unchanged files (global normalized-path lookup reuses existing data!)
+                        let path_key = normalize_path_key(&path_str);
                         if let Some((existing_id, old_sz, old_mtime, old_mtype, old_orient)) =
-                            existing_map.get(&path_str)
+                            existing_map.get(&path_key)
                         {
                             if *old_sz == file_size && *old_mtime == file_modified_at {
                                 let missing_thumb = !existing_thumbs.contains(existing_id);
@@ -1712,8 +1897,127 @@ impl Database {
     }
 
     pub fn export_catalog_backup(&self, dest_path: &Path) -> Result<String, String> {
-        let _guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         fs::copy(&self.db_path, dest_path).map_err(|e| e.to_string())?;
         Ok(dest_path.to_string_lossy().to_string())
     }
+
+    pub fn load_user_settings(&self) -> UserSettings {
+        fs::read_to_string(&self.settings_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<UserSettings>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_user_settings(&self, settings: &UserSettings) -> Result<(), String> {
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        let tmp_path = self.settings_path.with_extension("json.tmp");
+        fs::write(&tmp_path, format!("{}\n", json)).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp_path, &self.settings_path).is_err() {
+            fs::write(&self.settings_path, format!("{}\n", json)).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+
+    pub fn get_file_size_with_wal(path: &Path) -> i64 {
+        let main_sz = fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+        let wal_sz = fs::metadata(&wal_path).map(|m| m.len() as i64).unwrap_or(0);
+        main_sz + wal_sz
+    }
+
+    pub fn get_dir_size_bytes(dir: &Path) -> i64 {
+        if !dir.exists() {
+            return 0;
+        }
+        WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len() as i64)
+            .sum()
+    }
+
+    /// Safely checkpoint and copy catalog DB, thumbnails DB, settings.json, derivative cache,
+    /// and in-app trash into `dest_dir` while databases remain open in WAL mode.
+    pub fn migrate_data_to(&self, dest_dir: &Path) -> Result<usize, String> {
+        fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+        let mut copied = 0usize;
+
+        // 1. Flush & copy picasso_catalog.db atomically while holding conn lock
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let dst_db = dest_dir.join("picasso_catalog.db");
+            let _ = fs::remove_file(dest_dir.join("picasso_catalog.db-wal"));
+            let _ = fs::remove_file(dest_dir.join("picasso_catalog.db-shm"));
+            if self.db_path.exists() {
+                fs::copy(&self.db_path, &dst_db)
+                    .map_err(|e| format!("Failed to copy catalog index: {}", e))?;
+                copied += 1;
+            }
+        }
+
+        // 2. Flush & copy thumbnails.db atomically while holding thumb_conn lock
+        {
+            let tconn = self.thumb_conn.lock().map_err(|e| e.to_string())?;
+            let _ = tconn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let dst_thumb = dest_dir.join("thumbnails.db");
+            let _ = fs::remove_file(dest_dir.join("thumbnails.db-wal"));
+            let _ = fs::remove_file(dest_dir.join("thumbnails.db-shm"));
+            if self.thumb_db_path.exists() {
+                fs::copy(&self.thumb_db_path, &dst_thumb)
+                    .map_err(|e| format!("Failed to copy thumbnail store: {}", e))?;
+                copied += 1;
+            }
+        }
+
+        // 3. Copy settings.json
+        if self.settings_path.exists() {
+            fs::copy(&self.settings_path, dest_dir.join("settings.json"))
+                .map_err(|e| format!("Failed to copy settings.json: {}", e))?;
+            copied += 1;
+        }
+
+        // 4. Copy derivatives_cache and in_app_trash directories
+        copied += copy_dir_recursive(&self.cache_dir, &dest_dir.join("derivatives_cache"))?;
+        copied += copy_dir_recursive(&self.trash_dir, &dest_dir.join("in_app_trash"))?;
+
+        Ok(copied)
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+        let src_path = entry.path();
+        let Ok(rel) = src_path.strip_prefix(src) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dst_path = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&dst_path).map_err(|e| e.to_string())?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::copy(src_path, &dst_path)
+                .map_err(|e| format!("Failed to copy {}: {}", src_path.display(), e))?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }

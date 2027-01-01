@@ -6,28 +6,76 @@ mod watcher;
 
 use commands::AppState;
 use db::Database;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use tauri::{Emitter, Manager};
 use watcher::LibraryWatcher;
 
-fn resolve_data_dir(app: &tauri::App) -> PathBuf {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapConfig {
+    data_dir: Option<String>,
+}
+
+fn bootstrap_file_path(default_dir: &Path) -> PathBuf {
+    default_dir.join("bootstrap.json")
+}
+
+pub fn read_bootstrap_data_dir(default_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(bootstrap_file_path(default_dir)).ok()?;
+    let cfg: BootstrapConfig = serde_json::from_str(&raw).ok()?;
+    cfg.data_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn write_bootstrap_data_dir(
+    default_dir: &Path,
+    custom_dir: Option<&str>,
+) -> Result<(), String> {
+    fs::create_dir_all(default_dir).map_err(|e| e.to_string())?;
+    let path = bootstrap_file_path(default_dir);
+    let cleaned = custom_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg = BootstrapConfig { data_dir: cleaned };
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(&path, format!("{}\n", json)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn resolve_default_data_dir(app: &tauri::App) -> (PathBuf, bool) {
     // Support --portable mode (Section 6.1) adjacent to executable
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join("portable.flag").exists()
                 || std::env::args().any(|a| a == "--portable")
             {
-                return dir.join("picasso_data");
+                return (dir.join("picasso_data"), true);
             }
         }
     }
-    app.path()
+    let dir = app
+        .path()
         .app_local_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("./picasso_data"))
+        .unwrap_or_else(|_| PathBuf::from("./picasso_data"));
+    (dir, false)
+}
+
+fn resolve_data_dir(app: &tauri::App) -> (PathBuf, PathBuf, Option<String>, bool) {
+    let (default_dir, is_portable) = resolve_default_data_dir(app);
+    let configured = read_bootstrap_data_dir(&default_dir);
+    if let Some(ref custom_str) = configured {
+        let custom_path = PathBuf::from(custom_str);
+        if fs::create_dir_all(&custom_path).is_ok() {
+            return (custom_path, default_dir, configured, is_portable);
+        }
+    }
+    (default_dir.clone(), default_dir, configured, is_portable)
 }
 
 /// Serve a video file using RFC 7233 HTTP 206 Partial Content Range streaming with a hard 2 MB chunk cap.
@@ -405,7 +453,13 @@ pub fn run() {
             });
         })
         .setup(|app| {
-            let data_dir = resolve_data_dir(app);
+            // Ensure main window always opens fully maximized by default
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.maximize();
+            }
+
+            let (data_dir, default_data_dir, configured_data_dir, is_portable) =
+                resolve_data_dir(app);
             let db = Arc::new(Database::open(&data_dir).expect("Failed to open SQLite catalog"));
             let watcher = Arc::new(LibraryWatcher::new());
 
@@ -449,6 +503,9 @@ pub fn run() {
                 db,
                 watcher,
                 scan_cancellations: Mutex::new(HashMap::new()),
+                default_data_dir,
+                is_portable,
+                pending_data_dir: Mutex::new(configured_data_dir),
             });
             Ok(())
         })
@@ -475,6 +532,11 @@ pub fn run() {
             commands::external_program_launch,
             commands::maintenance_enforce_cache,
             commands::maintenance_backup_catalog,
+            commands::settings_get_storage_config,
+            commands::settings_set_data_dir,
+            commands::settings_load_user_settings,
+            commands::settings_save_user_settings,
+            commands::app_restart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");

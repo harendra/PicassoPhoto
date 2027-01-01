@@ -199,3 +199,35 @@ export interface TrashPreview {
   sampleNames: string[];
   qualityBreakdown: Record<string, number>;
 }
+
+export interface UserSettings {
+  theme?: ThemeMode;
+  scrollWheelMode?: ScrollWheelMode;
+  gridLayout?: GridLayout;
+  thumbSize?: number;
+  cacheLimitGb?: number;
+  groupBursts?: boolean;
+}
+
+export interface StorageConfigInfo {
+  activeDataDir: string;
+  defaultDataDir: string;
+  configuredDataDir?: string | null;
+  isCustom: boolean;
+  isPortable: boolean;
+  restartRequired: boolean;
+  catalogDbPath: string;
+  thumbsDbPath: string;
+  settingsFilePath: string;
+  cacheDirPath: string;
+  trashDirPath: string;
+  catalogBytes: number;
+  thumbsBytes: number;
+  cacheBytes: number;
+}
+
+export interface SetDataDirResult {
+  config: StorageConfigInfo;
+  migratedFiles: number;
+  restartRequired: boolean;
+}

@@ -5,6 +5,10 @@ import {
   MapPin,
   SlidersHorizontal,
   ShieldAlert,
+  FolderMinus,
+  FolderOpen,
+  Database,
+  RotateCcw,
   Columns2,
   Settings,
   ExternalLink,
@@ -23,9 +27,12 @@ import {
   ExportResizeRequest,
   ExternalProgram,
   ImportRequest,
+  LibraryFolder,
   ScrollWheelMode,
+  SetDataDirResult,
+  StorageConfigInfo,
 } from "../types";
-import { formatBytes, getAssetMediaUrl, pickNativeFolder } from "../lib/api";
+import { desktopApi, formatBytes, getAssetMediaUrl, pickNativeFolder } from "../lib/api";
 import { OsmLocationPicker } from "./MapView";
 
 /* ================= F1 + F16: IMPORT WIZARD WITH OPENSTREETMAP LOCATION PICKER ================= */
@@ -879,6 +886,68 @@ export const DeleteApprovalModal: React.FC<{
   );
 };
 
+/* ================= NON-DESTRUCTIVE REMOVE LIBRARY FOLDER CONFIRMATION MODAL ================= */
+export const RemoveFolderModal: React.FC<{
+  folder: LibraryFolder;
+  isRemoving?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}> = ({ folder, isRemoving = false, onCancel, onConfirm }) => {
+  return (
+    <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden">
+        <div className="px-5 py-3.5 bg-rose-500/10 border-b border-rose-500/20 flex items-center justify-between">
+          <div className="flex items-center gap-2.5 text-rose-300 font-semibold text-sm">
+            <FolderMinus className="w-5 h-5 shrink-0" />
+            Remove Folder from Library
+          </div>
+          <button
+            onClick={onCancel}
+            disabled={isRemoving}
+            className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5 text-xs">
+          <p className="text-[var(--text-primary)] leading-relaxed">
+            Remove <strong>"{folder.name}"</strong> ({folder.assetCount.toLocaleString()} indexed item
+            {folder.assetCount === 1 ? "" : "s"}) from your PicassoPhoto library?
+          </p>
+
+          <div className="px-3 py-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-secondary)] break-all">
+            {folder.rootPath}
+          </div>
+
+          <div className="px-3 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 leading-relaxed">
+            <strong>Your original files on disk will NOT be deleted.</strong> This only removes the folder from
+            PicassoPhoto&apos;s index, stops live folder watching, and clears its cached thumbnails. You can add it back
+            anytime.
+          </div>
+        </div>
+
+        <div className="px-5 py-3 border-t border-[var(--border-subtle)] flex justify-end gap-2">
+          <button
+            onClick={onCancel}
+            disabled={isRemoving}
+            className="px-3.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] disabled:opacity-40 text-xs font-medium"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={onConfirm}
+            disabled={isRemoving}
+            className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold"
+          >
+            {isRemoving ? "Removing..." : "Remove from Library"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 /* ================= F19: SIDE-BY-SIDE COMPARE MODAL ================= */
 export const CompareModal: React.FC<{
   assets: Asset[];
@@ -961,13 +1030,16 @@ export const CompareModal: React.FC<{
   );
 };
 
-/* ================= SETTINGS & TOOLS MODAL (F10, F11, F12, F22) ================= */
+/* ================= SETTINGS & TOOLS MODAL (F10, F11, F12, F22, Storage Location) ================= */
 export const SettingsToolsModal: React.FC<{
   scrollWheelMode: ScrollWheelMode;
   externalPrograms: ExternalProgram[];
   backupTargets: BackupTarget[];
   aiProviders: AIProviderConfig[];
   selectedAssetIds: string[];
+  storageConfig: StorageConfigInfo | null;
+  onUpdateDataDir: (newDir: string | null, migrateExisting: boolean) => Promise<SetDataDirResult | null>;
+  onRestartApp: () => void;
   onChangeScrollMode: (m: ScrollWheelMode) => void;
   onShiftSelectedDates: (offsetHours: number) => void;
   onRunBackup: (target: BackupTarget) => void;
@@ -978,12 +1050,59 @@ export const SettingsToolsModal: React.FC<{
   backupTargets,
   aiProviders,
   selectedAssetIds,
+  storageConfig,
+  onUpdateDataDir,
+  onRestartApp,
   onChangeScrollMode,
   onShiftSelectedDates,
   onRunBackup,
   onClose,
 }) => {
   const [shiftHours, setShiftHours] = useState(0);
+  const [targetDataDir, setTargetDataDir] = useState(
+    storageConfig?.configuredDataDir || storageConfig?.activeDataDir || ""
+  );
+  const [migrateExisting, setMigrateExisting] = useState(true);
+  const [isApplyingDir, setIsApplyingDir] = useState(false);
+  const [dirError, setDirError] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (storageConfig) {
+      setTargetDataDir(storageConfig.configuredDataDir || storageConfig.activeDataDir);
+    }
+  }, [storageConfig?.activeDataDir, storageConfig?.configuredDataDir]);
+
+  const currentConfigured = storageConfig?.configuredDataDir || storageConfig?.activeDataDir || "";
+  const hasDirChanges = targetDataDir.trim().length > 0 && targetDataDir.trim() !== currentConfigured;
+
+  const handleSaveDataDir = async () => {
+    if (!targetDataDir.trim() || isApplyingDir) return;
+    setDirError(null);
+    setIsApplyingDir(true);
+    try {
+      await onUpdateDataDir(targetDataDir.trim(), migrateExisting);
+    } catch (e) {
+      setDirError(String(e));
+    } finally {
+      setIsApplyingDir(false);
+    }
+  };
+
+  const handleResetDataDir = async () => {
+    if (isApplyingDir) return;
+    setDirError(null);
+    setIsApplyingDir(true);
+    try {
+      const res = await onUpdateDataDir(null, migrateExisting);
+      if (res) {
+        setTargetDataDir(res.config.configuredDataDir || res.config.defaultDataDir);
+      }
+    } catch (e) {
+      setDirError(String(e));
+    } finally {
+      setIsApplyingDir(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -991,7 +1110,7 @@ export const SettingsToolsModal: React.FC<{
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <Settings className="w-4 h-4 text-blue-400" />
-            Picasso Photo Manager — Settings, External Editors, Backup & BYOK AI
+            Picasso Photo Manager — Settings, Storage Folder, External Editors & Backup
           </div>
           <button onClick={onClose} className="p-1 rounded hover:bg-[var(--bg-hover)]">
             <X className="w-4 h-4" />
@@ -999,6 +1118,151 @@ export const SettingsToolsModal: React.FC<{
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 text-xs">
+          {/* Index, Thumbnails & Settings Storage Folder */}
+          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5 text-blue-400" />
+                  Index &amp; Settings Storage Folder
+                  {storageConfig && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                        storageConfig.isPortable
+                          ? "bg-purple-500/20 text-purple-300"
+                          : storageConfig.isCustom
+                          ? "bg-blue-500/20 text-blue-300"
+                          : "bg-zinc-500/20 text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {storageConfig.isPortable
+                        ? "Portable Mode"
+                        : storageConfig.isCustom
+                        ? "Custom Folder"
+                        : "Default"}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                  Stores your catalog index (<span className="font-mono">picasso_catalog.db</span>), thumbnail store (
+                  <span className="font-mono">thumbnails.db</span>), <span className="font-mono">settings.json</span>,
+                  preview cache, and in-app trash.
+                </div>
+              </div>
+              {storageConfig && (
+                <button
+                  type="button"
+                  onClick={() => desktopApi.openFolderInExplorer(storageConfig.activeDataDir)}
+                  title="Open Active Index & Settings Folder in Explorer"
+                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] flex items-center gap-1 shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Open Folder
+                </button>
+              )}
+            </div>
+
+            {storageConfig && (
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+                  Index DB: {formatBytes(storageConfig.catalogBytes)}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+                  Thumbnails: {formatBytes(storageConfig.thumbsBytes)}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+                  Preview Cache: {formatBytes(storageConfig.cacheBytes)}
+                </span>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="flex gap-1.5">
+                <input
+                  value={targetDataDir}
+                  onChange={(e) => {
+                    setTargetDataDir(e.target.value);
+                    setDirError(null);
+                  }}
+                  placeholder="e.g. D:\\PicassoPhotoData"
+                  disabled={isApplyingDir}
+                  className="flex-1 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  disabled={isApplyingDir}
+                  onClick={async () => {
+                    const picked = await pickNativeFolder("Choose Folder for Index & Settings Files");
+                    if (picked) {
+                      setTargetDataDir(picked);
+                      setDirError(null);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium shrink-0 disabled:opacity-50"
+                >
+                  Browse...
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={migrateExisting}
+                    disabled={isApplyingDir}
+                    onChange={(e) => setMigrateExisting(e.target.checked)}
+                    className="accent-blue-500"
+                  />
+                  <span>Copy existing index, thumbnails, cache &amp; settings to the new folder</span>
+                </label>
+
+                <div className="flex items-center gap-1.5 ml-auto">
+                  {storageConfig?.isCustom && (
+                    <button
+                      type="button"
+                      disabled={isApplyingDir}
+                      onClick={handleResetDataDir}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Reset to Default
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!hasDirChanges || isApplyingDir}
+                    onClick={handleSaveDataDir}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold text-[11px]"
+                  >
+                    {isApplyingDir ? "Migrating..." : "Save Location"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {dirError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px]">
+                {dirError}
+              </div>
+            )}
+
+            {storageConfig?.restartRequired && (
+              <div className="px-3 py-2.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-200 flex items-center justify-between gap-3 text-[11px]">
+                <div className="min-w-0">
+                  <div className="font-semibold">Restart required to switch to the new folder</div>
+                  <div className="font-mono text-[10px] text-amber-300/90 truncate">
+                    Next launch: {storageConfig.configuredDataDir || storageConfig.defaultDataDir}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRestartApp}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold shrink-0"
+                >
+                  Restart Now
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* Viewer Navigation */}
           <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] flex items-center justify-between">
             <div>

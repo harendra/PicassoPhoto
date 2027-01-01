@@ -1,4 +1,14 @@
-import { Asset, AssetEdit, ExportResizeRequest, ImportRequest, LibraryFolder, TrashPreview } from "../types";
+import {
+  Asset,
+  AssetEdit,
+  ExportResizeRequest,
+  ImportRequest,
+  LibraryFolder,
+  SetDataDirResult,
+  StorageConfigInfo,
+  TrashPreview,
+  UserSettings,
+} from "../types";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -327,6 +337,34 @@ export const desktopApi = {
   async backupCatalog(destPath: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke<string>("maintenance_backup_catalog", { destPath });
+  },
+
+  async getStorageConfig(): Promise<StorageConfigInfo | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<StorageConfigInfo>("settings_get_storage_config");
+  },
+
+  async setDataDir(newDir: string | null, migrateExisting = true): Promise<SetDataDirResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<SetDataDirResult>("settings_set_data_dir", {
+      newDir,
+      migrateExisting,
+    });
+  },
+
+  async loadUserSettings(): Promise<UserSettings | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<UserSettings>("settings_load_user_settings");
+  },
+
+  async saveUserSettings(settings: UserSettings): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("settings_save_user_settings", { settings });
+  },
+
+  async restartApp(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("app_restart");
   },
 };
 
