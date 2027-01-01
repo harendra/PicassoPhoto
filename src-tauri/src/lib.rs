@@ -224,14 +224,19 @@ pub fn run() {
                             return;
                         }
                     }
-                } else if variant == "preview" {
+                } else if variant == "preview" || variant == "actual_raw" {
+                    let sub_dir = if variant == "actual_raw" {
+                        "actual_raw"
+                    } else {
+                        "preview_hq"
+                    };
                     let direct_cache = state
                         .db
                         .cache_dir
-                        .join("preview")
+                        .join(sub_dir)
                         .join(format!("{}.jpg", asset_id));
                     if let Ok(bytes) = fs::read(&direct_cache) {
-                        if media::is_valid_jpeg_structure(&bytes) {
+                        if media::is_valid_browser_jpeg(&bytes).is_some() {
                             let resp = tauri::http::Response::builder()
                                 .status(200)
                                 .header("Content-Type", "image/jpeg")
@@ -246,7 +251,7 @@ pub fn run() {
                 }
 
                 // Cache miss or video/original: query SQLite once, release lock immediately before any disk/decode work
-                let asset_row: Result<(String, String, String, i32), _> = {
+                let asset_row: Result<(String, String, String, i32, i32, i32), _> = {
                     let Ok(conn) = state.db.conn.lock() else {
                         let resp = tauri::http::Response::builder()
                             .status(503)
@@ -258,13 +263,13 @@ pub fn run() {
                         return;
                     };
                     conn.query_row(
-                        "SELECT file_path, media_type, mime_type, orientation FROM assets WHERE id = ?1",
+                        "SELECT file_path, media_type, mime_type, orientation, width, height FROM assets WHERE id = ?1",
                         rusqlite::params![&asset_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                     )
                 };
 
-                if let Ok((fp, media_type, mime_type, orientation)) = asset_row {
+                if let Ok((fp, media_type, mime_type, orientation, asset_w, asset_h)) = asset_row {
                     // VIDEO STREAMING PATH: HTTP 206 Range streaming (2 MB chunk cap) — NEVER fs::read() an entire video!
                     if media_type == "video" && variant == "original" {
                         if let Some(resp) = serve_video_range(&fp, &mime_type, range_header.as_deref()) {
@@ -350,7 +355,7 @@ pub fn run() {
                                 }
                                 _ => None,
                             }
-                        } else if variant == "preview" && is_browser_renderable {
+                        } else if (variant == "preview" || variant == "actual_raw") && is_browser_renderable {
                             // FastStone-speed ZERO-COPY path: serve standard JPEGs/PNGs/WebPs (<= 25 MB) directly
                             // to WebView2's native libjpeg-turbo SIMD decoder (zero Rust decode/resize/re-encode!)
                             let direct_ok = fs::metadata(&fp)
@@ -367,7 +372,7 @@ pub fn run() {
                                 orientation,
                                 &state.db.cache_dir,
                                 &asset_id,
-                                variant,
+                                "preview",
                             ) {
                                 fs::read(cached)
                                     .ok()
@@ -379,12 +384,19 @@ pub fn run() {
                                     .filter(|b| !b.is_empty())
                                     .map(|b| (b, mime_type, "public, max-age=3600"))
                             }
-                        } else if variant == "preview" && media_type == "raw" && orientation <= 1 {
-                            // Instant in-memory RAW embedded JPEG extraction (no blocking disk flush before responding!)
-                            if let Some(jpeg_bytes) =
-                                media::extract_embedded_jpeg_from_raw(std::path::Path::new(&fp))
-                            {
-                                let out_dir = state.db.cache_dir.join("preview");
+                        } else if variant == "preview" && media_type == "raw" {
+                            // FastStone-style instant embedded-JPEG preview pipeline:
+                            // Seeks directly to the highest pixel-resolution SOF0/1/2 embedded JPEG
+                            // (JpgFromRaw / CR3 Track 1 / RAF / PreviewImage — never SOF3 sensor tiles)
+                            // with zero slow RAW demosaicing subprocesses and zero 2048px downscaling!
+                            if let Some((jpeg_bytes, _, _)) = media::resolve_high_res_preview_jpeg(
+                                std::path::Path::new(&fp),
+                                &media_type,
+                                orientation,
+                                asset_w,
+                                asset_h,
+                            ) {
+                                let out_dir = state.db.cache_dir.join("preview_hq");
                                 let out_path = out_dir.join(format!("{}.jpg", asset_id));
                                 let bg_bytes = jpeg_bytes.clone();
                                 std::thread::spawn(move || {
@@ -397,18 +409,40 @@ pub fn run() {
                                     "image/jpeg".to_string(),
                                     "public, max-age=31536000, immutable",
                                 ))
-                            } else if let Ok((cached, _, _, _)) = media::ensure_derivative(
+                            } else {
+                                None
+                            }
+                        } else if variant == "actual_raw" && media_type == "raw" {
+                            // On-demand actual RAW sensor decode (triggered by pressing `A` in full-screen viewer):
+                            // Demosaics full native sensor data via WIC / sips / LibRaw / ImageMagick / ffmpeg,
+                            // falling back cleanly to the embedded preview if no OS/CLI RAW decoder is installed.
+                            let decoded = media::decode_raw_full_resolution_jpeg(
                                 std::path::Path::new(&fp),
-                                &media_type,
                                 orientation,
-                                &state.db.cache_dir,
-                                &asset_id,
-                                variant,
-                            ) {
-                                fs::read(cached)
-                                    .ok()
-                                    .filter(|b| !b.is_empty())
-                                    .map(|b| (b, "image/jpeg".to_string(), "public, max-age=86400"))
+                            )
+                            .or_else(|| {
+                                media::resolve_high_res_preview_jpeg(
+                                    std::path::Path::new(&fp),
+                                    &media_type,
+                                    orientation,
+                                    asset_w,
+                                    asset_h,
+                                )
+                            });
+                            if let Some((jpeg_bytes, _, _)) = decoded {
+                                let out_dir = state.db.cache_dir.join("actual_raw");
+                                let out_path = out_dir.join(format!("{}.jpg", asset_id));
+                                let bg_bytes = jpeg_bytes.clone();
+                                std::thread::spawn(move || {
+                                    if fs::create_dir_all(&out_dir).is_ok() {
+                                        let _ = fs::write(&out_path, bg_bytes);
+                                    }
+                                });
+                                Some((
+                                    jpeg_bytes,
+                                    "image/jpeg".to_string(),
+                                    "public, max-age=31536000, immutable",
+                                ))
                             } else {
                                 None
                             }

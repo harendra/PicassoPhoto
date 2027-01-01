@@ -502,16 +502,18 @@ pub struct FastHeaderScan {
 
 /// Properly walk a JPEG stream starting at `start` (`FF D8 FF`) using segment lengths so nested
 /// EXIF/APP1 thumbnails (`FF D8 ... FF D9`) never prematurely truncate the outer JPEG.
-/// Returns the exclusive end offset (immediately after the matching `FF D9` EOI marker) only if
-/// both an SOF frame header and an SOS scan segment were observed.
-pub fn find_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
+/// Strictly accepts ONLY browser-renderable 8-bit 1/3-component DCT frames (SOF0/SOF1/SOF2: `0xC0..=0xC2`)
+/// and REJECTS lossless JPEG RAW Bayer sensor tiles (SOF3 `0xC3`), 12-bit, differential, and arithmetic JPEGs
+/// that Chromium/WebView2 cannot decode.
+/// Returns `Some((end_offset, width, height))` only if a valid browser-decodable SOF and SOS were observed.
+pub fn find_browser_jpeg_end(data: &[u8], start: usize) -> Option<(usize, u32, u32)> {
     let len = data.len();
     if start + 4 > len || data[start] != 0xFF || data[start + 1] != 0xD8 || data[start + 2] != 0xFF {
         return None;
     }
 
     let mut pos = start + 2;
-    let mut saw_sof = false;
+    let mut sof_dims: Option<(u32, u32)> = None;
     let mut saw_sos = false;
 
     while pos + 1 < len {
@@ -532,7 +534,10 @@ pub fn find_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
             return None;
         }
         if marker == 0xD9 {
-            return if saw_sof && saw_sos { Some(pos) } else { None };
+            return match (sof_dims, saw_sos) {
+                (Some((w, h)), true) if w > 0 && h > 0 => Some((pos, w, h)),
+                _ => None,
+            };
         }
         // Standalone markers without a length payload (RST0..RST7, TEM)
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
@@ -547,11 +552,35 @@ pub fn find_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
         if seg_len < 2 || pos + seg_len > len {
             return None;
         }
-        if matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        ) {
-            saw_sof = true;
+
+        // Reject Lossless JPEG (SOF3 0xC3 — used for RAW Bayer sensor data in CR2/NEF/DNG!),
+        // Differential (0xC5..=0xC7), Arithmetic (0xC9..=0xCB), and Diff-Arithmetic (0xCD..=0xCF).
+        if matches!(marker, 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            return None;
+        }
+
+        // Accept ONLY browser-decodable Baseline/Extended/Progressive DCT (SOF0/SOF1/SOF2)
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            if seg_len < 8 {
+                return None;
+            }
+            let precision = data[pos + 2];
+            let height = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
+            let components = data[pos + 7];
+            // Standard browser JPEG decoders require 8-bit sample precision and 1 (Gray) or 3 (YCbCr/RGB) components
+            if precision != 8 || width == 0 || !matches!(components, 1 | 3) {
+                return None;
+            }
+            sof_dims = Some((width, height));
+        } else if marker == 0xDC && seg_len >= 4 {
+            // DNL (Define Number of Lines) can supply height if SOF height was 0
+            let dnl_h = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as u32;
+            if let Some((w, h)) = sof_dims {
+                if h == 0 && dnl_h > 0 {
+                    sof_dims = Some((w, dnl_h));
+                }
+            }
         }
         pos += seg_len;
 
@@ -584,27 +613,45 @@ pub fn find_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Ultra-fast (<0.01 ms, zero pixel decode) structural validator for cached/extracted JPEG blobs.
-pub fn is_valid_jpeg_structure(bytes: &[u8]) -> bool {
-    bytes.len() >= 128 && find_jpeg_end(bytes, 0).is_some()
+/// Compatibility wrapper returning only the exclusive end offset of a browser-decodable JPEG.
+pub fn find_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
+    find_browser_jpeg_end(data, start).map(|(end, _, _)| end)
 }
 
-/// Extract all structurally valid, complete embedded JPEG frames from `data` starting at `start_offset`.
-fn find_valid_embedded_jpegs<'a>(data: &'a [u8], start_offset: usize, min_bytes: usize) -> Vec<&'a [u8]> {
+/// Ultra-fast (<0.01 ms, zero pixel decode) structural validator for browser-decodable JPEG blobs.
+/// Returns `Some((width, height))` if valid SOF0/SOF1/SOF2 8-bit JPEG; `None` for truncated or SOF3 RAW blobs.
+pub fn is_valid_browser_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 128 {
+        return None;
+    }
+    find_browser_jpeg_end(bytes, 0).map(|(_, w, h)| (w, h))
+}
+
+/// Ultra-fast (<0.01 ms, zero pixel decode) structural validator for cached/extracted JPEG blobs.
+pub fn is_valid_jpeg_structure(bytes: &[u8]) -> bool {
+    is_valid_browser_jpeg(bytes).is_some()
+}
+
+/// Extract all structurally valid, browser-decodable embedded JPEG frames from `data` starting at `start_offset`.
+fn find_valid_embedded_jpegs_with_dims<'a>(
+    data: &'a [u8],
+    start_offset: usize,
+    min_bytes: usize,
+) -> Vec<(&'a [u8], u32, u32)> {
     let mut results = Vec::new();
     let len = data.len();
     let mut i = start_offset;
     while i + 3 < len {
         if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
-            if let Some(end) = find_jpeg_end(data, i) {
+            if let Some((end, w, h)) = find_browser_jpeg_end(data, i) {
                 let cand = &data[i..end];
                 if cand.len() >= min_bytes {
-                    results.push(cand);
+                    results.push((cand, w, h));
                 }
                 i = end;
             } else {
-                // Frame was truncated by read_limit or wasn't a real JPEG header; keep scanning inside
-                // so a smaller complete thumbnail nested after this offset can still be found.
+                // Frame was truncated, SOF3 RAW sensor data, or not a valid browser JPEG; keep scanning inside
+                // so a valid embedded preview located after this offset is still found.
                 i += 3;
             }
         } else {
@@ -612,6 +659,828 @@ fn find_valid_embedded_jpegs<'a>(data: &'a [u8], start_offset: usize, min_bytes:
         }
     }
     results
+}
+
+fn find_valid_embedded_jpegs<'a>(data: &'a [u8], start_offset: usize, min_bytes: usize) -> Vec<&'a [u8]> {
+    find_valid_embedded_jpegs_with_dims(data, start_offset, min_bytes)
+        .into_iter()
+        .map(|(slice, _, _)| slice)
+        .collect()
+}
+
+/// Decode a scalar TIFF tag value (count == 1), respecting SHORT (type 3) vs LONG/IFD (type 4/13).
+#[inline]
+fn read_tiff_scalar_u32(le: bool, typ: u16, raw4: [u8; 4]) -> u32 {
+    if typ == 3 {
+        if le {
+            u16::from_le_bytes([raw4[0], raw4[1]]) as u32
+        } else {
+            u16::from_be_bytes([raw4[0], raw4[1]]) as u32
+        }
+    } else if le {
+        u32::from_le_bytes(raw4)
+    } else {
+        u32::from_be_bytes(raw4)
+    }
+}
+
+/// Read EXIF Orientation (tag 0x0112) from a small in-memory TIFF header (e.g., Canon CR3 CMT1 box).
+fn read_tiff_orientation_from_slice(data: &[u8]) -> Option<i32> {
+    if data.len() < 16 {
+        return None;
+    }
+    let le = match &data[0..4] {
+        [b'I', b'I', 0x2A, 0x00] => true,
+        [b'M', b'M', 0x00, 0x2A] => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b = data.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b = data.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    if count == 0 || count > 512 || ifd0 + 2 + count * 12 > data.len() {
+        return None;
+    }
+    for idx in 0..count {
+        let e = ifd0 + 2 + idx * 12;
+        let tag = read_u16(e)?;
+        if tag == 0x0112 {
+            let typ = read_u16(e + 2)?;
+            let cnt = read_u32(e + 4)?;
+            let b = data.get(e + 8..e + 12)?;
+            if cnt == 1 {
+                let val = read_tiff_scalar_u32(le, typ, [b[0], b[1], b[2], b[3]]) as i32;
+                if (1..=8).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ultra-fast (<0.1ms) seek-based JPEG header inspector: reads only JPEG marker headers (jumping over
+/// APP/EXIF/ICC/DQT/DHT segments via `File::seek`) to verify that `(off, len)` is a browser-decodable
+/// 8-bit 1/3-component DCT JPEG (`SOF0`/`SOF1`/`SOF2`) and returns its `(width, height)`.
+/// Immediately rejects non-JPEG Bayer streams and `SOF3` (`0xC3`) lossless RAW sensor tiles without
+/// reading megabytes of sensor payload!
+fn peek_browser_jpeg_header_from_file(file: &mut File, off: u64, len: u64) -> Option<(u32, u32)> {
+    if len < 128 {
+        return None;
+    }
+    let end = off.checked_add(len)?;
+    file.seek(SeekFrom::Start(off)).ok()?;
+    let mut soi = [0u8; 3];
+    file.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8, 0xFF] {
+        return None;
+    }
+
+    let mut pos = off + 2;
+    let mut steps = 0usize;
+    while pos + 2 <= end && steps < 192 {
+        steps += 1;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut b = [0u8; 1];
+        file.read_exact(&mut b).ok()?;
+        if b[0] != 0xFF {
+            return None;
+        }
+        pos += 1;
+        while pos < end {
+            file.read_exact(&mut b).ok()?;
+            pos += 1;
+            if b[0] != 0xFF {
+                break;
+            }
+        }
+        if b[0] == 0xFF {
+            return None;
+        }
+        let marker = b[0];
+        if marker == 0x00 || marker == 0xD8 || marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > end {
+            return None;
+        }
+        let mut len_buf = [0u8; 2];
+        file.read_exact(&mut len_buf).ok()?;
+        let seg_len = u16::from_be_bytes(len_buf) as u64;
+        if seg_len < 2 || pos + seg_len > end {
+            return None;
+        }
+
+        // Reject Lossless JPEG (SOF3 0xC3), Differential, Arithmetic, Diff-Arithmetic
+        if matches!(marker, 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            return None;
+        }
+
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            if seg_len < 8 {
+                return None;
+            }
+            let mut sof = [0u8; 6];
+            file.read_exact(&mut sof).ok()?;
+            let precision = sof[0];
+            let height = u16::from_be_bytes([sof[1], sof[2]]) as u32;
+            let width = u16::from_be_bytes([sof[3], sof[4]]) as u32;
+            let components = sof[5];
+            if precision != 8 || width == 0 || height == 0 || !matches!(components, 1 | 3) {
+                return None;
+            }
+            return Some((width, height));
+        }
+
+        pos += seg_len;
+    }
+
+    None
+}
+
+/// Read an ISO-BMFF box header at `pos` within `limit`. Returns `(box_end, box_type, payload_start)`.
+fn read_bmff_box_header(file: &mut File, pos: u64, limit: u64) -> Option<(u64, [u8; 4], u64)> {
+    if pos + 8 > limit {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr).ok()?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (box_size, hdr_len) = if size32 == 1 {
+        if pos + 16 > limit {
+            return None;
+        }
+        let mut ext = [0u8; 8];
+        file.read_exact(&mut ext).ok()?;
+        (u64::from_be_bytes(ext), 16u64)
+    } else if size32 == 0 {
+        (limit - pos, 8u64)
+    } else {
+        (size32, 8u64)
+    };
+    if box_size < hdr_len {
+        return None;
+    }
+    let box_end = pos.checked_add(box_size)?;
+    if box_end > limit {
+        return None;
+    }
+    Some((box_end, box_type, pos + hdr_len))
+}
+
+/// Walk `trak -> mdia -> minf -> stbl` inside an ISO-BMFF (Canon `.CR3`) container to extract the first
+/// sample's `(offset, size)` from `stco`/`co64` + `stsz`. In Canon `.CR3`, Track 1 is the full-res JPEG!
+fn extract_bmff_trak_first_sample(file: &mut File, start: u64, end: u64) -> Option<(u64, u64)> {
+    let find_child = |file: &mut File, from: u64, to: u64, want: &[u8; 4]| -> Option<(u64, u64)> {
+        let mut cur = from;
+        let mut steps = 0usize;
+        while cur + 8 <= to && steps < 64 {
+            steps += 1;
+            let (b_end, b_type, payload) = read_bmff_box_header(file, cur, to)?;
+            if &b_type == want {
+                return Some((payload, b_end));
+            }
+            cur = b_end;
+        }
+        None
+    };
+
+    let (mdia_p, mdia_e) = find_child(file, start, end, b"mdia")?;
+    let (minf_p, minf_e) = find_child(file, mdia_p, mdia_e, b"minf")?;
+    let (stbl_p, stbl_e) = find_child(file, minf_p, minf_e, b"stbl")?;
+
+    let mut sample_size: Option<u64> = None;
+    let mut chunk_offset: Option<u64> = None;
+    let mut cur = stbl_p;
+    let mut steps = 0usize;
+    while cur + 8 <= stbl_e && steps < 64 {
+        steps += 1;
+        let Some((b_end, b_type, payload)) = read_bmff_box_header(file, cur, stbl_e) else {
+            break;
+        };
+        if &b_type == b"stsz" && payload + 12 <= b_end {
+            if file.seek(SeekFrom::Start(payload)).is_ok() {
+                let mut buf = [0u8; 16];
+                let to_read = (b_end - payload).min(16) as usize;
+                if file.read_exact(&mut buf[..to_read]).is_ok() {
+                    let uniform = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as u64;
+                    let count = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    if uniform > 0 {
+                        sample_size = Some(uniform);
+                    } else if count >= 1 && to_read >= 16 {
+                        sample_size = Some(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]) as u64);
+                    }
+                }
+            }
+        } else if &b_type == b"stco" && payload + 12 <= b_end {
+            if file.seek(SeekFrom::Start(payload)).is_ok() {
+                let mut buf = [0u8; 12];
+                if file.read_exact(&mut buf).is_ok() {
+                    let count = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    if count >= 1 {
+                        chunk_offset = Some(u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as u64);
+                    }
+                }
+            }
+        } else if &b_type == b"co64" && payload + 16 <= b_end {
+            if file.seek(SeekFrom::Start(payload)).is_ok() {
+                let mut buf = [0u8; 16];
+                if file.read_exact(&mut buf).is_ok() {
+                    let count = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    if count >= 1 {
+                        chunk_offset = Some(u64::from_be_bytes([
+                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                        ]));
+                    }
+                }
+            }
+        }
+        cur = b_end;
+    }
+
+    match (chunk_offset, sample_size) {
+        (Some(off), Some(sz)) if sz >= 4096 => Some((off, sz)),
+        _ => None,
+    }
+}
+
+/// Fast seek-only candidate collector for Canon `.CR3` (ISO-BMFF): collects Track 1 full-res JPEG (`moov/trak`),
+/// medium `PRVW` preview (`uuid`), `THMB` fallback, and `CMT1` EXIF Orientation without reading `mdat` sensor data!
+fn collect_cr3_jpeg_candidates(file: &mut File, file_len: u64) -> (Vec<(u64, u64)>, Option<i32>) {
+    const CANON_META_UUID: [u8; 16] = [
+        0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A,
+        0x48,
+    ];
+    const CANON_PRVW_UUID: [u8; 16] = [
+        0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88, 0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E, 0x4D,
+        0x16,
+    ];
+
+    let mut cands: Vec<(u64, u64)> = Vec::new();
+    let mut orient: Option<i32> = None;
+
+    fn push_jpeg_in_box(file: &mut File, cands: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+        if end <= start + 128 {
+            return;
+        }
+        let scan_len = (end - start).min(96) as usize;
+        let mut head = vec![0u8; scan_len];
+        if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut head).is_ok() {
+            if let Some(rel) = head.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+                let jpeg_off = start + rel as u64;
+                let jpeg_len = end - jpeg_off;
+                if jpeg_len >= 4096 {
+                    cands.push((jpeg_off, jpeg_len));
+                }
+            }
+        }
+    }
+
+    let mut pos = 0u64;
+    let mut steps = 0usize;
+    while pos + 8 <= file_len && steps < 128 {
+        steps += 1;
+        let Some((box_end, box_type, payload)) = read_bmff_box_header(file, pos, file_len) else {
+            break;
+        };
+
+        if &box_type == b"moov" {
+            let mut mpos = payload;
+            let mut msteps = 0usize;
+            while mpos + 8 <= box_end && msteps < 64 {
+                msteps += 1;
+                let Some((sub_end, sub_type, sub_payload)) =
+                    read_bmff_box_header(file, mpos, box_end)
+                else {
+                    break;
+                };
+                if &sub_type == b"trak" {
+                    if let Some((off, sz)) = extract_bmff_trak_first_sample(file, sub_payload, sub_end) {
+                        if off.checked_add(sz).map(|e| e <= file_len).unwrap_or(false) {
+                            cands.push((off, sz));
+                        }
+                    }
+                } else if &sub_type == b"uuid" && sub_payload + 16 <= sub_end {
+                    let mut uid = [0u8; 16];
+                    if file.seek(SeekFrom::Start(sub_payload)).is_ok()
+                        && file.read_exact(&mut uid).is_ok()
+                        && uid == CANON_META_UUID
+                    {
+                        let mut upos = sub_payload + 16;
+                        let mut usteps = 0usize;
+                        while upos + 8 <= sub_end && usteps < 64 {
+                            usteps += 1;
+                            let Some((c_end, c_type, c_payload)) =
+                                read_bmff_box_header(file, upos, sub_end)
+                            else {
+                                break;
+                            };
+                            if &c_type == b"CMT1" && orient.is_none() {
+                                let c_len = (c_end - c_payload).min(64 * 1024) as usize;
+                                if c_len >= 16 {
+                                    let mut cmt1 = vec![0u8; c_len];
+                                    if file.seek(SeekFrom::Start(c_payload)).is_ok()
+                                        && file.read_exact(&mut cmt1).is_ok()
+                                    {
+                                        orient = read_tiff_orientation_from_slice(&cmt1);
+                                    }
+                                }
+                            } else if &c_type == b"PRVW" || &c_type == b"THMB" {
+                                push_jpeg_in_box(file, &mut cands, c_payload, c_end);
+                            }
+                            upos = c_end;
+                        }
+                    }
+                }
+                mpos = sub_end;
+            }
+        } else if &box_type == b"uuid" && payload + 16 <= box_end {
+            let mut uid = [0u8; 16];
+            if file.seek(SeekFrom::Start(payload)).is_ok()
+                && file.read_exact(&mut uid).is_ok()
+                && uid == CANON_PRVW_UUID
+            {
+                push_jpeg_in_box(file, &mut cands, payload + 16, box_end);
+            }
+        }
+
+        pos = box_end;
+    }
+
+    (cands, orient)
+}
+
+/// Fast seek-only TIFF/SubIFD/MakerNote candidate collector (NEF, NRW, CR2, ARW, DNG, ORF, RW2, PEF, SRW, 3FR).
+/// Reads ONLY tiny IFD tables (~100-600 bytes each) via `File::seek` — never reads RAW Bayer strips!
+fn collect_tiff_jpeg_candidates(file: &mut File, hdr: &[u8], file_len: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if hdr.len() < 8 {
+        return out;
+    }
+    let little = match &hdr[0..4] {
+        [b'I', b'I', 0x2A, 0x00]
+        | [b'I', b'I', b'R', b'O']
+        | [b'I', b'I', b'R', b'S']
+        | [b'I', b'I', 0x55, 0x00] => Some(true),
+        [b'M', b'M', 0x00, 0x2A] => Some(false),
+        _ => None,
+    };
+    let Some(root_le) = little else {
+        return out;
+    };
+
+    let ifd0 = if root_le {
+        u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+    } else {
+        u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+    };
+    if ifd0 == 0 || ifd0 >= file_len {
+        return out;
+    }
+
+    // Queue entries: (absolute_ifd_offset, base_offset_for_relative_ptrs, is_little_endian)
+    let mut queue: Vec<(u64, u64, bool)> = vec![(ifd0, 0u64, root_le)];
+    let mut visited = std::collections::HashSet::new();
+
+    while let Some((ifd_off, base_off, le)) = queue.pop() {
+        if visited.len() >= 64 || !visited.insert((ifd_off, base_off)) {
+            continue;
+        }
+        if ifd_off + 2 > file_len {
+            continue;
+        }
+        if file.seek(SeekFrom::Start(ifd_off)).is_err() {
+            continue;
+        }
+        let mut cnt_buf = [0u8; 2];
+        if file.read_exact(&mut cnt_buf).is_err() {
+            continue;
+        }
+        let count = if le {
+            u16::from_le_bytes(cnt_buf) as usize
+        } else {
+            u16::from_be_bytes(cnt_buf) as usize
+        };
+        if count == 0 || count > 512 {
+            continue;
+        }
+        let entries_bytes = count * 12;
+        let has_next_ptr = ifd_off + 2 + entries_bytes as u64 + 4 <= file_len;
+        let read_len = entries_bytes + if has_next_ptr { 4 } else { 0 };
+        if ifd_off + 2 + read_len as u64 > file_len {
+            continue;
+        }
+        let mut table = vec![0u8; read_len];
+        if file.read_exact(&mut table).is_err() {
+            continue;
+        }
+
+        let read_u16 = |off: usize| -> u16 {
+            if le {
+                u16::from_le_bytes([table[off], table[off + 1]])
+            } else {
+                u16::from_be_bytes([table[off], table[off + 1]])
+            }
+        };
+        let read_u32 = |off: usize| -> u32 {
+            if le {
+                u32::from_le_bytes([table[off], table[off + 1], table[off + 2], table[off + 3]])
+            } else {
+                u32::from_be_bytes([table[off], table[off + 1], table[off + 2], table[off + 3]])
+            }
+        };
+
+        let mut jpeg_off: Option<u64> = None;
+        let mut jpeg_len: Option<u64> = None;
+        let mut strip_off: Option<u64> = None;
+        let mut strip_len: Option<u64> = None;
+
+        for idx in 0..count {
+            let e = idx * 12;
+            let tag = read_u16(e);
+            let typ = read_u16(e + 2);
+            let cnt = read_u32(e + 4);
+            let raw4 = [table[e + 8], table[e + 9], table[e + 10], table[e + 11]];
+            let val_u32 = read_u32(e + 8);
+            let scalar = read_tiff_scalar_u32(le, typ, raw4) as u64;
+
+            match tag {
+                // JpegInterchangeFormat / JpegInterchangeFormatLength
+                0x0201 if cnt == 1 => jpeg_off = base_off.checked_add(scalar),
+                0x0202 if cnt == 1 => jpeg_len = Some(scalar),
+                // Single-strip StripOffsets / StripByteCounts (full-res JPEG in CR2/NEF/DNG)
+                0x0111 if cnt == 1 => strip_off = base_off.checked_add(scalar),
+                0x0117 if cnt == 1 => strip_len = Some(scalar),
+                // Panasonic RW2 JpgFromRaw (tag 0x002E: UNDEFINED/BYTE blob directly pointing to embedded JPEG)
+                0x002E if base_off == 0 && (typ == 7 || typ == 1) && cnt >= 4096 => {
+                    let off = val_u32 as u64;
+                    let len = cnt as u64;
+                    if off.checked_add(len).map(|end| end <= file_len).unwrap_or(false) {
+                        out.push((off, len));
+                    }
+                }
+                // SubIFDs (0x014A), ExifIFD (0x8769), and Nikon MakerNote PreviewIFD (0x0011)
+                0x014A | 0x8769 => {
+                    if cnt == 1 && scalar > 0 {
+                        if let Some(target) = base_off.checked_add(scalar) {
+                            if target < file_len {
+                                queue.push((target, base_off, le));
+                            }
+                        }
+                    } else if cnt <= 16 && (typ == 4 || typ == 13) {
+                        if let Some(arr_off) = base_off.checked_add(val_u32 as u64) {
+                            let arr_bytes = (cnt as usize) * 4;
+                            if arr_off + arr_bytes as u64 <= file_len
+                                && file.seek(SeekFrom::Start(arr_off)).is_ok()
+                            {
+                                let mut abuf = vec![0u8; arr_bytes];
+                                if file.read_exact(&mut abuf).is_ok() {
+                                    for s in 0..cnt as usize {
+                                        let sub = if le {
+                                            u32::from_le_bytes([
+                                                abuf[s * 4],
+                                                abuf[s * 4 + 1],
+                                                abuf[s * 4 + 2],
+                                                abuf[s * 4 + 3],
+                                            ])
+                                        } else {
+                                            u32::from_be_bytes([
+                                                abuf[s * 4],
+                                                abuf[s * 4 + 1],
+                                                abuf[s * 4 + 2],
+                                                abuf[s * 4 + 3],
+                                            ])
+                                        } as u64;
+                                        if sub > 0 {
+                                            if let Some(target) = base_off.checked_add(sub) {
+                                                if target < file_len {
+                                                    queue.push((target, base_off, le));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                0x0011 if base_off > 0 && cnt == 1 && scalar > 0 => {
+                    if let Some(target) = base_off.checked_add(scalar) {
+                        if target < file_len {
+                            queue.push((target, base_off, le));
+                        }
+                    }
+                }
+                // MakerNote (0x927C): inspect Nikon nested TIFF header ("Nikon\0" + 4 ver bytes + TIFF)
+                0x927C if base_off == 0 && cnt >= 24 => {
+                    let mk_off = val_u32 as u64;
+                    if mk_off + 18 <= file_len && file.seek(SeekFrom::Start(mk_off)).is_ok() {
+                        let mut mhdr = [0u8; 18];
+                        if file.read_exact(&mut mhdr).is_ok() && &mhdr[0..6] == b"Nikon\0" {
+                            let mk_le = match &mhdr[10..14] {
+                                [b'I', b'I', 0x2A, 0x00] => Some(true),
+                                [b'M', b'M', 0x00, 0x2A] => Some(false),
+                                _ => None,
+                            };
+                            if let Some(mle) = mk_le {
+                                let mk_base = mk_off + 10;
+                                let mk_ifd0 = if mle {
+                                    u32::from_le_bytes([mhdr[14], mhdr[15], mhdr[16], mhdr[17]]) as u64
+                                } else {
+                                    u32::from_be_bytes([mhdr[14], mhdr[15], mhdr[16], mhdr[17]]) as u64
+                                };
+                                if let Some(target) = mk_base.checked_add(mk_ifd0) {
+                                    if target < file_len {
+                                        queue.push((target, mk_base, mle));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if has_next_ptr {
+            let next_ifd = read_u32(entries_bytes) as u64;
+            if next_ifd > 0 {
+                if let Some(target) = base_off.checked_add(next_ifd) {
+                    if target < file_len {
+                        queue.push((target, base_off, le));
+                    }
+                }
+            }
+        }
+
+        for pair in [(jpeg_off, jpeg_len), (strip_off, strip_len)] {
+            if let (Some(off), Some(len)) = pair {
+                if len >= 4096 && off.checked_add(len).map(|end| end <= file_len).unwrap_or(false) {
+                    out.push((off, len));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Fast seek-based container extractor (FastStone-style): walks only tiny RAF / CR3 / TIFF metadata
+/// headers via `File::seek`, peeks ~30-100 bytes of each candidate to skip non-JPEG/SOF3 sensor streams
+/// and find `(width, height)`, and reads ONLY the single winning highest pixel-resolution embedded JPEG!
+fn extract_best_embedded_jpeg_fast_seek(path: &Path) -> (Option<(Vec<u8>, u32, u32)>, Option<i32>) {
+    let Ok(mut file) = File::open(path) else {
+        return (None, None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (None, None);
+    };
+    let file_len = meta.len();
+    if file_len < 128 {
+        return (None, None);
+    }
+
+    let hdr_len = file_len.min(96) as usize;
+    let mut hdr = vec![0u8; hdr_len];
+    if file.read_exact(&mut hdr).is_err() {
+        return (None, None);
+    }
+
+    let mut container_orient: Option<i32> = None;
+    let raw_cands: Vec<(u64, u64)> = if hdr.len() >= 92 && &hdr[0..16] == b"FUJIFILMCCD-RAW " {
+        let off = u32::from_be_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as u64;
+        let len = u32::from_be_bytes([hdr[88], hdr[89], hdr[90], hdr[91]]) as u64;
+        if len >= 4096 && off.checked_add(len).map(|e| e <= file_len).unwrap_or(false) {
+            vec![(off, len)]
+        } else {
+            Vec::new()
+        }
+    } else if hdr.len() >= 12 && &hdr[4..8] == b"ftyp" {
+        let (c, o) = collect_cr3_jpeg_candidates(&mut file, file_len);
+        container_orient = o;
+        c
+    } else {
+        collect_tiff_jpeg_candidates(&mut file, &hdr, file_len)
+    };
+
+    if raw_cands.is_empty() {
+        return (None, container_orient);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut sized: Vec<(u64, u64, u32, u32)> = Vec::new();
+    for (off, len) in raw_cands {
+        if len > 40 * 1024 * 1024 || !seen.insert((off, len)) {
+            continue;
+        }
+        if let Some((w, h)) = peek_browser_jpeg_header_from_file(&mut file, off, len) {
+            sized.push((off, len, w, h));
+        }
+    }
+
+    // Rank strictly by highest pixel area (width * height descending), then byte size descending
+    sized.sort_by(|a, b| {
+        let area_a = (a.2 as u64) * (a.3 as u64);
+        let area_b = (b.2 as u64) * (b.3 as u64);
+        area_b.cmp(&area_a).then_with(|| b.1.cmp(&a.1))
+    });
+
+    for (off, len, _, _) in sized {
+        if file.seek(SeekFrom::Start(off)).is_err() {
+            continue;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if file.read_exact(&mut buf).is_err() {
+            continue;
+        }
+        if let Some((end, w, h)) = find_browser_jpeg_end(&buf, 0) {
+            buf.truncate(end);
+            return (Some((buf, w, h)), container_orient);
+        }
+        if buf.ends_with(&[0xFF, 0xD9]) {
+            if let Ok((w, h)) =
+                image::ImageReader::with_format(Cursor::new(&buf), ImageFormat::Jpeg).into_dimensions()
+            {
+                if w > 0 && h > 0 {
+                    return (Some((buf, w, h)), container_orient);
+                }
+            }
+        }
+    }
+
+    (None, container_orient)
+}
+
+/// Container-aware embedded JPEG extractor for in-memory fallback scans (Fujifilm `.RAF` + TIFF/SubIFD/RW2).
+fn extract_container_embedded_jpegs<'a>(data: &'a [u8]) -> Vec<(&'a [u8], u32, u32)> {
+    let mut out: Vec<(&'a [u8], u32, u32)> = Vec::new();
+
+    // 1. Fujifilm RAF header: magic "FUJIFILMCCD-RAW ", JPEG offset at bytes 84..88 (BE u32), length at 88..92 (BE u32)
+    if data.len() >= 96 && &data[0..16] == b"FUJIFILMCCD-RAW " {
+        let off = u32::from_be_bytes([data[84], data[85], data[86], data[87]]) as usize;
+        let len = u32::from_be_bytes([data[88], data[89], data[90], data[91]]) as usize;
+        if len >= 4096 && off.checked_add(len).map(|end| end <= data.len()).unwrap_or(false) {
+            let slice = &data[off..off + len];
+            if let Some((end, w, h)) = find_browser_jpeg_end(slice, 0) {
+                out.push((&slice[..end], w, h));
+            } else if slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                if let Ok((w, h)) =
+                    image::ImageReader::with_format(Cursor::new(slice), ImageFormat::Jpeg).into_dimensions()
+                {
+                    if w > 0 && h > 0 {
+                        out.push((slice, w, h));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Standard TIFF header ("II\x2A\x00" little-endian or "MM\x00\x2A" big-endian; plus ORF "IIRO"/"IIRS" & RW2 "II\x55\x00")
+    if data.len() >= 16 {
+        let little = match &data[0..4] {
+            [b'I', b'I', 0x2A, 0x00]
+            | [b'I', b'I', b'R', b'O']
+            | [b'I', b'I', b'R', b'S']
+            | [b'I', b'I', 0x55, 0x00] => Some(true),
+            [b'M', b'M', 0x00, 0x2A] => Some(false),
+            _ => None,
+        };
+        if let Some(le) = little {
+            let read_u16 = |off: usize| -> Option<u16> {
+                let b = data.get(off..off + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                })
+            };
+            let read_u32 = |off: usize| -> Option<u32> {
+                let b = data.get(off..off + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+
+            let mut queue: Vec<usize> = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            if let Some(ifd0) = read_u32(4) {
+                if ifd0 > 0 {
+                    queue.push(ifd0 as usize);
+                }
+            }
+
+            while let Some(ifd_off) = queue.pop() {
+                if visited.len() >= 64 || !visited.insert(ifd_off) {
+                    continue;
+                }
+                let Some(count) = read_u16(ifd_off).map(|c| c as usize) else {
+                    continue;
+                };
+                if count == 0 || count > 512 {
+                    continue;
+                }
+                let entries_end = ifd_off + 2 + count * 12;
+                if entries_end > data.len() {
+                    continue;
+                }
+
+                let mut jpeg_off: Option<usize> = None;
+                let mut jpeg_len: Option<usize> = None;
+                let mut strip_off: Option<usize> = None;
+                let mut strip_len: Option<usize> = None;
+
+                for idx in 0..count {
+                    let e = ifd_off + 2 + idx * 12;
+                    let Some(tag) = read_u16(e) else { break };
+                    let Some(typ) = read_u16(e + 2) else { break };
+                    let Some(cnt) = read_u32(e + 4) else { break };
+                    let Some(raw_slice) = data.get(e + 8..e + 12) else { break };
+                    let raw4 = [raw_slice[0], raw_slice[1], raw_slice[2], raw_slice[3]];
+                    let val_u32 = if le { u32::from_le_bytes(raw4) } else { u32::from_be_bytes(raw4) };
+                    let scalar = read_tiff_scalar_u32(le, typ, raw4) as usize;
+
+                    match tag {
+                        // JpegInterchangeFormat / JpegInterchangeFormatLength
+                        0x0201 if cnt == 1 => jpeg_off = Some(scalar),
+                        0x0202 if cnt == 1 => jpeg_len = Some(scalar),
+                        // Single-strip StripOffsets / StripByteCounts (often used for full-res JPEG in CR2/NEF/DNG)
+                        0x0111 if cnt == 1 => strip_off = Some(scalar),
+                        0x0117 if cnt == 1 => strip_len = Some(scalar),
+                        // Panasonic RW2 JpgFromRaw (0x002E)
+                        0x002E if (typ == 7 || typ == 1) && cnt >= 4096 => {
+                            let off = val_u32 as usize;
+                            let len = cnt as usize;
+                            if off.checked_add(len).map(|end| end <= data.len()).unwrap_or(false) {
+                                let slice = &data[off..off + len];
+                                if let Some((end, w, h)) = find_browser_jpeg_end(slice, 0) {
+                                    out.push((&slice[..end], w, h));
+                                }
+                            }
+                        }
+                        // SubIFDs (0x014A) & ExifIFD (0x8769)
+                        0x014A | 0x8769 => {
+                            if cnt == 1 {
+                                if scalar > 0 {
+                                    queue.push(scalar);
+                                }
+                            } else if cnt <= 16 && (typ == 4 || typ == 13) {
+                                let arr_off = val_u32 as usize;
+                                for s in 0..cnt as usize {
+                                    if let Some(sub) = read_u32(arr_off + s * 4) {
+                                        if sub > 0 {
+                                            queue.push(sub as usize);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Queue next sibling IFD pointer right after entries
+                if let Some(next_ifd) = read_u32(entries_end) {
+                    if next_ifd > 0 {
+                        queue.push(next_ifd as usize);
+                    }
+                }
+
+                for pair in [(jpeg_off, jpeg_len), (strip_off, strip_len)] {
+                    if let (Some(off), Some(len)) = pair {
+                        if len >= 4096 && off.checked_add(len).map(|end| end <= data.len()).unwrap_or(false) {
+                            let slice = &data[off..off + len];
+                            if let Some((end, w, h)) = find_browser_jpeg_end(slice, 0) {
+                                out.push((&slice[..end], w, h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 pub fn scan_header_single_open(path: &Path, media_type: &str, file_size: u64) -> FastHeaderScan {
@@ -878,16 +1747,31 @@ Add-Type -AssemblyName PresentationCore
 $src = $env:PICASSO_SRC_PATH
 $dst = $env:PICASSO_DST_PATH
 $maxEdge = [double]$env:PICASSO_MAX_EDGE
-$uri = New-Object System.Uri($src)
-$dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($uri, [System.Windows.Media.Imaging.BitmapCreateOptions]::None, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
-$frame = $dec.Frames[0]
-$scale = [Math]::Min(1.0, $maxEdge / [Math]::Max($frame.PixelWidth, $frame.PixelHeight))
-$tb = New-Object System.Windows.Media.Imaging.TransformedBitmap($frame, (New-Object System.Windows.Media.ScaleTransform($scale, $scale)))
-$enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder
-$enc.QualityLevel = 80
-$enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($tb))
-$fs = [System.IO.File]::Open($dst, [System.IO.FileMode]::Create)
-try { $enc.Save($fs) } finally { $fs.Dispose() }
+$inFs = [System.IO.File]::OpenRead($src)
+try {
+    $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($inFs, [System.Windows.Media.Imaging.BitmapCreateOptions]::None, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+    $frame = $dec.Frames[0]
+    if ($maxEdge -gt 0) {
+        $scale = [Math]::Min(1.0, $maxEdge / [Math]::Max($frame.PixelWidth, $frame.PixelHeight))
+        if ($scale -lt 0.999) {
+            $frame = New-Object System.Windows.Media.Imaging.TransformedBitmap($frame, (New-Object System.Windows.Media.ScaleTransform($scale, $scale)))
+        }
+    }
+    if ($frame.Format -ne [System.Windows.Media.PixelFormats]::Bgr24) {
+        $frame = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap($frame, [System.Windows.Media.PixelFormats]::Bgr24, $null, 0)
+    }
+    $enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder
+    if ($maxEdge -gt 0 -and $maxEdge -le 400) {
+        $enc.QualityLevel = 80
+    } else {
+        $enc.QualityLevel = 95
+    }
+    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($frame))
+    $outFs = [System.IO.File]::Open($dst, [System.IO.FileMode]::Create)
+    try { $enc.Save($outFs) } finally { $outFs.Dispose() }
+} finally {
+    $inFs.Dispose()
+}
 "#;
         let mut cmd = Command::new("powershell");
         cmd.args([
@@ -1235,7 +2119,25 @@ pub fn generate_thumb_jpeg_bytes(
         }
     }
 
-    // 2. Full decode fallback (magic-byte format detection + full RAW embedded JPEG search)
+    // 1b. For RAW files whose embedded JPEG lives past the 3 MB header slice, check full-file embedded JPEGs
+    //     before invoking a heavy full-sensor RAW decoder just to create a 320px thumbnail!
+    if media_type == "raw" {
+        if let Some((emb_bytes, ew, eh)) = extract_best_embedded_jpeg_from_raw(path) {
+            if let Ok(img) = image::load_from_memory_with_format(&emb_bytes, ImageFormat::Jpeg) {
+                let (final_w, final_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
+                    (eh as i32, ew as i32)
+                } else {
+                    (ew as i32, eh as i32)
+                };
+                let small = fast_resize_simd(&img, 320, false);
+                let oriented = apply_orientation(small, orientation);
+                let bytes = encode_jpeg_bytes(&oriented, 80)?;
+                return Ok((bytes, final_w, final_h, true));
+            }
+        }
+    }
+
+    // 2. Full decode fallback (magic-byte format detection + full RAW decode)
     //    -> AVX2 SIMD resize to 320px FIRST -> THEN rotate the tiny 320px image (~400x faster!)
     match decode_image_with_raw_fallback(path, media_type) {
         Ok((raw_img, used_fallback)) => {
@@ -1260,19 +2162,491 @@ pub fn generate_thumb_jpeg_bytes(
     }
 }
 
-/// Extract ALL structurally valid embedded JPEG previews from a file, sorted largest-first.
-pub fn extract_all_embedded_jpegs_from_raw(path: &Path) -> Vec<Vec<u8>> {
+fn has_cli_tool(bin: &str, version_arg: &str) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg(version_arg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn has_magick() -> bool {
+    static MAGICK_OK: OnceLock<bool> = OnceLock::new();
+    *MAGICK_OK.get_or_init(|| has_cli_tool("magick", "-version"))
+}
+
+fn has_dcraw() -> bool {
+    static DCRAW_OK: OnceLock<bool> = OnceLock::new();
+    *DCRAW_OK.get_or_init(|| has_cli_tool("dcraw", "-v"))
+}
+
+fn has_dcraw_emu() -> bool {
+    static DCRAW_EMU_OK: OnceLock<bool> = OnceLock::new();
+    *DCRAW_EMU_OK.get_or_init(|| has_cli_tool("dcraw_emu", "-version"))
+}
+
+/// Full native sensor-resolution RAW decoder (NO 2048px cap!):
+/// Tries Windows Imaging Component (WIC / Microsoft Raw Image Extension) at 100% native resolution,
+/// LibRaw `dcraw_emu` / `dcraw`, ImageMagick `magick`, macOS `sips`, and `ffmpeg` (full-res).
+/// Returns `Some((jpeg_bytes, width, height))`.
+pub fn decode_raw_full_resolution_jpeg(path: &Path, orientation: i32) -> Option<(Vec<u8>, u32, u32)> {
+    // Helper: if the decoder returned unrotated landscape bytes for a portrait RAW (orientation 5..8),
+    // rotate upright at 100% full resolution without downscaling.
+    let ensure_upright = |bytes: Vec<u8>| -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = is_valid_browser_jpeg(&bytes)?;
+        let (_, _, emb_orient, _, _) = parse_exif_from_slice(&bytes);
+        if matches!(orientation, 5 | 6 | 7 | 8) && emb_orient <= 1 && w > h {
+            if let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+                let oriented = apply_orientation(img, orientation);
+                let (ow, oh) = oriented.dimensions();
+                if let Ok(enc) = encode_jpeg_bytes(&oriented, 94) {
+                    return Some((enc, ow, oh));
+                }
+            }
+        } else if matches!(orientation, 2 | 3 | 4) && emb_orient <= 1 {
+            if let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+                let oriented = apply_orientation(img, orientation);
+                let (ow, oh) = oriented.dimensions();
+                if let Ok(enc) = encode_jpeg_bytes(&oriented, 94) {
+                    return Some((enc, ow, oh));
+                }
+            }
+        }
+        Some((bytes, w, h))
+    };
+
+    // 1. Windows Native WIC BitmapDecoder at 100% full sensor resolution (QualityLevel = 95, zero downscale)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let tmp_out = std::env::temp_dir().join(format!(
+            "picasso_raw_full_{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        let ps_script = r#"
+Add-Type -AssemblyName PresentationCore
+$src = $env:PICASSO_SRC_PATH
+$dst = $env:PICASSO_DST_PATH
+$inFs = [System.IO.File]::OpenRead($src)
+try {
+    $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($inFs, [System.Windows.Media.Imaging.BitmapCreateOptions]::None, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+    $frame = $dec.Frames[0]
+    if ($frame.Format -ne [System.Windows.Media.PixelFormats]::Bgr24) {
+        $frame = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap($frame, [System.Windows.Media.PixelFormats]::Bgr24, $null, 0)
+    }
+    $enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder
+    $enc.QualityLevel = 95
+    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($frame))
+    $outFs = [System.IO.File]::Open($dst, [System.IO.FileMode]::Create)
+    try { $enc.Save($outFs) } finally { $outFs.Dispose() }
+} finally {
+    $inFs.Dispose()
+}
+"#;
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
+        .env("PICASSO_SRC_PATH", path)
+        .env("PICASSO_DST_PATH", &tmp_out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000);
+
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        let bytes = if ok { fs::read(&tmp_out).ok() } else { None };
+        let _ = fs::remove_file(&tmp_out);
+        if let Some(b) = bytes {
+            if let Some(res) = ensure_upright(b) {
+                return Some(res);
+            }
+        }
+    }
+
+    // 2. macOS native CoreImage RAW via `sips` at 100% full resolution (no -Z cap!)
+    #[cfg(target_os = "macos")]
+    {
+        let tmp_out = std::env::temp_dir().join(format!(
+            "picasso_sips_full_{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        let ok = Command::new("sips")
+            .args(["-s", "format", "jpeg", "-s", "formatOptions", "94"])
+            .arg(path)
+            .arg("--out")
+            .arg(&tmp_out)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let bytes = if ok { fs::read(&tmp_out).ok() } else { None };
+        let _ = fs::remove_file(&tmp_out);
+        if let Some(b) = bytes {
+            if let Some(res) = ensure_upright(b) {
+                return Some(res);
+            }
+        }
+    }
+
+    // 3. LibRaw `dcraw_emu` or `dcraw` (true full-sensor demosaicing with camera white balance)
+    if has_dcraw_emu() {
+        let mut cmd = Command::new("dcraw_emu");
+        cmd.args(["-w", "-Z", "-"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() && !output.stdout.is_empty() {
+                if let Ok(img) = image::load_from_memory(&output.stdout) {
+                    let (w, h) = img.dimensions();
+                    if let Ok(enc) = encode_jpeg_bytes(&img, 94) {
+                        return Some((enc, w, h));
+                    }
+                }
+            }
+        }
+    } else if has_dcraw() {
+        let mut cmd = Command::new("dcraw");
+        cmd.args(["-c", "-w", "-q", "3"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() && !output.stdout.is_empty() {
+                if let Ok(img) = image::load_from_memory(&output.stdout) {
+                    let (w, h) = img.dimensions();
+                    if let Ok(enc) = encode_jpeg_bytes(&img, 94) {
+                        return Some((enc, w, h));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. ImageMagick `magick` at 100% full resolution
+    if has_magick() {
+        let mut cmd = Command::new("magick");
+        cmd.arg(path)
+            .args(["-auto-orient", "-quality", "94", "jpeg:-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                if let Some(res) = ensure_upright(output.stdout) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+
+    // 5. FFmpeg at full resolution (no downscale!)
+    if has_ffmpeg() {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "2",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                if let Some(res) = ensure_upright(output.stdout) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract ALL structurally valid, browser-decodable embedded JPEG previews from a file,
+/// ranked strictly by highest PIXEL RESOLUTION (`width * height` descending, then byte size descending).
+/// Combines container-aware TIFF/SubIFD + Fujifilm RAF pointers with full-file SOF0/1/2 scanning,
+/// and NEVER returns undecodable SOF3 lossless-JPEG RAW sensor streams!
+pub fn extract_all_embedded_jpegs_from_raw_with_dims(path: &Path) -> Vec<(Vec<u8>, u32, u32)> {
     let Ok(data) = fs::read(path) else {
         return Vec::new();
     };
-    let mut cands = find_valid_embedded_jpegs(&data, 0, 4 * 1024);
-    cands.sort_by(|a, b| b.len().cmp(&a.len()));
-    cands.into_iter().map(|s| s.to_vec()).collect()
+    let mut cands = extract_container_embedded_jpegs(&data);
+    cands.extend(find_valid_embedded_jpegs_with_dims(&data, 0, 4 * 1024));
+
+    // Sort strictly by pixel area descending (highest resolution first!), then byte length descending
+    cands.sort_by(|a, b| {
+        let area_a = (a.1 as u64) * (a.2 as u64);
+        let area_b = (b.1 as u64) * (b.2 as u64);
+        area_b.cmp(&area_a).then_with(|| b.0.len().cmp(&a.0.len()))
+    });
+
+    // Deduplicate identical slices found by both TIFF container walker and byte scanner
+    let mut deduped: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut seen_ptrs = std::collections::HashSet::new();
+    for (slice, w, h) in cands {
+        if seen_ptrs.insert((slice.as_ptr() as usize, slice.len())) {
+            deduped.push((slice.to_vec(), w, h));
+        }
+    }
+    deduped
 }
 
-/// Extract the largest structurally valid embedded JPEG preview from a camera RAW file (used for Full-Screen Preview & F7 Export).
+/// Extract ALL structurally valid, browser-decodable embedded JPEG previews sorted highest-resolution first.
+pub fn extract_all_embedded_jpegs_from_raw(path: &Path) -> Vec<Vec<u8>> {
+    extract_all_embedded_jpegs_from_raw_with_dims(path)
+        .into_iter()
+        .map(|(b, _, _)| b)
+        .collect()
+}
+
+/// Check whether a JPEG byte stream already contains an EXIF APP1 (`Exif\0\0`) segment before SOS.
+fn has_exif_app1(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    while pos + 1 < len {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        while pos < len && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= len {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 || marker == 0x00 || marker == 0xD8 {
+            return false;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > len {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > len {
+            return false;
+        }
+        if marker == 0xE1 && seg_len >= 8 && bytes.get(pos + 2..pos + 8) == Some(b"Exif\0\0") {
+            return true;
+        }
+        pos += seg_len;
+    }
+    false
+}
+
+/// Zero-decode, zero-recompress EXIF Orientation injection (36 bytes): inserts a spec-compliant
+/// APP1 `Exif\0\0` Orientation tag right after SOI (or after leading JFIF APP0) so Chromium/WebView2
+/// rotates portrait RAW embedded JPEGs upright natively on decode with 0% quality loss and <0.05ms cost!
+fn inject_exif_orientation_app1(bytes: Vec<u8>, orientation: i32) -> Vec<u8> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 || !(2..=8).contains(&orientation) {
+        return bytes;
+    }
+    let mut insert_pos = 2usize;
+    if bytes.len() >= 6 && bytes[2] == 0xFF && bytes[3] == 0xE0 {
+        let app0_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        if app0_len >= 2 && 4 + app0_len <= bytes.len() {
+            insert_pos = 4 + app0_len;
+        }
+    }
+    let o = orientation as u8;
+    let app1: [u8; 36] = [
+        0xFF, 0xE1, // APP1 marker
+        0x00, 0x22, // Segment length = 34 (2 length + 32 payload)
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // "Exif\0\0"
+        b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // Little-endian TIFF header, IFD0 @ +8
+        0x01, 0x00, // IFD0 entry count = 1
+        0x12, 0x01, // Tag 0x0112 (Orientation)
+        0x03, 0x00, // Type 3 (SHORT)
+        0x01, 0x00, 0x00, 0x00, // Count = 1
+        o, 0x00, 0x00, 0x00, // Orientation value (SHORT LE)
+        0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+    ];
+    let mut out = Vec::with_capacity(bytes.len() + app1.len());
+    out.extend_from_slice(&bytes[..insert_pos]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&bytes[insert_pos..]);
+    out
+}
+
+/// Extract the highest-resolution browser-decodable embedded JPEG from a camera RAW file plus any
+/// container-level orientation (e.g., Canon `.CR3` `CMT1`).
+/// Uses seek-based container pointers first (<10ms, zero 50-100 MB full-file read!) and only falls back
+/// to a full-file scan if container pointers yielded no `>= 1000px` embedded preview.
+fn extract_best_embedded_jpeg_with_container_orient(
+    path: &Path,
+) -> Option<(Vec<u8>, u32, u32, Option<i32>)> {
+    let (fast_best, container_orient) = extract_best_embedded_jpeg_fast_seek(path);
+    if let Some((bytes, w, h)) = fast_best {
+        if w.max(h) >= 1000 {
+            return Some((bytes, w, h, container_orient));
+        }
+        // Fast seek only found a small (<1000px) thumbnail (e.g., Olympus ORF whose large PreviewImage
+        // sits in a vendor MakerNote); check full-file scan and keep whichever has higher pixel area.
+        if let Some((fb_bytes, fw, fh)) =
+            extract_all_embedded_jpegs_from_raw_with_dims(path).into_iter().next()
+        {
+            if (fw as u64) * (fh as u64) > (w as u64) * (h as u64) {
+                return Some((fb_bytes, fw, fh, container_orient));
+            }
+        }
+        return Some((bytes, w, h, container_orient));
+    }
+
+    extract_all_embedded_jpegs_from_raw_with_dims(path)
+        .into_iter()
+        .next()
+        .map(|(b, w, h)| (b, w, h, container_orient))
+}
+
+/// Extract the highest-resolution browser-decodable embedded JPEG preview from a camera RAW file.
+pub fn extract_best_embedded_jpeg_from_raw(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    extract_best_embedded_jpeg_with_container_orient(path).map(|(b, w, h, _)| (b, w, h))
+}
+
+/// Extract the highest-resolution browser-decodable embedded JPEG bytes from a camera RAW file.
 pub fn extract_embedded_jpeg_from_raw(path: &Path) -> Option<Vec<u8>> {
-    extract_all_embedded_jpegs_from_raw(path).into_iter().next()
+    extract_best_embedded_jpeg_from_raw(path).map(|(b, _, _)| b)
+}
+
+/// Orient an extracted embedded JPEG upright at 100% FULL RESOLUTION (zero downscaling!).
+/// Zero-decode fast paths:
+/// 1. Already upright (`orientation <= 1`) -> raw camera JPEG bytes untouched.
+/// 2. Embedded JPEG already carries matching EXIF orientation -> WebView2 rotates natively.
+/// 3. Camera pre-rotated portrait preview (`h > w`) -> raw camera JPEG bytes untouched.
+/// 4. Embedded JPEG has no EXIF APP1 -> inject 36-byte EXIF Orientation APP1 (<0.05ms, zero quality loss!).
+/// 5. Conflicting EXIF APP1 -> decode, rotate, and re-encode at Q=94.
+fn orient_embedded_jpeg_full_res(bytes: Vec<u8>, w: u32, h: u32, orientation: i32) -> (Vec<u8>, u32, u32) {
+    if orientation <= 1 {
+        return (bytes, w, h);
+    }
+    let (out_w, out_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    // If the embedded JPEG already carries its own matching EXIF orientation tag, WebView2 rotates it natively!
+    let (_, _, emb_orient, _, _) = parse_exif_from_slice(&bytes);
+    if emb_orient == orientation {
+        return (bytes, out_w, out_h);
+    }
+    // If RAW is portrait (orientation 5..8) and the embedded JPEG is ALREADY pre-rotated upright (h > w), keep zero-copy!
+    if matches!(orientation, 5 | 6 | 7 | 8) && emb_orient <= 1 && h > w {
+        return (bytes, w, h);
+    }
+    // Zero-decode fast path: when embedded JPEG has no EXIF APP1 segment (common in CR2/CR3/NEF SubIFD),
+    // inject a 36-byte EXIF Orientation APP1 so WebView2 rotates it natively with zero recompression!
+    if !has_exif_app1(&bytes) {
+        let injected = inject_exif_orientation_app1(bytes, orientation);
+        return (injected, out_w, out_h);
+    }
+    // Rare case: embedded JPEG carries a conflicting EXIF APP1 orientation -> physically orient pixels
+    if let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+        let oriented = apply_orientation(img, orientation);
+        let (ow, oh) = oriented.dimensions();
+        if let Ok(enc) = encode_jpeg_bytes(&oriented, 94) {
+            return (enc, ow, oh);
+        }
+    }
+    (bytes, w, h)
+}
+
+/// Resolve the Full-Screen Lightbox Preview JPEG (`variant=preview`):
+/// - For RAW files (FastStone-style "Embedded Preview Image (Fastest)" method):
+///   1. Seeks directly to the highest pixel-resolution browser-decodable embedded JPEG (`JpgFromRaw` /
+///      CR3 Track 1 / RAF full JPEG / `PreviewImage`, strictly rejecting `SOF3` lossless RAW sensor tiles)
+///      in ~5-15ms without reading 50-100 MB of RAW Bayer data or spawning slow OS/CLI RAW demosaicers.
+///   2. Serves the camera's full-resolution embedded JPEG at 100% native resolution (zero downscaling,
+///      zero recompression via native EXIF Orientation APP1 when needed).
+///   3. Only falls back to OS/CLI RAW decoding (`decode_raw_full_resolution_jpeg`) when a RAW file contains
+///      NO valid browser-decodable embedded JPEG at all. (Users can press `A` in full-screen to load the
+///      full demosaiced RAW via `variant=actual_raw` on demand.)
+/// - For non-RAW files (large JPEGs, TIFFs, HEICs): decodes and orients at 100% full resolution (Q=94).
+pub fn resolve_high_res_preview_jpeg(
+    source_path: &Path,
+    media_type: &str,
+    orientation: i32,
+    _asset_w: i32,
+    _asset_h: i32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if media_type == "raw" {
+        if let Some((emb_bytes, ew, eh, container_orient)) =
+            extract_best_embedded_jpeg_with_container_orient(source_path)
+        {
+            let effective_orient = if orientation > 1 {
+                orientation
+            } else {
+                container_orient.unwrap_or(1)
+            };
+            return Some(orient_embedded_jpeg_full_res(
+                emb_bytes,
+                ew,
+                eh,
+                effective_orient,
+            ));
+        }
+
+        // Only if the RAW file has ZERO embedded browser-decodable JPEGs, decode actual RAW sensor data.
+        decode_raw_full_resolution_jpeg(source_path, orientation)
+    } else {
+        match open_image_by_magic_bytes(source_path) {
+            Ok(img) => {
+                let oriented = apply_orientation(img, orientation);
+                let (w, h) = oriented.dimensions();
+                encode_jpeg_bytes(&oriented, 94).ok().map(|b| (b, w, h))
+            }
+            Err(_) => {
+                // Fallback to full-res OS/CLI decoder (HEIC/HEIF/AVIF/16-bit TIFF)
+                if let Some(res) = decode_raw_full_resolution_jpeg(source_path, orientation) {
+                    return Some(res);
+                }
+                extract_best_embedded_jpeg_from_raw(source_path)
+                    .map(|(b, w, h)| orient_embedded_jpeg_full_res(b, w, h, orientation))
+            }
+        }
+    }
 }
 
 fn open_image_by_magic_bytes(path: &Path) -> Result<DynamicImage, String> {
@@ -1287,7 +2661,7 @@ fn open_image_by_magic_bytes(path: &Path) -> Result<DynamicImage, String> {
 
 pub fn decode_image_with_raw_fallback(path: &Path, media_type: &str) -> Result<(DynamicImage, bool), String> {
     if media_type == "raw" {
-        for jpeg_bytes in extract_all_embedded_jpegs_from_raw(path) {
+        if let Some((jpeg_bytes, _, _)) = resolve_high_res_preview_jpeg(path, media_type, 1, 0, 0) {
             if let Ok(img) = image::load_from_memory_with_format(&jpeg_bytes, ImageFormat::Jpeg) {
                 return Ok((img, true));
             }
@@ -1499,7 +2873,7 @@ pub fn apply_non_destructive_edits(mut img: DynamicImage, edit: &AssetEdit) -> D
     img
 }
 
-/// Generate a cached preview derivative on disk (used for Full-Screen Lightbox `variant=preview`).
+/// Generate a cached derivative on disk (`thumb` = 320px, `preview` = 100% full highest resolution in `preview_hq`).
 pub fn ensure_derivative(
     source_path: &Path,
     media_type: &str,
@@ -1508,11 +2882,25 @@ pub fn ensure_derivative(
     asset_id: &str,
     variant: &str,
 ) -> Result<(PathBuf, u32, u32, bool), String> {
-    let max_edge = match variant {
-        "thumb" => 320u32,
-        "preview" => 2048u32,
-        _ => 2048u32,
-    };
+    if variant == "preview" {
+        let out_dir = cache_dir.join("preview_hq");
+        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let out_path = out_dir.join(format!("{}.jpg", asset_id));
+        if let Ok(existing) = fs::read(&out_path) {
+            if let Some((w, h)) = is_valid_browser_jpeg(&existing) {
+                return Ok((out_path, w, h, media_type == "raw"));
+            }
+        }
+        if let Some((bytes, w, h)) =
+            resolve_high_res_preview_jpeg(source_path, media_type, orientation, 0, 0)
+        {
+            fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+            return Ok((out_path, w, h, media_type == "raw"));
+        }
+        return Err("Failed to generate high-resolution preview".to_string());
+    }
+
+    let max_edge = 320u32;
     let out_dir = cache_dir.join(variant);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let out_path = out_dir.join(format!("{}.jpg", asset_id));
@@ -1520,21 +2908,12 @@ pub fn ensure_derivative(
         return Ok((out_path, max_edge, max_edge, media_type == "raw"));
     }
 
-    // FAST PATH for Full-Screen RAW previews: if upright and an embedded JPEG exists, write directly with ZERO decode/re-encode (~15ms vs ~600ms!)
-    if variant == "preview" && media_type == "raw" && orientation <= 1 {
-        if let Some(jpeg_bytes) = extract_embedded_jpeg_from_raw(source_path) {
-            let _ = fs::write(&out_path, &jpeg_bytes);
-            return Ok((out_path, max_edge, max_edge, true));
-        }
-    }
-
     match decode_image_with_raw_fallback(source_path, media_type) {
         Ok((raw_img, used_fallback)) => {
-            // Fast AVX2 Bilinear SIMD resize FIRST (4x faster than Lanczos3 for interactive previews!), then orient
             let resized = fast_resize_simd(&raw_img, max_edge, false);
             let oriented = apply_orientation(resized, orientation);
             let (rw, rh) = oriented.dimensions();
-            let bytes = encode_jpeg_bytes(&oriented, if variant == "thumb" { 80 } else { 86 })?;
+            let bytes = encode_jpeg_bytes(&oriented, 80)?;
             fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
             Ok((out_path, rw, rh, used_fallback))
         }
@@ -1602,6 +2981,191 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(found[0].ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn jpeg_walker_rejects_sof3_lossless_raw_sensor_tiles() {
+        // Simulate a Canon CR2 / DNG: large 14-bit SOF3 (0xC3) lossless Bayer sensor stream
+        // alongside a real 8-bit SOF0 (0xC0) embedded preview JPEG.
+        let mut sof3_tile = vec![0xFF, 0xD8];
+        sof3_tile.extend_from_slice(&[0xFF, 0xC3, 0x00, 0x0B, 0x0E, 0x10, 0x00, 0x18, 0x00, 0x02, 0x01, 0x11, 0x00]);
+        sof3_tile.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        sof3_tile.resize(sof3_tile.len() + 4096, 0x42);
+        sof3_tile.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(find_browser_jpeg_end(&sof3_tile, 0).is_none());
+        assert!(is_valid_browser_jpeg(&sof3_tile).is_none());
+
+        let preview = make_minimal_jpeg(256, false, false);
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&sof3_tile);
+        combined.extend_from_slice(&preview);
+        let found = find_valid_embedded_jpegs_with_dims(&combined, 0, 32);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, 256);
+        assert_eq!(found[0].2, 256);
+    }
+
+    fn make_sized_jpeg(w: u16, h: u16, payload_len: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        let hb = h.to_be_bytes();
+        let wb = w.to_be_bytes();
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, hb[0], hb[1], wb[0], wb[1], 0x01, 0x01, 0x11, 0x00,
+        ]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        out.resize(out.len() + payload_len, 0x55);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn fast_seek_extracts_raf_and_tiff_and_cr3_highest_res_embedded_jpeg() {
+        let tmp = std::env::temp_dir();
+
+        // 1. Fujifilm RAF seek extraction
+        let raf_path = tmp.join(format!("picasso_test_{}.raf", uuid::Uuid::new_v4()));
+        let full_jpg = make_sized_jpeg(6000, 4000, 5000);
+        let mut raf = vec![0u8; 128];
+        raf[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[84..88].copy_from_slice(&(128u32).to_be_bytes());
+        raf[88..92].copy_from_slice(&(full_jpg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&full_jpg);
+        raf.resize(raf.len() + 4096, 0xAA); // Simulated raw sensor tail
+        fs::write(&raf_path, &raf).unwrap();
+        let got_raf = extract_best_embedded_jpeg_from_raw(&raf_path);
+        let _ = fs::remove_file(&raf_path);
+        let (b, w, h) = got_raf.expect("RAF embedded JPEG");
+        assert_eq!((w, h), (6000, 4000));
+        assert_eq!(b.len(), full_jpg.len());
+
+        // 2. TIFF with small IFD0 thumb + SOF3 strip + large SubIFD full-res JPEG (picks 6000x4000!)
+        let tiff_path = tmp.join(format!("picasso_test_{}.nef", uuid::Uuid::new_v4()));
+        let small_jpg = make_sized_jpeg(640, 480, 10_000); // Larger byte size, smaller pixels!
+        let mut sof3 = vec![0xFF, 0xD8];
+        sof3.extend_from_slice(&[0xFF, 0xC3, 0x00, 0x0B, 0x0E, 0x10, 0x00, 0x18, 0x00, 0x02, 0x01, 0x11, 0x00]);
+        sof3.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        sof3.resize(sof3.len() + 12_000, 0x33);
+        sof3.extend_from_slice(&[0xFF, 0xD9]);
+
+        // Layout: Header (8) | IFD0 (2 + 5*12 + 4 = 66) @ 8 | SubIFD (2 + 2*12 + 4 = 30) @ 74 | blobs @ 128
+        let ifd0_off = 8u32;
+        let sub_off = 74u32;
+        let small_off = 128u32;
+        let sof3_off = small_off + small_jpg.len() as u32;
+        let full_off = sof3_off + sof3.len() as u32;
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(&[b'I', b'I', 0x2A, 0x00]);
+        tiff.extend_from_slice(&ifd0_off.to_le_bytes());
+        // IFD0: 5 entries (0x0111, 0x0117 -> SOF3; 0x014A -> SubIFD; 0x0201, 0x0202 -> small_jpg)
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        let push_entry = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_entry(&mut tiff, 0x0111, 4, 1, sof3_off);
+        push_entry(&mut tiff, 0x0117, 4, 1, sof3.len() as u32);
+        push_entry(&mut tiff, 0x014A, 4, 1, sub_off);
+        push_entry(&mut tiff, 0x0201, 4, 1, small_off);
+        push_entry(&mut tiff, 0x0202, 4, 1, small_jpg.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert_eq!(tiff.len(), sub_off as usize);
+        // SubIFD: 2 entries (0x0201, 0x0202 -> full_jpg)
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        push_entry(&mut tiff, 0x0201, 4, 1, full_off);
+        push_entry(&mut tiff, 0x0202, 4, 1, full_jpg.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.resize(small_off as usize, 0);
+        tiff.extend_from_slice(&small_jpg);
+        tiff.extend_from_slice(&sof3);
+        tiff.extend_from_slice(&full_jpg);
+        fs::write(&tiff_path, &tiff).unwrap();
+        let got_tiff = extract_best_embedded_jpeg_from_raw(&tiff_path);
+        let _ = fs::remove_file(&tiff_path);
+        let (tb, tw, th) = got_tiff.expect("TIFF SubIFD embedded JPEG");
+        assert_eq!((tw, th), (6000, 4000));
+        assert_eq!(tb.len(), full_jpg.len());
+
+        // 3. Canon CR3 ISO-BMFF (moov/trak Track 1 full-res JPEG + uuid/PRVW medium preview + CMT1 orientation)
+        let cr3_path = tmp.join(format!("picasso_test_{}.cr3", uuid::Uuid::new_v4()));
+        let mk_box = |btype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + payload.len());
+            v.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            v.extend_from_slice(btype);
+            v.extend_from_slice(payload);
+            v
+        };
+        let ftyp = mk_box(b"ftyp", b"crx \x00\x00\x00\x01crx isom");
+        // Build CMT1 (TIFF IFD0 with Orientation = 6)
+        let mut cmt1_tiff = Vec::new();
+        cmt1_tiff.extend_from_slice(&[b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]);
+        cmt1_tiff.extend_from_slice(&1u16.to_le_bytes());
+        push_entry(&mut cmt1_tiff, 0x0112, 3, 1, 6);
+        cmt1_tiff.extend_from_slice(&0u32.to_le_bytes());
+        let cmt1_box = mk_box(b"CMT1", &cmt1_tiff);
+        let mut meta_uuid_payload = vec![
+            0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B,
+            0x6A, 0x48,
+        ];
+        meta_uuid_payload.extend_from_slice(&cmt1_box);
+        let meta_uuid_box = mk_box(b"uuid", &meta_uuid_payload);
+
+        let med_jpg = make_sized_jpeg(1620, 1080, 4500);
+        let mut prvw_uuid_payload = vec![
+            0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88, 0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E,
+            0x4D, 0x16, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut prvw_inner = vec![0u8; 16];
+        prvw_inner.extend_from_slice(&med_jpg);
+        prvw_uuid_payload.extend_from_slice(&mk_box(b"PRVW", &prvw_inner));
+        let prvw_uuid_box = mk_box(b"uuid", &prvw_uuid_payload);
+
+        // Compute mdat JPEG offset after ftyp + moov + prvw_uuid + mdat header (8 bytes)
+        let build_moov = |mdat_jpeg_off: u64| -> Vec<u8> {
+            let mut stsz_p = vec![0u8; 16];
+            stsz_p[8..12].copy_from_slice(&1u32.to_be_bytes());
+            stsz_p[12..16].copy_from_slice(&(full_jpg.len() as u32).to_be_bytes());
+            let mut co64_p = vec![0u8; 16];
+            co64_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+            co64_p[8..16].copy_from_slice(&mdat_jpeg_off.to_be_bytes());
+            let mut stbl_p = mk_box(b"stsz", &stsz_p);
+            stbl_p.extend_from_slice(&mk_box(b"co64", &co64_p));
+            let minf = mk_box(b"minf", &mk_box(b"stbl", &stbl_p));
+            let mdia = mk_box(b"mdia", &minf);
+            let trak = mk_box(b"trak", &mdia);
+            let mut moov_p = meta_uuid_box.clone();
+            moov_p.extend_from_slice(&trak);
+            mk_box(b"moov", &moov_p)
+        };
+        let moov_len = build_moov(0).len() as u64;
+        let mdat_jpeg_off = ftyp.len() as u64 + moov_len + prvw_uuid_box.len() as u64 + 8;
+        let moov = build_moov(mdat_jpeg_off);
+        let mdat = mk_box(b"mdat", &full_jpg);
+        let mut cr3 = Vec::new();
+        cr3.extend_from_slice(&ftyp);
+        cr3.extend_from_slice(&moov);
+        cr3.extend_from_slice(&prvw_uuid_box);
+        cr3.extend_from_slice(&mdat);
+        fs::write(&cr3_path, &cr3).unwrap();
+        let got_cr3 = extract_best_embedded_jpeg_with_container_orient(&cr3_path);
+        let _ = fs::remove_file(&cr3_path);
+        let (cb, cw, ch, corient) = got_cr3.expect("CR3 Track 1 embedded JPEG");
+        assert_eq!((cw, ch), (6000, 4000));
+        assert_eq!(cb.len(), full_jpg.len());
+        assert_eq!(corient, Some(6));
+    }
+
+    #[test]
+    fn exif_orientation_app1_injection_preserves_valid_jpeg() {
+        let raw_jpg = make_sized_jpeg(6000, 4000, 256);
+        assert!(!has_exif_app1(&raw_jpg));
+        let oriented = inject_exif_orientation_app1(raw_jpg, 6);
+        assert!(has_exif_app1(&oriented));
+        assert_eq!(is_valid_browser_jpeg(&oriented), Some((6000, 4000)));
+        let (_, _, parsed_orient, _, _) = parse_exif_from_slice(&oriented);
+        assert_eq!(parsed_orient, 6);
     }
 
     #[test]

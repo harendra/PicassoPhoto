@@ -20,16 +20,23 @@ export function isWindowsWebView(): boolean {
 }
 
 /** Resolve zero-copy local media URL (http://media.localhost on Windows WebView2, media://localhost on macOS/Linux). */
-export function getAssetMediaUrlById(assetId: string, variant: "thumb" | "preview" | "original" = "thumb"): string {
+export function getAssetMediaUrlById(
+  assetId: string,
+  variant: "thumb" | "preview" | "actual_raw" | "original" = "thumb"
+): string {
   const encoded = encodeURIComponent(assetId);
+  const query = variant === "preview" ? "variant=preview&hq=3" : `variant=${variant}`;
   if (isWindowsWebView()) {
-    return `http://media.localhost/asset/${encoded}?variant=${variant}`;
+    return `http://media.localhost/asset/${encoded}?${query}`;
   }
-  return `media://localhost/asset/${encoded}?variant=${variant}`;
+  return `media://localhost/asset/${encoded}?${query}`;
 }
 
 /** Resolve the zero-copy media URL in native Tauri mode, or SVG preview in browser mode. */
-export function getAssetMediaUrl(asset: Asset, variant: "thumb" | "preview" | "original" = "thumb"): string {
+export function getAssetMediaUrl(
+  asset: Asset,
+  variant: "thumb" | "preview" | "actual_raw" | "original" = "thumb"
+): string {
   if (isTauriRuntime()) {
     return getAssetMediaUrlById(asset.id, variant);
   }

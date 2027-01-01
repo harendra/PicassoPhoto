@@ -803,16 +803,18 @@ impl Database {
                 }
             }
 
-            // Reclaim any cached full-screen previews in derivatives_cache/preview/
-            let preview_dir = self.cache_dir.join("preview");
-            if let Ok(entries) = fs::read_dir(&preview_dir) {
-                let id_set: HashSet<&str> =
-                    removed_asset_ids.iter().map(|s| s.as_str()).collect();
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if id_set.contains(stem) {
-                            let _ = fs::remove_file(path);
+            // Reclaim any cached full-screen previews in derivatives_cache/{preview_hq,actual_raw,preview}/
+            let id_set: HashSet<&str> =
+                removed_asset_ids.iter().map(|s| s.as_str()).collect();
+            for sub in ["preview_hq", "actual_raw", "preview"] {
+                let preview_dir = self.cache_dir.join(sub);
+                if let Ok(entries) = fs::read_dir(&preview_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            if id_set.contains(stem) {
+                                let _ = fs::remove_file(path);
+                            }
                         }
                     }
                 }
@@ -1840,19 +1842,23 @@ impl Database {
         if current <= max_bytes {
             return Ok(current);
         }
-        let preview_dir = self.cache_dir.join("preview");
-        let mut files: Vec<(PathBuf, std::time::SystemTime, i64)> = WalkDir::new(&preview_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                if !meta.is_file() {
-                    return None;
-                }
-                let t = meta.accessed().or_else(|_| meta.modified()).ok()?;
-                Some((e.into_path(), t, meta.len() as i64))
-            })
-            .collect();
+        let mut files: Vec<(PathBuf, std::time::SystemTime, i64)> = Vec::new();
+        for sub in ["preview", "preview_hq", "actual_raw"] {
+            let preview_dir = self.cache_dir.join(sub);
+            files.extend(
+                WalkDir::new(&preview_dir)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let meta = e.metadata().ok()?;
+                        if !meta.is_file() {
+                            return None;
+                        }
+                        let t = meta.accessed().or_else(|_| meta.modified()).ok()?;
+                        Some((e.into_path(), t, meta.len() as i64))
+                    }),
+            );
+        }
         files.sort_by_key(|f| f.1);
         for (path, _, sz) in files {
             if current <= max_bytes {

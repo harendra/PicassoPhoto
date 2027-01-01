@@ -51,11 +51,15 @@ const DEFAULT_EDIT: AssetEdit = {
 const DECODED_PREVIEW_CACHE_MAX = 14;
 const decodedPreviewCache = new Map<string, HTMLImageElement>();
 
-function cacheDecodedPreview(assetId: string, img: HTMLImageElement) {
-  if (decodedPreviewCache.has(assetId)) {
-    decodedPreviewCache.delete(assetId);
+function previewCacheKey(assetId: string, variant: "preview" | "actual_raw" = "preview"): string {
+  return `${assetId}:${variant}`;
+}
+
+function cacheDecodedPreview(cacheKey: string, img: HTMLImageElement) {
+  if (decodedPreviewCache.has(cacheKey)) {
+    decodedPreviewCache.delete(cacheKey);
   }
-  decodedPreviewCache.set(assetId, img);
+  decodedPreviewCache.set(cacheKey, img);
   if (decodedPreviewCache.size > DECODED_PREVIEW_CACHE_MAX) {
     const oldestKey = decodedPreviewCache.keys().next().value;
     if (oldestKey !== undefined) {
@@ -151,14 +155,23 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
 }) => {
   const [index, setIndex] = useState(initialIndex);
   const current = assets[index];
+  // Default to instant embedded full-res JPEG (`preview`); press `A` on a RAW photo to toggle on-demand actual RAW decode.
+  const [actualRawMode, setActualRawMode] = useState(false);
+  const activeVariant: "preview" | "actual_raw" =
+    current?.mediaType === "raw" && actualRawMode ? "actual_raw" : "preview";
   // Double-buffered display state: keeps the previously decoded image fully painted on screen
   // until the next image finishes offscreen decode(), guaranteeing ZERO blackout frames or flicker!
-  const [displayed, setDisplayed] = useState<{ assetId: string; src: string; isHighRes: boolean } | null>(() => {
+  const [displayed, setDisplayed] = useState<{
+    assetId: string;
+    src: string;
+    isHighRes: boolean;
+    variant: "thumb" | "preview" | "actual_raw";
+  } | null>(() => {
     if (!current || current.mediaType === "video") return null;
-    if (decodedPreviewCache.has(current.id)) {
-      return { assetId: current.id, src: getAssetMediaUrl(current, "preview"), isHighRes: true };
+    if (decodedPreviewCache.has(previewCacheKey(current.id, "preview"))) {
+      return { assetId: current.id, src: getAssetMediaUrl(current, "preview"), isHighRes: true, variant: "preview" };
     }
-    return { assetId: current.id, src: getAssetMediaUrl(current, "thumb"), isHighRes: false };
+    return { assetId: current.id, src: getAssetMediaUrl(current, "thumb"), isHighRes: false, variant: "thumb" };
   });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -183,6 +196,9 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const edit: AssetEdit = useMemo(() => ({ ...DEFAULT_EDIT, ...(current?.edit || {}) }), [current]);
   const isCurrentHighResReady = Boolean(
     current && displayed?.assetId === current.id && displayed.isHighRes
+  );
+  const isCurrentVariantReady = Boolean(
+    current && displayed?.assetId === current.id && displayed.isHighRes && displayed.variant === activeVariant
   );
 
   const cancelPreload = useCallback(() => {
@@ -267,71 +283,80 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     }
     if (!current || current.mediaType === "video") return;
 
-    const previewUrl = getAssetMediaUrl(current, "preview");
+    const targetUrl = getAssetMediaUrl(current, activeVariant);
+    const cacheKey = previewCacheKey(current.id, activeVariant);
     // Instant 0ms swap if already decoded in our hot LRU cache!
-    if (decodedPreviewCache.has(current.id)) {
-      setDisplayed({ assetId: current.id, src: previewUrl, isHighRes: true });
+    if (decodedPreviewCache.has(cacheKey)) {
+      setDisplayed({ assetId: current.id, src: targetUrl, isHighRes: true, variant: activeVariant });
       return;
     }
 
     let stale = false;
-    const req = loadAndDecodeImage(previewUrl);
+    const req = loadAndDecodeImage(targetUrl);
     cancelActiveDecodeRef.current = req.cancel;
 
-    // Only show a decoded thumbnail fallback if high-res takes >90ms (e.g., cold 50MB RAW) —
-    // for fast JPEGs (<40ms) we keep the previous image painted until high-res swaps in atomically!
+    // Only show a decoded thumbnail fallback if default preview takes >90ms (skip when upgrading preview -> actual_raw
+    // so the crisp embedded JPEG stays painted on screen while actual RAW demosaics offscreen!).
     let cancelThumb: (() => void) | null = null;
-    const thumbTimer = window.setTimeout(() => {
-      if (stale || closingRef.current) return;
-      const thumbUrl = getAssetMediaUrl(current, "thumb");
-      const thumbReq = loadAndDecodeImage(thumbUrl);
-      cancelThumb = thumbReq.cancel;
-      thumbReq.promise
-        .then(() => {
-          if (!stale && !closingRef.current) {
-            setDisplayed((prev) =>
-              prev && prev.assetId === current.id && prev.isHighRes
-                ? prev
-                : { assetId: current.id, src: thumbUrl, isHighRes: false }
-            );
-          }
-        })
-        .catch(() => {});
-    }, 90);
+    const thumbTimer =
+      activeVariant === "preview"
+        ? window.setTimeout(() => {
+            if (stale || closingRef.current) return;
+            const thumbUrl = getAssetMediaUrl(current, "thumb");
+            const thumbReq = loadAndDecodeImage(thumbUrl);
+            cancelThumb = thumbReq.cancel;
+            thumbReq.promise
+              .then(() => {
+                if (!stale && !closingRef.current) {
+                  setDisplayed((prev) =>
+                    prev && prev.assetId === current.id && prev.isHighRes
+                      ? prev
+                      : { assetId: current.id, src: thumbUrl, isHighRes: false, variant: "thumb" }
+                  );
+                }
+              })
+              .catch(() => {});
+          }, 90)
+        : null;
 
     req.promise
       .then((img) => {
-        window.clearTimeout(thumbTimer);
+        if (thumbTimer !== null) window.clearTimeout(thumbTimer);
         if (cancelThumb) cancelThumb();
-        cacheDecodedPreview(current.id, img);
+        cacheDecodedPreview(cacheKey, img);
         if (!stale && !closingRef.current) {
-          setDisplayed({ assetId: current.id, src: previewUrl, isHighRes: true });
+          setDisplayed({ assetId: current.id, src: targetUrl, isHighRes: true, variant: activeVariant });
         }
       })
       .catch(() => {
-        // On preview failure, fall back to thumbnail if not already shown
         if (!stale && !closingRef.current) {
-          const thumbUrl = getAssetMediaUrl(current, "thumb");
-          setDisplayed({ assetId: current.id, src: thumbUrl, isHighRes: false });
+          if (activeVariant === "actual_raw") {
+            // If actual RAW decode failed, revert cleanly to embedded preview
+            setActualRawMode(false);
+          } else {
+            const thumbUrl = getAssetMediaUrl(current, "thumb");
+            setDisplayed({ assetId: current.id, src: thumbUrl, isHighRes: false, variant: "thumb" });
+          }
         }
       });
 
     return () => {
       stale = true;
-      window.clearTimeout(thumbTimer);
+      if (thumbTimer !== null) window.clearTimeout(thumbTimer);
       req.cancel();
       if (cancelThumb) cancelThumb();
     };
-  }, [current]);
+  }, [current, activeVariant]);
 
   // Gentle, cancelable sequential look-ahead preloader: ONLY starts AFTER current high-res photo finishes,
-  // pre-decoding index+1 then index-1 into decodedPreviewCache so arrow-key stepping is 0ms & zero-blackout!
+  // pre-decoding index+1 then index-1 embedded previews into decodedPreviewCache so arrow-key stepping is 0ms & zero-blackout!
   useEffect(() => {
     cancelPreload();
     if (!current || !isCurrentHighResReady || closingRef.current) return;
 
     const queue = [assets[index + 1], assets[index - 1]].filter(
-      (a): a is Asset => Boolean(a && a.mediaType !== "video" && !decodedPreviewCache.has(a.id))
+      (a): a is Asset =>
+        Boolean(a && a.mediaType !== "video" && !decodedPreviewCache.has(previewCacheKey(a.id, "preview")))
     );
     if (queue.length === 0) return;
 
@@ -343,7 +368,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       cancelPreloadRef.current = req.cancel;
       req.promise
         .then((img) => {
-          cacheDecodedPreview(target.id, img);
+          cacheDecodedPreview(previewCacheKey(target.id, "preview"), img);
           if (!cancelled) loadNext(pos + 1);
         })
         .catch(() => {
@@ -364,6 +389,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     if (!slideshowPlaying) return;
     const timer = window.setInterval(() => {
       setIndex((prev) => (prev + 1) % assets.length);
+      setActualRawMode(false);
       setZoom(1);
       setPan({ x: 0, y: 0 });
     }, 3500);
@@ -374,6 +400,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     (delta: number) => {
       cancelPreload();
       setIndex((prev) => Math.max(0, Math.min(assets.length - 1, prev + delta)));
+      setActualRawMode(false);
       setZoom(1);
       setPan({ x: 0, y: 0 });
     },
@@ -397,6 +424,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         } else {
           setSlideshowPlaying((p) => !p);
         }
+      } else if (
+        e.key.toLowerCase() === "a" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        current.mediaType === "raw"
+      ) {
+        e.preventDefault();
+        setActualRawMode((m) => !m);
       } else if (e.key.toLowerCase() === "h") {
         onUpdateAsset(current.id, { isFavorite: !current.isFavorite });
       } else if (e.key.toLowerCase() === "p") {
@@ -461,7 +497,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
     if (e.ctrlKey || scrollWheelMode === "zoom") {
-      setZoom((z) => Math.max(1, Math.min(4, +(z - Math.sign(e.deltaY) * 0.25).toFixed(2))));
+      setZoom((z) => Math.max(1, Math.min(8, +(z - Math.sign(e.deltaY) * 0.25).toFixed(2))));
       return;
     }
     if (zoom > 1) {
@@ -566,6 +602,15 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
                 className="w-screen h-screen object-contain"
               />
             )}
+            {current.mediaType === "raw" && (!isCurrentVariantReady || actualRawMode) && (
+              <div className="pointer-events-none fixed bottom-4 right-4 z-20 px-2.5 py-1 rounded-full bg-black/70 border border-white/15 text-[11px] text-zinc-200 backdrop-blur-sm">
+                {actualRawMode
+                  ? isCurrentVariantReady
+                    ? "Actual RAW (A)"
+                    : "Decoding actual RAW..."
+                  : "Loading preview..."}
+              </div>
+            )}
           </div>
         )}
 
@@ -611,7 +656,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
           </span>
           {current.mediaType === "raw" && (
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-              RAW
+              {actualRawMode ? "RAW · Actual" : "RAW"}
             </span>
           )}
           <span className="text-[11px] text-zinc-400 hidden sm:inline">
@@ -620,6 +665,23 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {current.mediaType === "raw" && (
+            <button
+              onClick={() => setActualRawMode((m) => !m)}
+              title={
+                actualRawMode
+                  ? "Showing decoded actual RAW — press A to switch back to instant embedded JPEG"
+                  : "Showing instant embedded JPEG — press A to decode actual RAW sensor data"
+              }
+              className={`px-2.5 py-1 rounded-lg text-xs transition ${
+                actualRawMode
+                  ? "bg-amber-500/25 text-amber-200 border border-amber-400/40"
+                  : "hover:bg-white/10 text-zinc-200"
+              }`}
+            >
+              Actual RAW (A)
+            </button>
+          )}
           <button
             onClick={() => setSlideshowPlaying((p) => !p)}
             title="Slideshow (Space)"
@@ -785,8 +847,17 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
             <button onClick={() => setZoom((z) => Math.max(1, +(z - 0.5).toFixed(1)))} className="p-1 hover:text-white">
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="w-10 text-center">{Math.round(zoom * 100)}%</span>
-            <button onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(1)))} className="p-1 hover:text-white">
+            <button
+              onClick={() => {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+              title="Reset zoom to 100%"
+              className="w-11 text-center hover:text-white"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button onClick={() => setZoom((z) => Math.min(8, +(z + 0.5).toFixed(1)))} className="p-1 hover:text-white">
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -803,6 +874,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
                   key={a.id}
                   onClick={() => {
                     setIndex(idx);
+                    setActualRawMode(false);
                     setZoom(1);
                     setPan({ x: 0, y: 0 });
                   }}

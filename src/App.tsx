@@ -542,8 +542,8 @@ export default function App() {
     return Array.from(yrs).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
   }, [assets]);
 
-  // Filtered active assets
-  const visibleAssets = useMemo(() => {
+  // Filtered & sorted active assets (expanded — includes all burst frames in natural order)
+  const filteredSortedAssets = useMemo(() => {
     let list = assets.filter((a) => !a.isTrashed);
     if (viewMode === "folders") {
       // Folder View: ONLY show photos directly inside the active folder/subfolder (never from child subfolders!)
@@ -586,17 +586,6 @@ export default function App() {
       );
     }
 
-    // F13: Collapse burst sequences into representative cover frame when enabled
-    if (groupBursts) {
-      const seenBursts = new Set<string>();
-      list = list.filter((a) => {
-        if (!a.burstGroupId) return true;
-        if (seenBursts.has(a.burstGroupId)) return false;
-        seenBursts.add(a.burstGroupId);
-        return true;
-      });
-    }
-
     // Folder View: strictly chronological ASCENDING order (oldest -> newest)
     if (viewMode === "folders") {
       return [...list].sort((a, b) => {
@@ -611,7 +600,7 @@ export default function App() {
       const dayA = a.effectiveDate.slice(0, 10);
       const dayB = b.effectiveDate.slice(0, 10);
       if (dayA !== dayB) return dayA < dayB ? 1 : -1;
-      if (a.effectiveDate === b.effectiveDate) return 0;
+      if (a.effectiveDate === b.effectiveDate) return a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0;
       return a.effectiveDate < b.effectiveDate ? -1 : 1;
     });
   }, [
@@ -625,8 +614,21 @@ export default function App() {
     showQualityBadges,
     qualityFilter,
     searchQuery,
-    groupBursts,
   ]);
+  const filteredSortedAssetsRef = useRef<Asset[]>(filteredSortedAssets);
+  filteredSortedAssetsRef.current = filteredSortedAssets;
+
+  // Grid-visible assets (collapses burst sequences into a single cover tile when Bursts grouping is enabled)
+  const visibleAssets = useMemo(() => {
+    if (!groupBursts) return filteredSortedAssets;
+    const seenBursts = new Set<string>();
+    return filteredSortedAssets.filter((a) => {
+      if (!a.burstGroupId) return true;
+      if (seenBursts.has(a.burstGroupId)) return false;
+      seenBursts.add(a.burstGroupId);
+      return true;
+    });
+  }, [filteredSortedAssets, groupBursts]);
   const visibleAssetsRef = useRef<Asset[]>(visibleAssets);
   visibleAssetsRef.current = visibleAssets;
 
@@ -841,18 +843,16 @@ export default function App() {
   };
 
   const handleOpenAsset = useCallback((asset: Asset, slideshow = false) => {
-    const allAssets = assetsRef.current;
-    const currentVisible = visibleAssetsRef.current;
-    // Double-clicking a grouped burst thumbnail opens ALL frames in that burst sequence
-    if (groupBurstsRef.current && asset.burstGroupId && !slideshow) {
-      const burstFrames = allAssets
-        .filter((a) => !a.isTrashed && a.burstGroupId === asset.burstGroupId)
-        .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
-      setLightboxState({ assets: burstFrames, index: 0 });
-      return;
+    // Full-screen viewing uses the full filtered/sorted list (with all burst frames inline)
+    // so cycling through a burst seamlessly continues to previous/next photos across the view.
+    // Slideshow keeps cover frames when burst grouping is enabled.
+    const targetList = slideshow ? visibleAssetsRef.current : filteredSortedAssetsRef.current;
+    const idx = targetList.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) {
+      setLightboxState({ assets: targetList, index: idx, slideshow });
+    } else {
+      setLightboxState({ assets: [asset], index: 0, slideshow });
     }
-    const idx = Math.max(0, currentVisible.findIndex((a) => a.id === asset.id));
-    setLightboxState({ assets: currentVisible, index: idx, slideshow });
   }, []);
 
   const handleTileClick = useCallback((asset: Asset, e: React.MouseEvent) => {
