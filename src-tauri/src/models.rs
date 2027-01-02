@@ -108,6 +108,7 @@ pub struct Asset {
     pub subject_category: Option<String>, // birds | animals | people | landscape
     pub subject_confidence: Option<f64>,
     pub subject_source: Option<String>, // ml | user
+    pub face_scanned: bool,
     pub exif: Option<AssetExif>,
     pub edit: Option<AssetEdit>,
     pub ai_subject: Option<String>,
@@ -418,9 +419,32 @@ pub struct Album {
 pub struct PersonCluster {
     pub id: String,
     pub name: String,
+    pub is_named: bool,
     pub asset_count: i64,
+    pub asset_ids: Vec<String>,
     pub cover_asset_id: Option<String>,
+    pub avatar_data_url: Option<String>,
+    pub best_sharpness: f64,
     pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceBbox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedFaceInput {
+    pub bbox: FaceBbox,
+    pub descriptor: Vec<f64>,
+    pub sharpness: f64,
+    pub confidence: f64,
+    pub face_crop_data_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -3564,4 +3564,162 @@ pub fn subjects_save_batch(
     items: Vec<SubjectClassificationItem>,
 ) -> Result<usize, String> {
     state.db.save_subject_classifications(&items)
+}
+
+/* ================= ML FACE DETECTION & PEOPLE CLUSTERING ================= */
+
+/// Return a sharp ~960px JPEG image for ML face detection, Laplacian focus scoring, and portrait
+/// avatar cropping (falls back to 320px `thumbnails.db` if the original file is offline).
+#[tauri::command]
+pub async fn faces_get_image_bytes(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let db = Arc::clone(&state.db);
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let row: Result<(String, String, i32), _> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, media_type, orientation FROM assets WHERE id = ?1",
+                params![&asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        };
+
+        if let Ok((fp, media_type, orientation)) = row {
+            if media_type != "video" {
+                let path = Path::new(&fp);
+                if path.exists() {
+                    if let Ok((raw_img, _)) = media::decode_image_with_raw_fallback(path, &media_type) {
+                        let upright = media::apply_orientation(raw_img, orientation);
+                        let resized = media::fast_resize_simd(&upright, 960, false);
+                        if let Ok(jpeg) = media::encode_jpeg_bytes(&resized, 88) {
+                            if !jpeg.is_empty() {
+                                return Ok(jpeg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Offline / fallback path: use cached 320px thumbnail from thumbnails.db
+        if let Some(blob) = db.get_thumb_blob(&asset_id) {
+            if media::is_valid_jpeg_structure(&blob) {
+                return Ok(blob);
+            }
+        }
+
+        Err(format!("No decodable image available for asset {}", asset_id))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn people_list(state: State<'_, AppState>) -> Result<Vec<PersonCluster>, String> {
+    state.db.list_people()
+}
+
+#[tauri::command]
+pub fn faces_save_asset_results(
+    state: State<'_, AppState>,
+    asset_id: String,
+    faces: Vec<DetectedFaceInput>,
+) -> Result<Vec<PersonCluster>, String> {
+    state.db.save_asset_faces(&asset_id, &faces)
+}
+
+#[tauri::command]
+pub fn people_rename(
+    state: State<'_, AppState>,
+    person_id: String,
+    name: String,
+) -> Result<Vec<PersonCluster>, String> {
+    state.db.rename_person(&person_id, &name)
+}
+
+#[tauri::command]
+pub fn people_merge(
+    state: State<'_, AppState>,
+    source_person_id: String,
+    target_person_id: String,
+) -> Result<Vec<PersonCluster>, String> {
+    state.db.merge_people(&source_person_id, &target_person_id)
+}
+
+#[tauri::command]
+pub fn faces_reset_scans(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.reset_face_scans()
+}
+
+/// Apply OS-native window theme (and Windows DWM immersive dark mode, caption color, and border color)
+/// so the window frame, border, and shadow always harmonize with the active Light / Dark / Black theme.
+pub fn apply_native_window_theme(win: &tauri::WebviewWindow, theme: &str) {
+    let tauri_theme = if theme == "light" {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    };
+    let _ = win.set_theme(Some(tauri_theme));
+
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: *mut std::ffi::c_void,
+                dw_attribute: u32,
+                pv_attribute: *const std::ffi::c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_CAPTION_COLOR: u32 = 35;
+
+        fn colorref(r: u8, g: u8, b: u8) -> u32 {
+            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+        }
+
+        if let Ok(hwnd) = win.hwnd() {
+            let dark_mode: i32 = if theme == "light" { 0 } else { 1 };
+            let (caption_color, border_color) = match theme {
+                "light" => (colorref(0xf7, 0xf8, 0xfa), colorref(0xd6, 0xd9, 0xe2)),
+                "oled" => (colorref(0x00, 0x00, 0x00), colorref(0x1e, 0x1e, 0x26)),
+                _ => (colorref(0x13, 0x13, 0x17), colorref(0x2b, 0x2b, 0x34)),
+            };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark_mode as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0,
+                    DWMWA_CAPTION_COLOR,
+                    (&caption_color as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0,
+                    DWMWA_BORDER_COLOR,
+                    (&border_color as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn window_apply_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        apply_native_window_theme(&win, &theme);
+    }
+    Ok(())
 }

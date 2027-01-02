@@ -446,6 +446,7 @@ impl Database {
                 subject_category TEXT,
                 subject_confidence REAL,
                 subject_source TEXT,
+                face_scanned INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
             );
 
@@ -514,7 +515,11 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 cover_asset_id TEXT,
-                is_hidden INTEGER NOT NULL DEFAULT 0
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                avatar_data_url TEXT,
+                best_sharpness REAL NOT NULL DEFAULT 0,
+                centroid_json TEXT,
+                is_named INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS face_detections (
@@ -522,9 +527,16 @@ impl Database {
                 person_id TEXT NOT NULL,
                 asset_id TEXT NOT NULL,
                 bbox_json TEXT,
+                descriptor_json TEXT,
+                sharpness REAL NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL DEFAULT 0,
+                face_crop_data_url TEXT,
                 FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE CASCADE,
                 FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
             );
+
+            CREATE INDEX IF NOT EXISTS idx_face_detections_person ON face_detections(person_id);
+            CREATE INDEX IF NOT EXISTS idx_face_detections_asset ON face_detections(asset_id);
 
             CREATE TABLE IF NOT EXISTS external_programs (
                 id TEXT PRIMARY KEY,
@@ -618,6 +630,7 @@ impl Database {
             ("subject_category", "TEXT"),
             ("subject_confidence", "REAL"),
             ("subject_source", "TEXT"),
+            ("face_scanned", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(
@@ -629,6 +642,55 @@ impl Database {
         }
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assets_subject ON assets(subject_category)",
+            [],
+        );
+
+        // Safe idempotent column migrations for `people` and `face_detections` tables
+        for (table, migrations) in [
+            (
+                "people",
+                vec![
+                    ("avatar_data_url", "TEXT"),
+                    ("best_sharpness", "REAL NOT NULL DEFAULT 0"),
+                    ("centroid_json", "TEXT"),
+                    ("is_named", "INTEGER NOT NULL DEFAULT 0"),
+                ],
+            ),
+            (
+                "face_detections",
+                vec![
+                    ("descriptor_json", "TEXT"),
+                    ("sharpness", "REAL NOT NULL DEFAULT 0"),
+                    ("confidence", "REAL NOT NULL DEFAULT 0"),
+                    ("face_crop_data_url", "TEXT"),
+                ],
+            ),
+        ] {
+            let table_cols: HashSet<String> = {
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info({})", table))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for (col, col_type) in migrations {
+                if !table_cols.contains(col) {
+                    conn.execute(
+                        &format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, col_type),
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_face_detections_person ON face_detections(person_id)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_face_detections_asset ON face_detections(asset_id)",
             [],
         );
         Ok(())
@@ -1745,6 +1807,35 @@ impl Database {
 
         let mut results: Vec<Asset> = rows.filter_map(|r| r.ok()).collect();
 
+        // Hydrate detected/named people onto each Asset in O(1) per asset for instant name search
+        if !results.is_empty() {
+            let mut people_by_asset: HashMap<String, Vec<String>> = HashMap::new();
+            if let Ok(mut pstmt) = conn.prepare(
+                "SELECT fd.asset_id, p.name
+                 FROM face_detections fd
+                 INNER JOIN people p ON p.id = fd.person_id
+                 WHERE p.is_hidden = 0 AND p.name != ''",
+            ) {
+                if let Ok(prows) = pstmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (aid, pname) in prows.flatten() {
+                        let entry = people_by_asset.entry(aid).or_default();
+                        if !entry.iter().any(|n| n.eq_ignore_ascii_case(&pname)) {
+                            entry.push(pname);
+                        }
+                    }
+                }
+            }
+            if !people_by_asset.is_empty() {
+                for a in &mut results {
+                    if let Some(names) = people_by_asset.remove(&a.id) {
+                        a.people_names = names;
+                    }
+                }
+            }
+        }
+
         // Apply optional in-memory filters cleanly
         if let Some(ref fid) = q.folder_id {
             results.retain(|a| &a.folder_id == fid);
@@ -1791,6 +1882,14 @@ impl Database {
                         || a.ai_keywords
                             .iter()
                             .any(|k| k.to_ascii_lowercase().contains(&needle))
+                        || a.people_names
+                            .iter()
+                            .any(|p| p.to_ascii_lowercase().contains(&needle))
+                        || a.subject_category
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
                         || a.exif
                             .as_ref()
                             .and_then(|e| e.camera_model.as_deref())
@@ -1854,9 +1953,23 @@ impl Database {
     pub fn get_asset_by_id(&self, asset_id: &str) -> Result<Option<Asset>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let sql = format!("{} WHERE a.id = ?1 LIMIT 1", ASSET_SELECT_SQL);
-        conn.query_row(&sql, params![asset_id], row_to_asset)
+        let mut opt = conn
+            .query_row(&sql, params![asset_id], row_to_asset)
             .optional()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(ref mut asset) = opt {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT p.name
+                 FROM face_detections fd
+                 INNER JOIN people p ON p.id = fd.person_id
+                 WHERE fd.asset_id = ?1 AND p.is_hidden = 0 AND p.name != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0)) {
+                    asset.people_names = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+        }
+        Ok(opt)
     }
 
     /// Find an existing LibraryFolder that already covers `target_dir` (exact match or recursive ancestor).
@@ -2102,6 +2215,410 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(updated)
     }
+
+    fn list_people_conn(conn: &Connection) -> Result<Vec<PersonCluster>, String> {
+        let mut assets_by_person: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT fd.person_id, fd.asset_id
+                     FROM face_detections fd
+                     INNER JOIN assets a ON a.id = fd.asset_id
+                     WHERE a.is_trashed = 0
+                     ORDER BY fd.sharpness DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for (pid, aid) in rows.flatten() {
+                let list = assets_by_person.entry(pid).or_default();
+                if !list.iter().any(|x| x == &aid) {
+                    list.push(aid);
+                }
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, cover_asset_id, is_hidden, avatar_data_url,
+                        COALESCE(best_sharpness, 0), COALESCE(is_named, 0)
+                 FROM people
+                 WHERE is_hidden = 0
+                 ORDER BY is_named DESC, name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let asset_ids = assets_by_person.remove(&id).unwrap_or_default();
+                let asset_count = asset_ids.len() as i64;
+                Ok(PersonCluster {
+                    id,
+                    name: r.get(1)?,
+                    cover_asset_id: r.get(2)?,
+                    is_hidden: r.get::<_, i32>(3)? != 0,
+                    avatar_data_url: r.get(4)?,
+                    best_sharpness: r.get(5)?,
+                    is_named: r.get::<_, i32>(6)? != 0,
+                    asset_count,
+                    asset_ids,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut people: Vec<PersonCluster> = rows
+            .filter_map(|r| r.ok())
+            .filter(|p| p.asset_count > 0 || p.is_named)
+            .collect();
+        people.sort_by(|a, b| {
+            b.is_named
+                .cmp(&a.is_named)
+                .then_with(|| b.asset_count.cmp(&a.asset_count))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(people)
+    }
+
+    pub fn list_people(&self) -> Result<Vec<PersonCluster>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::list_people_conn(&conn)
+    }
+
+    /// Persist detected faces for one `people`-classified photo, cluster each face by 128-d ResNet
+    /// embedding Euclidean distance (<= 0.54), and promote the sharpest in-focus face crop as avatar.
+    pub fn save_asset_faces(
+        &self,
+        asset_id: &str,
+        faces: &[DetectedFaceInput],
+    ) -> Result<Vec<PersonCluster>, String> {
+        const FACE_MATCH_THRESHOLD: f64 = 0.54;
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // Clear prior detections for this asset cleanly (safe re-scan)
+        tx.execute(
+            "DELETE FROM face_detections WHERE asset_id = ?1",
+            params![asset_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE assets SET face_scanned = 1 WHERE id = ?1",
+            params![asset_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        struct ClusterState {
+            id: String,
+            centroid: Vec<f64>,
+            sample_count: usize,
+            best_sharpness: f64,
+        }
+
+        let mut clusters: Vec<ClusterState> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT p.id, p.centroid_json, COALESCE(p.best_sharpness, 0),
+                            (SELECT COUNT(*) FROM face_detections fd WHERE fd.person_id = p.id)
+                     FROM people p
+                     WHERE p.is_hidden = 0",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (id, cjson, best_sharp, cnt) in rows.flatten() {
+                let centroid = cjson
+                    .and_then(|s| serde_json::from_str::<Vec<f64>>(&s).ok())
+                    .unwrap_or_default();
+                clusters.push(ClusterState {
+                    id,
+                    centroid,
+                    sample_count: cnt.max(0) as usize,
+                    best_sharpness: best_sharp,
+                });
+            }
+        }
+
+        let mut next_person_num: usize = {
+            let mut max_n = clusters.len();
+            if let Ok(mut stmt) = tx.prepare("SELECT name FROM people") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for name in rows.flatten() {
+                        if let Some(rest) = name.strip_prefix("Person ") {
+                            if let Ok(n) = rest.trim().parse::<usize>() {
+                                if n > max_n {
+                                    max_n = n;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            max_n + 1
+        };
+
+        // Never assign two faces in the SAME photo to the same person cluster
+        let mut used_in_this_photo: HashSet<String> = HashSet::new();
+
+        for face in faces {
+            let mut best_idx: Option<usize> = None;
+            let mut best_dist = FACE_MATCH_THRESHOLD;
+
+            if !face.descriptor.is_empty() {
+                for (idx, cl) in clusters.iter().enumerate() {
+                    if used_in_this_photo.contains(&cl.id)
+                        || cl.centroid.len() != face.descriptor.len()
+                    {
+                        continue;
+                    }
+                    let dist = euclidean_distance_vec(&cl.centroid, &face.descriptor);
+                    if dist <= best_dist {
+                        best_dist = dist;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+
+            let person_id = if let Some(idx) = best_idx {
+                let cl = &mut clusters[idx];
+                // Update running centroid smoothly
+                if !face.descriptor.is_empty() && cl.centroid.len() == face.descriptor.len() {
+                    let prev_n = cl.sample_count.max(1) as f64;
+                    let next_n = prev_n + 1.0;
+                    for (c, v) in cl.centroid.iter_mut().zip(face.descriptor.iter()) {
+                        *c = (*c * prev_n + *v) / next_n;
+                    }
+                    cl.sample_count += 1;
+                    let cjson = serde_json::to_string(&cl.centroid).unwrap_or_default();
+                    let _ = tx.execute(
+                        "UPDATE people SET centroid_json = ?1 WHERE id = ?2",
+                        params![cjson, &cl.id],
+                    );
+                }
+
+                // Promote this face as the person's avatar if it is strictly sharper & in focus!
+                if !face.face_crop_data_url.is_empty() && face.sharpness > cl.best_sharpness {
+                    cl.best_sharpness = face.sharpness;
+                    let _ = tx.execute(
+                        "UPDATE people
+                         SET avatar_data_url = ?1,
+                             cover_asset_id = ?2,
+                             best_sharpness = ?3
+                         WHERE id = ?4",
+                        params![&face.face_crop_data_url, asset_id, face.sharpness, &cl.id],
+                    );
+                }
+
+                cl.id.clone()
+            } else {
+                let new_id = format!("p-{}", Uuid::new_v4());
+                let new_name = format!("Person {}", next_person_num);
+                next_person_num += 1;
+                let cjson = if face.descriptor.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&face.descriptor).ok()
+                };
+                let avatar_opt = if face.face_crop_data_url.is_empty() {
+                    None
+                } else {
+                    Some(face.face_crop_data_url.as_str())
+                };
+                tx.execute(
+                    "INSERT INTO people (id, name, cover_asset_id, is_hidden, avatar_data_url, best_sharpness, centroid_json, is_named)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, 0)",
+                    params![
+                        &new_id,
+                        &new_name,
+                        asset_id,
+                        avatar_opt,
+                        face.sharpness,
+                        cjson
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                clusters.push(ClusterState {
+                    id: new_id.clone(),
+                    centroid: face.descriptor.clone(),
+                    sample_count: 1,
+                    best_sharpness: face.sharpness,
+                });
+                new_id
+            };
+
+            used_in_this_photo.insert(person_id.clone());
+
+            let det_id = Uuid::new_v4().to_string();
+            let bbox_json = serde_json::to_string(&face.bbox).unwrap_or_else(|_| "{}".to_string());
+            let desc_json = serde_json::to_string(&face.descriptor).ok();
+            tx.execute(
+                "INSERT INTO face_detections (id, person_id, asset_id, bbox_json, descriptor_json, sharpness, confidence, face_crop_data_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    det_id,
+                    &person_id,
+                    asset_id,
+                    bbox_json,
+                    desc_json,
+                    face.sharpness,
+                    face.confidence,
+                    &face.face_crop_data_url
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Remove any orphaned unnamed clusters that no longer have detections
+        let _ = tx.execute(
+            "DELETE FROM people
+             WHERE is_named = 0
+               AND NOT EXISTS (SELECT 1 FROM face_detections fd WHERE fd.person_id = people.id)",
+            [],
+        );
+
+        let updated_people = Self::list_people_conn(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated_people)
+    }
+
+    pub fn rename_person(&self, person_id: &str, name: &str) -> Result<Vec<PersonCluster>, String> {
+        let trimmed = name.trim();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if trimmed.is_empty() {
+            tx.execute(
+                "UPDATE people SET name = 'Unnamed Person', is_named = 0 WHERE id = ?1",
+                params![person_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE people SET name = ?1, is_named = 1 WHERE id = ?2",
+                params![trimmed, person_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let updated = Self::list_people_conn(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn merge_people(
+        &self,
+        source_person_id: &str,
+        target_person_id: &str,
+    ) -> Result<Vec<PersonCluster>, String> {
+        if source_person_id == target_person_id {
+            return self.list_people();
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "UPDATE face_detections SET person_id = ?1 WHERE person_id = ?2",
+            params![target_person_id, source_person_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM people WHERE id = ?1",
+            params![source_person_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Recompute target's centroid and promote the sharpest face across all merged detections
+        let dets: Vec<(String, Option<String>, f64, Option<String>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT asset_id, descriptor_json, COALESCE(sharpness, 0), face_crop_data_url
+                     FROM face_detections
+                     WHERE person_id = ?1
+                     ORDER BY sharpness DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![target_person_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut centroid_sum: Vec<f64> = Vec::new();
+        let mut centroid_n = 0usize;
+        for (_, desc_json, _, _) in &dets {
+            if let Some(vec) = desc_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<f64>>(s).ok())
+            {
+                if centroid_sum.is_empty() {
+                    centroid_sum = vec;
+                    centroid_n = 1;
+                } else if centroid_sum.len() == vec.len() {
+                    for (a, b) in centroid_sum.iter_mut().zip(vec.iter()) {
+                        *a += *b;
+                    }
+                    centroid_n += 1;
+                }
+            }
+        }
+        if centroid_n > 0 {
+            for v in &mut centroid_sum {
+                *v /= centroid_n as f64;
+            }
+            if let Ok(cjson) = serde_json::to_string(&centroid_sum) {
+                let _ = tx.execute(
+                    "UPDATE people SET centroid_json = ?1 WHERE id = ?2",
+                    params![cjson, target_person_id],
+                );
+            }
+        }
+
+        if let Some((best_asset_id, _, best_sharp, best_crop)) =
+            dets.iter().find(|(_, _, _, c)| c.as_deref().map(|s| !s.is_empty()).unwrap_or(false))
+        {
+            let _ = tx.execute(
+                "UPDATE people
+                 SET avatar_data_url = ?1,
+                     cover_asset_id = ?2,
+                     best_sharpness = ?3
+                 WHERE id = ?4",
+                params![best_crop.as_deref(), best_asset_id, *best_sharp, target_person_id],
+            );
+        }
+
+        let updated = Self::list_people_conn(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn reset_face_scans(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("UPDATE assets SET face_scanned = 0", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn euclidean_distance_vec(a: &[f64], b: &[f64]) -> f64 {
+    let sum_sq: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum();
+    sum_sq.sqrt()
 }
 
 const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
@@ -2120,7 +2637,7 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         ed.edit_json,
         ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason,
         a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url,
-        a.subject_category, a.subject_confidence, a.subject_source
+        a.subject_category, a.subject_confidence, a.subject_source, COALESCE(a.face_scanned, 0)
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2201,6 +2718,7 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         subject_category: r.get(58)?,
         subject_confidence: r.get(59)?,
         subject_source: r.get(60)?,
+        face_scanned: r.get::<_, i32>(61)? != 0,
         exif,
         edit,
         ai_subject: r.get(50)?,

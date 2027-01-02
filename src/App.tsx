@@ -34,8 +34,7 @@ import {
   RefreshCw,
   Pin,
   ScanSearch,
-  ChevronDown,
-  ChevronRight,
+  ScanFace,
   Pause,
   X,
 } from "lucide-react";
@@ -53,6 +52,7 @@ import {
   ImportProgressEvent,
   ImportRequest,
   LibraryFolder,
+  PersonCluster,
   QualityTier,
   SavedExternalProgram,
   ScrollWheelMode,
@@ -122,13 +122,15 @@ import {
   RemoveFolderModal,
 } from "./components/ActionModals";
 import { SettingsView } from "./components/SettingsView";
+import { TitleBar } from "./components/TitleBar";
 import {
   SUBJECT_CATEGORY_META,
-  SubjectFilterValue,
   SubjectsView,
 } from "./components/SubjectsView";
-import { SUBJECT_CATEGORIES, subjectCategoryLabel } from "./lib/subjectBurstSampler";
+import { subjectCategoryLabel } from "./lib/subjectBurstSampler";
 import { useSubjectDetection } from "./lib/useSubjectDetection";
+import { applyPeopleNamesToAssets } from "./lib/faceUtils";
+import { useFaceDetection } from "./lib/useFaceDetection";
 
 const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
   activeProvider: null,
@@ -213,9 +215,11 @@ export default function App() {
   const [activeSubfolderPath, setActiveSubfolderPath] = useState<string | null>(null);
   const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
-  const [activeSubjectCategory, setActiveSubjectCategory] = useState<SubjectFilterValue>("all");
-  const [subjectsMenuExpanded, setSubjectsMenuExpanded] = useState<boolean>(true);
+  const [subjectFilter, setSubjectFilter] = useState<SubjectCategory | null>(null);
+  const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [hideSubjectToastCard, setHideSubjectToastCard] = useState<boolean>(false);
+  const [hideFaceToastCard, setHideFaceToastCard] = useState<boolean>(false);
+  const [searchFocused, setSearchFocused] = useState<boolean>(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
   const [pendingTimelineJumpDay, setPendingTimelineJumpDay] = useState<string | null>(null);
   const [highlightedDayKey, setHighlightedDayKey] = useState<string | null>(null);
@@ -336,9 +340,11 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   }, []);
 
-  // Sync theme attribute on root
+  // Sync theme attribute on root & OS window frame / DWM border
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.colorScheme = theme === "light" ? "light" : "dark";
+    desktopApi.setWindowTheme(theme).catch(() => {});
   }, [theme]);
 
   // Load persisted settings.json, storage config, CLI startup file & first-run onboarding check
@@ -518,25 +524,6 @@ export default function App() {
     [assets]
   );
 
-  // Subject counts per ML category for the left sidebar Subjects sub-menu
-  const subjectCounts = useMemo(() => {
-    const counts: Record<SubjectCategory, number> = {
-      birds: 0,
-      animals: 0,
-      people: 0,
-      landscape: 0,
-    };
-    let classified = 0;
-    for (const a of assets) {
-      if (a.isTrashed || a.mediaType === "video") continue;
-      if (a.subjectCategory && a.subjectCategory in counts) {
-        counts[a.subjectCategory]++;
-        classified++;
-      }
-    }
-    return { ...counts, classified };
-  }, [assets]);
-
   const handleApplySubjectClassifications = useCallback((items: SubjectClassificationItem[]) => {
     if (items.length === 0) return;
     const byId = new Map(items.map((it) => [it.assetId, it]));
@@ -596,6 +583,107 @@ export default function App() {
     },
     [rawRunSubjectDetection]
   );
+
+  const handleMarkAssetsFaceScanned = useCallback((assetIds: string[]) => {
+    if (assetIds.length === 0) return;
+    const idSet = new Set(assetIds);
+    startTransition(() => {
+      setAssets((prev) =>
+        prev.map((a) => (idSet.has(a.id) && !a.faceScanned ? { ...a, faceScanned: true } : a))
+      );
+    });
+  }, []);
+
+  const handlePeopleUpdated = useCallback((updatedPeople: PersonCluster[]) => {
+    startTransition(() => {
+      setAssets((prev) => applyPeopleNamesToAssets(prev, updatedPeople));
+      setLightboxState((cur) =>
+        cur ? { ...cur, assets: applyPeopleNamesToAssets(cur.assets, updatedPeople) } : cur
+      );
+    });
+  }, []);
+
+  const {
+    people,
+    faceProgress,
+    isFaceDetecting,
+    peoplePhotosTotal,
+    unscannedPeoplePhotos,
+    runFaceDetection: rawRunFaceDetection,
+    pauseFaceDetection,
+    resumeFaceDetection,
+    stopFaceDetection,
+    renamePerson,
+    mergePeople,
+  } = useFaceDetection({
+    assets,
+    // Strictly avoid competing with Subject ML, scanning, copying, or full-screen viewing
+    isAppBusy: Boolean(
+      isSubjectDetecting ||
+        lightboxState ||
+        (scanProgress && !scanProgress.done) ||
+        (importProgress && !importProgress.done)
+    ),
+    onMarkAssetsFaceScanned: handleMarkAssetsFaceScanned,
+    onPeopleUpdated: handlePeopleUpdated,
+    onNotify: notify,
+  });
+
+  const handleRunFaceDetection = useCallback(
+    (options?: { forceRescan?: boolean }) => {
+      setHideFaceToastCard(false);
+      rawRunFaceDetection(options);
+    },
+    [rawRunFaceDetection]
+  );
+
+  // Matching people suggestions for the top Unified Search Bar
+  const searchMatchingPeople = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || people.length === 0) return [];
+    return people
+      .filter((p) => !p.isHidden && p.name.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [searchQuery, people]);
+
+  const selectedPerson = useMemo(
+    () => (selectedPersonId ? people.find((p) => p.id === selectedPersonId) || null : null),
+    [people, selectedPersonId]
+  );
+
+  const handleSearchByPersonName = useCallback((name: string) => {
+    setSearchQuery(name);
+    setSearchFocused(false);
+    setActiveAlbum(null);
+    setSelectedYear("all");
+    setMediaFilter("all");
+    setSubjectFilter(null);
+    setSelectedPersonId(null);
+    setViewMode("chronological");
+    window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
+  }, []);
+
+  const handleOpenSubjectInTimeline = useCallback((category: SubjectCategory) => {
+    setActiveAlbum(null);
+    setSearchQuery("");
+    setMediaFilter("all");
+    setSelectedYear("all");
+    setSubjectFilter(category);
+    setSelectedPersonId(null);
+    setViewMode("chronological");
+    window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
+  }, []);
+
+  const handleOpenPersonInTimeline = useCallback((person: PersonCluster) => {
+    setActiveAlbum(null);
+    setSearchQuery("");
+    setMediaFilter("all");
+    setSelectedYear("all");
+    setSubjectFilter("people");
+    setSelectedPersonId(person.id);
+    setViewMode("chronological");
+    window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
+  }, []);
 
   const handleUpdateCloudBackupConfig = useCallback(
     async (patch: CloudBackupConfigUpdate): Promise<CloudBackupConfig | null> => {
@@ -1100,19 +1188,21 @@ export default function App() {
         return [];
       }
       list = list.filter((a) => a.folderId === activeFolderId && isDirectChildAsset(a.filePath, currentFolderPath));
-    } else if (viewMode === "subjects") {
-      // Subjects View: active photos filtered by ML Subject Category (Birds / Animals / People / Landscape)
-      list = list.filter((a) => a.mediaType !== "video");
-      if (activeSubjectCategory === "unclassified") {
-        list = list.filter((a) => !a.subjectCategory);
-      } else if (activeSubjectCategory !== "all") {
-        list = list.filter((a) => a.subjectCategory === activeSubjectCategory);
-      } else {
-        list = list.filter((a) => Boolean(a.subjectCategory));
+    } else if (viewMode === "chronological") {
+      if (selectedYear !== "all") {
+        // Restrict Timeline view strictly to the selected year from the top dropdown
+        list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
       }
-    } else if (viewMode === "chronological" && selectedYear !== "all") {
-      // Restrict Timeline view strictly to the selected year from the top dropdown
-      list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
+      if (subjectFilter) {
+        list = list.filter((a) => a.mediaType !== "video" && a.subjectCategory === subjectFilter);
+      }
+      if (selectedPersonId) {
+        const person = people.find((p) => p.id === selectedPersonId);
+        if (person) {
+          const allowed = new Set(person.assetIds);
+          list = list.filter((a) => allowed.has(a.id));
+        }
+      }
     }
     if (mediaFilter !== "all") {
       list = list.filter((a) => matchesMediaFilter(a, mediaFilter));
@@ -1168,7 +1258,9 @@ export default function App() {
     viewMode,
     activeFolderId,
     currentFolderPath,
-    activeSubjectCategory,
+    subjectFilter,
+    selectedPersonId,
+    people,
     selectedYear,
     mediaFilter,
     activeAlbum,
@@ -1213,7 +1305,7 @@ export default function App() {
         e.preventDefault();
         handleOpenDirectFileRef.current();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        if (viewMode === "chronological" || viewMode === "folders" || viewMode === "subjects") {
+        if (viewMode === "chronological" || viewMode === "folders") {
           e.preventDefault();
           setSelectedIds(visibleAssets.map((a) => a.id));
         }
@@ -1991,6 +2083,8 @@ export default function App() {
       setSearchQuery("");
       setMediaFilter("all");
       setSelectedYear("all");
+      setSubjectFilter(null);
+      setSelectedPersonId(null);
       setViewMode("chronological");
       setPendingTimelineJumpDay(dayKey);
       setHighlightedDayKey(dayKey);
@@ -2039,28 +2133,83 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
+      {/* ================= CUSTOM THEME-MATCHED TITLEBAR ================= */}
+      <TitleBar />
+
       {/* ================= TOP WORKSPACE HEADER ================= */}
       <header className="h-13 shrink-0 px-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center font-bold text-white text-sm shadow">
-            P
+        {/* Unified Search Bar (with People Name Quick-Matches) */}
+        <div className="flex-1 max-w-xl relative">
+          <div className="flex items-center gap-2 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-xl px-3 py-1.5 focus-within:border-blue-500">
+            <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            <input
+              value={searchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => window.setTimeout(() => setSearchFocused(false), 160)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (
+                  e.target.value.trim() &&
+                  viewMode !== "chronological" &&
+                  viewMode !== "folders"
+                ) {
+                  setViewMode("chronological");
+                  setActiveAlbum(null);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && searchQuery.trim()) {
+                  setSearchFocused(false);
+                  if (viewMode !== "chronological" && viewMode !== "folders") {
+                    setViewMode("chronological");
+                    setActiveAlbum(null);
+                  }
+                }
+              }}
+              placeholder="Search photos by person name, subject, file, place, camera..."
+              className="flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--text-muted)]"
+            />
+            {searchQuery && (
+              <button onClick={() => setSearchQuery("")} className="text-[11px] text-[var(--text-muted)] hover:text-white">
+                Clear
+              </button>
+            )}
           </div>
-          <div className="text-sm font-bold leading-tight tracking-tight">Picasso Photo Manager</div>
-        </div>
 
-        {/* Unified Search Bar */}
-        <div className="flex-1 max-w-xl flex items-center gap-2 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-xl px-3 py-1.5 focus-within:border-blue-500">
-          <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
-          <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search photos by name, place, camera, lens..."
-            className="flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--text-muted)]"
-          />
-          {searchQuery && (
-            <button onClick={() => setSearchQuery("")} className="text-[11px] text-[var(--text-muted)] hover:text-white">
-              Clear
-            </button>
+          {searchFocused && searchMatchingPeople.length > 0 && (
+            <div className="absolute left-0 right-0 top-full mt-1.5 z-[90] rounded-xl bg-[var(--bg-panel)]/98 backdrop-blur-md border border-[var(--border-subtle)] shadow-2xl p-2 space-y-1">
+              <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                People Matches
+              </div>
+              {searchMatchingPeople.map((p) => {
+                const cnt = p.assetCount ?? p.assetIds.length;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleSearchByPersonName(p.name);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2 text-xs text-left transition"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className="w-6 h-6 rounded-full overflow-hidden bg-[var(--bg-elevated)] border border-white/15 shrink-0 flex items-center justify-center">
+                        {p.avatarDataUrl ? (
+                          <img src={p.avatarDataUrl} alt={p.name} className="w-full h-full object-cover" />
+                        ) : (
+                          <ScanFace className="w-3.5 h-3.5 text-rose-400" />
+                        )}
+                      </span>
+                      <span className="font-semibold truncate">{p.name}</span>
+                    </span>
+                    <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                      {cnt.toLocaleString()} {cnt === 1 ? "photo" : "photos"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
 
@@ -2225,130 +2374,7 @@ export default function App() {
               { id: "chronological" as const, label: "Timeline", icon: Calendar },
               { id: "folders" as const, label: "Folder View", icon: Folder },
               { id: "map" as const, label: "Map", icon: MapIcon },
-            ].map((item) => {
-              const Icon = item.icon;
-              const active = viewMode === item.id && !activeAlbum;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => {
-                    setViewMode(item.id);
-                    setActiveAlbum(null);
-                  }}
-                  className={`w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 font-medium transition ${
-                    active
-                      ? "bg-[var(--accent-soft)] text-blue-400"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
-
-            {/* Subjects Category Group (Birds, Animals, People, Landscape nested under Subjects) */}
-            <div className="space-y-0.5">
-              <div
-                className={`w-full rounded-lg flex items-center justify-between gap-1 font-medium transition ${
-                  viewMode === "subjects" && activeSubjectCategory === "all" && !activeAlbum
-                    ? "bg-[var(--accent-soft)] text-blue-400"
-                    : viewMode === "subjects" && !activeAlbum
-                    ? "bg-[var(--bg-hover)]/60 text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setViewMode("subjects");
-                    setActiveSubjectCategory("all");
-                    setActiveAlbum(null);
-                    setSubjectsMenuExpanded(true);
-                  }}
-                  className="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left"
-                >
-                  <ScanSearch className="w-4 h-4 shrink-0" />
-                  <span className="truncate">Subjects</span>
-                </button>
-                <div className="flex items-center gap-1 pr-1.5 shrink-0">
-                  {isSubjectDetecting ? (
-                    <span
-                      title="Background subject detection in progress"
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 flex items-center gap-1"
-                    >
-                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                      {subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
-                        ? `${subjectProgress.downloadPercent}%`
-                        : subjectProgress.totalBursts > 0
-                        ? `${Math.min(
-                            100,
-                            Math.round((subjectProgress.processedBursts / subjectProgress.totalBursts) * 100)
-                          )}%`
-                        : "ML"}
-                    </span>
-                  ) : subjectCounts.classified > 0 ? (
-                    <span className="text-[10px] text-[var(--text-muted)]">
-                      {subjectCounts.classified.toLocaleString()}
-                    </span>
-                  ) : null}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSubjectsMenuExpanded((v) => !v);
-                    }}
-                    title={subjectsMenuExpanded ? "Collapse subject categories" : "Expand subject categories"}
-                    className="p-0.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)]"
-                  >
-                    {subjectsMenuExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {subjectsMenuExpanded && (
-                <div className="ml-3.5 pl-2 border-l border-[var(--border-subtle)] space-y-0.5">
-                  {SUBJECT_CATEGORIES.map((cat) => {
-                    const meta = SUBJECT_CATEGORY_META[cat.id];
-                    const CatIcon = meta.icon;
-                    const subActive =
-                      viewMode === "subjects" && activeSubjectCategory === cat.id && !activeAlbum;
-                    const count = subjectCounts[cat.id];
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => {
-                          setViewMode("subjects");
-                          setActiveSubjectCategory(cat.id);
-                          setActiveAlbum(null);
-                          timelineRef.current?.scrollToTop();
-                        }}
-                        className={`w-full px-2 py-1.5 rounded-lg flex items-center justify-between gap-2 text-[11px] font-medium transition ${
-                          subActive
-                            ? "bg-[var(--accent-soft)] text-blue-400 font-semibold"
-                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <CatIcon className={`w-3.5 h-3.5 shrink-0 ${subActive ? "text-blue-400" : meta.accentText}`} />
-                          <span className="truncate">{cat.label}</span>
-                        </span>
-                        <span className="text-[10px] text-[var(--text-muted)] shrink-0">
-                          {count.toLocaleString()}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {[
+              { id: "subjects" as const, label: "Subjects", icon: ScanSearch },
               { id: "albums" as const, label: "Albums", icon: FolderHeart },
               { id: "stats" as const, label: "Analytics", icon: BarChart3 },
               { id: "duplicates" as const, label: "Duplicates", icon: Copy },
@@ -2360,21 +2386,41 @@ export default function App() {
             ].map((item) => {
               const Icon = item.icon;
               const active = viewMode === item.id && !activeAlbum;
+              const showDetectSpinner =
+                item.id === "subjects" && (isSubjectDetecting || isFaceDetecting);
               return (
                 <button
                   key={item.id}
                   onClick={() => {
+                    if (item.id === "chronological") {
+                      setSubjectFilter(null);
+                      setSelectedPersonId(null);
+                    }
                     setViewMode(item.id);
                     setActiveAlbum(null);
                   }}
-                  className={`w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 font-medium transition ${
+                  className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 font-medium transition ${
                     active
                       ? "bg-[var(--accent-soft)] text-blue-400"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {showDetectSpinner && (
+                    <span
+                      title={
+                        isSubjectDetecting
+                          ? "Subject detection in progress"
+                          : "Face detection in progress"
+                      }
+                      className="shrink-0 inline-flex"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin" />
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -2569,13 +2615,8 @@ export default function App() {
           ) : viewMode === "subjects" ? (
             <SubjectsView
               allAssets={assets}
-              visibleAssets={visibleAssets}
-              dayGroups={dayGroups}
-              activeCategory={activeSubjectCategory}
-              onSelectCategory={(cat) => {
-                setActiveSubjectCategory(cat);
-                timelineRef.current?.scrollToTop();
-              }}
+              onOpenCategoryInTimeline={handleOpenSubjectInTimeline}
+              onOpenPersonInTimeline={handleOpenPersonInTimeline}
               progress={subjectProgress}
               isDetecting={isSubjectDetecting}
               unclassifiedPhotoCount={unclassifiedPhotoCount}
@@ -2583,18 +2624,17 @@ export default function App() {
               onPauseDetection={pauseSubjectDetection}
               onResumeDetection={resumeSubjectDetection}
               onStopDetection={stopSubjectDetection}
-              gridLayout={gridLayout}
-              thumbSize={thumbSize}
-              selectedIdSet={selectedIdSet}
-              backingUpIdSet={backingUpIds}
-              anchorAssetId={primarySelected?.id ?? null}
-              layoutTrigger={metadataPanelOpen}
-              groupBursts={groupBursts}
-              timelineRef={timelineRef}
-              onTileClick={handleTileClick}
-              onTileDoubleClick={handleOpenAsset}
-              onTileContextMenu={handleTileContextMenu}
-              onBackgroundClick={handleBackgroundClick}
+              people={people}
+              faceProgress={faceProgress}
+              isFaceDetecting={isFaceDetecting}
+              peoplePhotosTotal={peoplePhotosTotal}
+              unscannedPeoplePhotos={unscannedPeoplePhotos}
+              onRunFaceDetection={handleRunFaceDetection}
+              onPauseFaceDetection={pauseFaceDetection}
+              onResumeFaceDetection={resumeFaceDetection}
+              onStopFaceDetection={stopFaceDetection}
+              onRenamePerson={renamePerson}
+              onMergePeople={mergePeople}
             />
           ) : viewMode === "stats" ? (
             <StatsDashboard
@@ -2623,6 +2663,8 @@ export default function App() {
               }
               onSelectAlbum={(alb) => {
                 setActiveAlbum(alb);
+                setSubjectFilter(null);
+                setSelectedPersonId(null);
                 setViewMode("chronological");
               }}
             />
@@ -2660,11 +2702,60 @@ export default function App() {
                   <>
                     {/* Filter Strip */}
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {activeAlbum && (
                           <span className="px-2.5 py-1 rounded-full bg-pink-500/20 text-pink-300 font-medium flex items-center gap-1.5">
                             Album: {activeAlbum.name}
                             <button onClick={() => setActiveAlbum(null)} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {viewMode === "chronological" &&
+                          subjectFilter &&
+                          (() => {
+                            const meta = SUBJECT_CATEGORY_META[subjectFilter];
+                            const SubjectIcon = meta.icon;
+                            return (
+                              <span
+                                className={`px-2.5 py-1 rounded-full border font-medium flex items-center gap-1.5 ${meta.chipClass}`}
+                              >
+                                <SubjectIcon className="w-3.5 h-3.5 shrink-0" />
+                                Subject: {meta.label}
+                                <button
+                                  onClick={() => {
+                                    setSubjectFilter(null);
+                                    setSelectedPersonId(null);
+                                    timelineRef.current?.scrollToTop();
+                                  }}
+                                  className="hover:text-white"
+                                  title="Clear Subject Filter"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })()}
+                        {viewMode === "chronological" && selectedPerson && (
+                          <span className="px-2.5 py-1 rounded-full border bg-rose-600/20 border-rose-500/45 text-rose-300 font-medium flex items-center gap-1.5">
+                            {selectedPerson.avatarDataUrl ? (
+                              <img
+                                src={selectedPerson.avatarDataUrl}
+                                alt={selectedPerson.name}
+                                className="w-4 h-4 rounded-full object-cover shrink-0"
+                              />
+                            ) : (
+                              <ScanFace className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            Person: {selectedPerson.name}
+                            <button
+                              onClick={() => {
+                                setSelectedPersonId(null);
+                                timelineRef.current?.scrollToTop();
+                              }}
+                              className="hover:text-white"
+                              title="Clear Person Filter"
+                            >
                               ×
                             </button>
                           </span>
@@ -2899,7 +2990,12 @@ export default function App() {
                     )}
 
                     {/* "On This Day" Memories Strip */}
-                    {viewMode === "chronological" && !searchQuery && !activeAlbum && onThisDayAssets.length > 0 && (
+                    {viewMode === "chronological" &&
+                      !searchQuery &&
+                      !activeAlbum &&
+                      !subjectFilter &&
+                      !selectedPersonId &&
+                      onThisDayAssets.length > 0 && (
                       <div className="p-3.5 rounded-2xl bg-gradient-to-r from-indigo-950/60 via-[var(--bg-panel)] to-[var(--bg-panel)] border border-indigo-500/30 flex items-center gap-4">
                         <div className="space-y-0.5 shrink-0">
                           <div className="text-[10px] uppercase tracking-wider font-bold text-indigo-300">
@@ -2981,6 +3077,7 @@ export default function App() {
 
         {/* RIGHT METADATA SIDE PANEL (Always mounts when open; respects explicit user close state) */}
         {metadataPanelOpen &&
+          viewMode !== "subjects" &&
           viewMode !== "stats" &&
           viewMode !== "trash" &&
           viewMode !== "duplicates" &&
@@ -3012,6 +3109,7 @@ export default function App() {
                 }.`
               );
             }}
+            onSearchByPerson={handleSearchByPersonName}
           />
         )}
       </div>
@@ -3489,11 +3587,106 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating Background Progress Cards (Subject ML Detection, Online Backup & Batch Resize/Export) */}
+      {/* Floating Background Progress Cards (Subject Detection, Face Detection, Online Backup & Batch Resize/Export) */}
       {((isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects") ||
+        (isFaceDetecting && !hideFaceToastCard && viewMode !== "subjects") ||
         (backupProgress && !backupProgress.done) ||
         (exportProgress && !exportProgress.done)) && (
         <div className="fixed bottom-14 left-4 z-[65] flex flex-col gap-2">
+          {isFaceDetecting && !hideFaceToastCard && viewMode !== "subjects" && (
+            <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-rose-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("subjects");
+                    setActiveAlbum(null);
+                  }}
+                  className="flex items-center gap-1.5 min-w-0 hover:text-rose-300 transition text-left"
+                  title="Open Subjects view"
+                >
+                  {faceProgress.phase === "paused" ? (
+                    <Pause className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-rose-400 animate-spin shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {faceProgress.phase === "paused"
+                      ? "Face detection paused"
+                      : "Face detection in progress"}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {faceProgress.totalPeoplePhotos > 0 && faceProgress.phase !== "loading" && (
+                    <span className="text-[10px] font-mono text-rose-300">
+                      {faceProgress.scannedPeoplePhotos}/{faceProgress.totalPeoplePhotos}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      faceProgress.phase === "paused" ? resumeFaceDetection() : pauseFaceDetection()
+                    }
+                    title={faceProgress.phase === "paused" ? "Resume face detection" : "Pause face detection"}
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  >
+                    {faceProgress.phase === "paused" ? (
+                      <Play className="w-3 h-3 text-rose-400" />
+                    ) : (
+                      <Pause className="w-3 h-3 text-amber-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHideFaceToastCard(true)}
+                    title="Hide card (detection continues in background)"
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    faceProgress.phase === "paused"
+                      ? "bg-amber-500"
+                      : "bg-gradient-to-r from-rose-500 to-pink-400"
+                  }`}
+                  style={{
+                    width: `${
+                      faceProgress.phase === "loading"
+                        ? 12
+                        : faceProgress.totalPeoplePhotos > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              12,
+                              Math.round(
+                                12 + (faceProgress.scannedPeoplePhotos / faceProgress.totalPeoplePhotos) * 88
+                              )
+                            )
+                          )
+                        : 12
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {faceProgress.phase === "loading"
+                    ? "Analyzing photos..."
+                    : faceProgress.phase === "paused"
+                    ? faceProgress.pausedReason || "Paused"
+                    : faceProgress.currentFile || "Scanning People photos..."}
+                </span>
+                <span className="font-mono shrink-0">
+                  {faceProgress.peopleCount} {faceProgress.peopleCount === 1 ? "person" : "people"}
+                </span>
+              </div>
+            </div>
+          )}
+
           {isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects" && (
             <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-indigo-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2 font-semibold">
@@ -3512,21 +3705,18 @@ export default function App() {
                     <RefreshCw className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
                   )}
                   <span className="truncate">
-                    {subjectProgress.phase === "downloading"
-                      ? `Downloading ML model (${subjectProgress.downloadPercent}%)`
-                      : subjectProgress.phase === "loading"
-                      ? "Loading Subject ML model..."
-                      : subjectProgress.phase === "paused"
+                    {subjectProgress.phase === "paused"
                       ? "Subject detection paused"
-                      : "Detecting Subjects (Background)"}
+                      : "Subject detection in progress"}
                   </span>
                 </button>
                 <div className="flex items-center gap-1 shrink-0">
-                  {subjectProgress.totalBursts > 0 &&
+                  {subjectProgress.totalImages > 0 &&
                     subjectProgress.phase !== "downloading" &&
                     subjectProgress.phase !== "loading" && (
                       <span className="text-[10px] font-mono text-indigo-300">
-                        {subjectProgress.processedBursts}/{subjectProgress.totalBursts}
+                        {subjectProgress.classifiedImages.toLocaleString()}/
+                        {subjectProgress.totalImages.toLocaleString()}
                       </span>
                     )}
                   <button
@@ -3565,13 +3755,18 @@ export default function App() {
                   style={{
                     width: `${
                       subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
-                        ? Math.max(4, subjectProgress.downloadPercent)
+                        ? Math.max(4, Math.min(15, Math.round(subjectProgress.downloadPercent * 0.15)))
                         : subjectProgress.totalBursts > 0
                         ? Math.min(
                             100,
-                            Math.round((subjectProgress.processedBursts / subjectProgress.totalBursts) * 100)
+                            Math.max(
+                              15,
+                              Math.round(
+                                15 + (subjectProgress.processedBursts / subjectProgress.totalBursts) * 85
+                              )
+                            )
                           )
-                        : 10
+                        : 15
                     }%`,
                   }}
                 />
@@ -3579,7 +3774,7 @@ export default function App() {
               <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
                 <span className="truncate">
                   {subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
-                    ? subjectProgress.downloadFile || "CLIP ViT-B/32 (cached locally)"
+                    ? "Analyzing photos..."
                     : subjectProgress.phase === "paused"
                     ? subjectProgress.pausedReason || "Paused"
                     : subjectProgress.currentFile
@@ -3588,11 +3783,12 @@ export default function App() {
                           ? ` → ${subjectCategoryLabel(subjectProgress.currentCategory)}`
                           : ""
                       }`
-                    : "Sampling 60s bursts..."}
+                    : "Analyzing photos..."}
                 </span>
                 {subjectProgress.totalImages > 0 && (
                   <span className="font-mono shrink-0">
-                    {subjectProgress.classifiedImages}/{subjectProgress.totalImages} photos
+                    {subjectProgress.classifiedImages.toLocaleString()}/
+                    {subjectProgress.totalImages.toLocaleString()} photos
                   </span>
                 )}
               </div>

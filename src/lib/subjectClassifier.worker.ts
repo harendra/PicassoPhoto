@@ -258,7 +258,7 @@ async function ensureEngine(): Promise<LoadedEngine> {
           type: "model-progress",
           phase: sumTotal > 0 && pct < 99 ? "downloading" : "loading",
           percent: pct,
-          file: file.split("/").pop() || "CLIP ViT-B/32",
+          file: "",
         });
       }
     };
@@ -267,7 +267,7 @@ async function ensureEngine(): Promise<LoadedEngine> {
       type: "model-progress",
       phase: "loading",
       percent: 0,
-      file: "Initializing CLIP ViT-B/32...",
+      file: "",
     });
 
     const preferWebGpu = await hasUsableWebGpu();

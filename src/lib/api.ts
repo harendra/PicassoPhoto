@@ -8,6 +8,7 @@ import {
   CloudBackupConfigUpdate,
   CloudBackupProvider,
   DetectedCameraCard,
+  DetectedFaceInput,
   ExportResizeRequest,
   ImportDestinationCheck,
   ImportProgressEvent,
@@ -15,10 +16,12 @@ import {
   ImportSourcePreview,
   LibraryFolder,
   OpenMediaFileResult,
+  PersonCluster,
   SetDataDirResult,
   StorageConfigInfo,
   SubjectClassificationItem,
   SystemStorageInfo,
+  ThemeMode,
   TrashPreview,
   UserSettings,
 } from "../types";
@@ -618,6 +621,61 @@ export const desktopApi = {
   async saveSubjectClassifications(items: SubjectClassificationItem[]): Promise<number> {
     if (!isTauriRuntime() || items.length === 0) return items.length;
     return tauriInvoke<number>("subjects_save_batch", { items });
+  },
+
+  async getFaceDetectionImage(assetId: string): Promise<ArrayBuffer | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array | number[]>("faces_get_image_bytes", { assetId });
+    if (raw instanceof ArrayBuffer) {
+      return raw.byteLength > 0 ? raw : null;
+    }
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength === 0) return null;
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+      return new Uint8Array(raw).buffer;
+    }
+    return null;
+  },
+
+  async listPeople(): Promise<PersonCluster[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<PersonCluster[]>("people_list");
+  },
+
+  async saveAssetFaces(assetId: string, faces: DetectedFaceInput[]): Promise<PersonCluster[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<PersonCluster[]>("faces_save_asset_results", { assetId, faces });
+  },
+
+  async renamePerson(personId: string, name: string): Promise<PersonCluster[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<PersonCluster[]>("people_rename", { personId, name });
+  },
+
+  async mergePeople(sourcePersonId: string, targetPersonId: string): Promise<PersonCluster[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<PersonCluster[]>("people_merge", { sourcePersonId, targetPersonId });
+  },
+
+  async resetFaceScans(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("faces_reset_scans");
+  },
+
+  async setWindowTheme(theme: ThemeMode): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await tauriInvoke("window_apply_theme", { theme });
+    } catch {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        await getCurrentWindow().setTheme(theme === "light" ? "light" : "dark");
+      } catch {
+        // Ignore OS theme sync errors
+      }
+    }
   },
 };
 

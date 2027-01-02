@@ -488,15 +488,20 @@ pub fn run() {
             });
         })
         .setup(|app| {
-            // Ensure main window always opens fully maximized by default
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.maximize();
-            }
-
             let (data_dir, default_data_dir, configured_data_dir, is_portable) =
                 resolve_data_dir(app);
             let db = Arc::new(Database::open(&data_dir).expect("Failed to open SQLite catalog"));
             let watcher = Arc::new(LibraryWatcher::new());
+
+            // Apply persisted window theme immediately and open main window maximized by default
+            let initial_theme = db
+                .load_user_settings()
+                .theme
+                .unwrap_or_else(|| "neutral".to_string());
+            if let Some(win) = app.get_webview_window("main") {
+                commands::apply_native_window_theme(&win, &initial_theme);
+                let _ = win.maximize();
+            }
 
             // Auto-start OS-native watchers for all previously added folders
             if let Ok(folders) = db.list_folders() {
@@ -609,6 +614,13 @@ pub fn run() {
             commands::backup_open_url,
             commands::subjects_get_thumb_bytes,
             commands::subjects_save_batch,
+            commands::faces_get_image_bytes,
+            commands::people_list,
+            commands::faces_save_asset_results,
+            commands::people_rename,
+            commands::people_merge,
+            commands::faces_reset_scans,
+            commands::window_apply_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");

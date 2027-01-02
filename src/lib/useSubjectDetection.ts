@@ -290,7 +290,7 @@ export function useSubjectDetection(opts: {
         backend: backendRef.current,
         modelId: MODEL_ID,
         downloadPercent: modelReadyRef.current ? 100 : 0,
-        downloadFile: modelReadyRef.current ? "" : "Preparing CLIP ViT-B/32...",
+        downloadFile: "",
         totalImages: plan.totalActiveImages,
         classifiedImages: baseClassified,
         totalBursts: plan.jobs.length,
@@ -413,9 +413,9 @@ export function useSubjectDetection(opts: {
 
         if (modeRef.current === "manual" && newlyClassified > 0) {
           onNotifyRef.current?.(
-            `Subject detection complete: classified ${newlyClassified.toLocaleString()} photo${
+            `Subject detection complete: ${newlyClassified.toLocaleString()} photo${
               newlyClassified === 1 ? "" : "s"
-            } (${plan.mlSampleCount.toLocaleString()} burst sample${plan.mlSampleCount === 1 ? "" : "s"}).`
+            } categorized.`
           );
         }
       } catch (err) {
@@ -426,8 +426,8 @@ export function useSubjectDetection(opts: {
         }
         const msg = err instanceof Error ? err.message : String(err);
         const friendly = /fetch|network|failed to load|offline|ERR_/i.test(msg)
-          ? "Could not download the local CLIP ML model. Connect to the internet once to download & cache it, then detection runs 100% offline."
-          : `Subject ML model error: ${msg}`;
+          ? "Subject detection could not start. Check your internet connection and try again."
+          : "Subject detection paused due to an unexpected error. Click Retry to continue.";
         setProgress((prev) => ({
           ...prev,
           phase: "error",

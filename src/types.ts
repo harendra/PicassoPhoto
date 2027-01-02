@@ -110,6 +110,7 @@ export interface Asset {
   subjectCategory?: SubjectCategory | null;
   subjectConfidence?: number | null;
   subjectSource?: "ml" | "user" | null;
+  faceScanned?: boolean;
   exif?: AssetExif;
   edit?: AssetEdit;
   aiSubject?: string;
@@ -133,9 +134,49 @@ export interface Album {
 export interface PersonCluster {
   id: string;
   name: string;
-  coverAssetId?: string;
+  isNamed?: boolean;
+  assetCount?: number;
+  coverAssetId?: string | null;
+  avatarDataUrl?: string | null;
+  bestSharpness?: number;
   assetIds: string[];
   isHidden?: boolean;
+}
+
+export interface FaceBbox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DetectedFaceInput {
+  bbox: FaceBbox;
+  descriptor: number[];
+  sharpness: number;
+  confidence: number;
+  faceCropDataUrl: string;
+}
+
+export type FaceDetectionPhase =
+  | "idle"
+  | "loading"
+  | "running"
+  | "paused"
+  | "completed"
+  | "error";
+
+export interface FaceDetectionProgress {
+  phase: FaceDetectionPhase;
+  mode: "passive" | "manual";
+  backend: string | null;
+  totalPeoplePhotos: number;
+  scannedPeoplePhotos: number;
+  detectedFacesCount: number;
+  peopleCount: number;
+  currentFile: string;
+  pausedReason?: string | null;
+  error?: string | null;
 }
 
 export interface ExternalProgram {

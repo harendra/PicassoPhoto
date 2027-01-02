@@ -33,6 +33,7 @@ interface MetadataPanelProps {
   onOpenBatchLocation?: () => void;
   onBackupAssets?: (assetIds: string[]) => void;
   onSetSubjectCategory?: (category: SubjectCategory) => void;
+  onSearchByPerson?: (personName: string) => void;
 }
 
 export const MetadataPanel: React.FC<MetadataPanelProps> = ({
@@ -47,6 +48,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onOpenBatchLocation,
   onBackupAssets,
   onSetSubjectCategory,
+  onSearchByPerson,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [previewErr, setPreviewErr] = useState(false);
@@ -355,22 +357,13 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
           )}
         </div>
 
-        {/* Subject Category (Local ML Classification + Manual Override) */}
+        {/* Subject Category */}
         {asset.mediaType !== "video" && (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
                 <ScanSearch className="w-3.5 h-3.5 text-blue-400" /> Subject
               </span>
-              {asset.subjectCategory && (
-                <span className="text-[10px] text-[var(--text-muted)]">
-                  {asset.subjectSource === "user"
-                    ? "Manual"
-                    : asset.subjectConfidence != null
-                    ? `ML · ${Math.round(asset.subjectConfidence * 100)}%`
-                    : "ML"}
-                </span>
-              )}
             </div>
             <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] space-y-2 text-[11px]">
               <div className="flex items-center justify-between">
@@ -410,13 +403,19 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
         {asset.peopleNames.length > 0 && (
           <div className="space-y-1.5">
             <div className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
-              <Users className="w-3.5 h-3.5" /> People
+              <Users className="w-3.5 h-3.5 text-rose-400" /> People
             </div>
             <div className="flex flex-wrap gap-1.5">
               {asset.peopleNames.map((p) => (
-                <span key={p} className="px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300 text-[11px]">
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => onSearchByPerson?.(p)}
+                  title={`Search all photos of ${p}`}
+                  className="px-2.5 py-0.5 rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-[11px] font-medium transition"
+                >
                   {p}
-                </span>
+                </button>
               ))}
             </div>
           </div>
