@@ -1328,13 +1328,20 @@ export default function App() {
       pageSize: 10000,
       maxPages: quickFirstPageOnly ? 1 : Number.POSITIVE_INFINITY,
       shouldCancel: isStale,
-      onPage: (accumulated) => {
+      onPage: (accumulated, done) => {
         if (isStale()) return;
         startTransition(() => {
           setAssets((prev) => [
             ...accumulated,
             ...(tList != null ? tList : prev.filter((p) => p.isTrashed)),
           ]);
+          if (done && !quickFirstPageOnly) {
+            const liveIds = new Set(accumulated.map((a) => a.id));
+            setSelectedIds((prev) => {
+              const filtered = prev.filter((id) => liveIds.has(id));
+              return filtered.length === prev.length ? prev : filtered;
+            });
+          }
         });
       },
     });
@@ -1351,11 +1358,34 @@ export default function App() {
     desktopApi.getImportStatus().then((st) => {
       if (st && !st.done) setImportProgress(st);
     });
+    let fsDebounceTimer: number | null = null;
     subscribeFsDeltas(() => {
-      refreshFromNative(false, false);
+      if (fsDebounceTimer !== null) window.clearTimeout(fsDebounceTimer);
+      fsDebounceTimer = window.setTimeout(() => {
+        fsDebounceTimer = null;
+        refreshFromNative(false, false);
+      }, 250);
     }).then((fn) => {
       cleanupFs = fn;
     });
+
+    // Reconcile files removed outside the app (e.g. Explorer, Finder, NAS shares) when returning to the window
+    let lastFocusReconcileAt = 0;
+    const onWindowFocus = () => {
+      if (!isTauriRuntime()) return;
+      const now = Date.now();
+      if (now - lastFocusReconcileAt < 10_000) return;
+      lastFocusReconcileAt = now;
+      desktopApi
+        .reconcileMissingFiles()
+        .then((pruned) => {
+          if (pruned > 0) {
+            refreshFromNative(false, false);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onWindowFocus);
     subscribeScanProgress((evt) => {
       setScanProgress(evt);
       const now = Date.now();
@@ -1406,6 +1436,8 @@ export default function App() {
       cleanupImport = fn;
     });
     return () => {
+      if (fsDebounceTimer !== null) window.clearTimeout(fsDebounceTimer);
+      window.removeEventListener("focus", onWindowFocus);
       cleanupFs();
       cleanupScan();
       cleanupThumbs();

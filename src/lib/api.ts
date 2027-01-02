@@ -893,6 +893,11 @@ export const desktopApi = {
       backupSourceDir,
     });
   },
+
+  async reconcileMissingFiles(): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke<number>("library_reconcile_missing");
+  },
 };
 
 export function backupProviderLabel(provider?: CloudBackupProvider | string | null): string {

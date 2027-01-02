@@ -2232,11 +2232,13 @@ pub fn assets_trash_execute(
     if !req.confirmed_by_user {
         return Err("Deletion blocked: explicit user approval is required.".to_string());
     }
+    let _watcher_pause = state.watcher.pause_guard();
 
     let mut trashed_count = 0usize;
     let mut reclaimed_bytes = 0i64;
     let mut used_in_app_trash = 0usize;
     let mut used_os_recycle_bin = 0usize;
+    let mut deleted_asset_ids: Vec<String> = Vec::new();
 
     for id in &req.asset_ids {
         let row: Result<(String, String, i64), _> = {
@@ -2253,6 +2255,9 @@ pub fn assets_trash_execute(
         };
         let src = Path::new(&fp);
         if !src.exists() {
+            // File was already removed from disk: prune its stale row from the index cleanly
+            deleted_asset_ids.push(id.clone());
+            trashed_count += 1;
             continue;
         }
 
@@ -2278,11 +2283,14 @@ pub fn assets_trash_execute(
             reclaimed_bytes += sz;
         } else if trash::delete(src).is_ok() {
             used_os_recycle_bin += 1;
-            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-            let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+            deleted_asset_ids.push(id.clone());
             trashed_count += 1;
             reclaimed_bytes += sz;
         }
+    }
+
+    if !deleted_asset_ids.is_empty() {
+        let _ = state.db.delete_assets_cleanup(&deleted_asset_ids);
     }
 
     Ok(TrashExecuteResult {
@@ -2296,6 +2304,7 @@ pub fn assets_trash_execute(
 /// F23: Restore items from In-App Trash back to their original paths.
 #[tauri::command]
 pub fn trash_restore(state: State<'_, AppState>, asset_ids: Vec<String>) -> Result<usize, String> {
+    let _watcher_pause = state.watcher.pause_guard();
     let mut restored = 0usize;
     for id in &asset_ids {
         let row: Result<(String, Option<String>), _> = {
@@ -2346,13 +2355,12 @@ pub fn trash_empty(state: State<'_, AppState>, confirmed_by_user: bool) -> Resul
         collected
     };
 
-    let mut purged = 0usize;
+    let mut purged_ids = Vec::with_capacity(rows.len());
     for (id, fp) in rows {
         let _ = fs::remove_file(&fp);
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
-        purged += 1;
+        purged_ids.push(id);
     }
+    let purged = state.db.delete_assets_cleanup(&purged_ids)?;
     Ok(purged)
 }
 
@@ -4197,7 +4205,9 @@ pub async fn assets_execute_batch_rename(
     start_seq: Option<usize>,
 ) -> Result<BatchRenameExecuteResult, String> {
     let db = Arc::clone(&state.db);
+    let watcher = Arc::clone(&state.watcher);
     tauri::async_runtime::spawn_blocking(move || {
+        let _watcher_pause = watcher.pause_guard();
         let items = build_rename_preview(&db, &asset_ids, &template, start_seq.unwrap_or(1))?;
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -4313,7 +4323,9 @@ pub async fn assets_undo_batch_rename(
     batch_id: String,
 ) -> Result<usize, String> {
     let db = Arc::clone(&state.db);
+    let watcher = Arc::clone(&state.watcher);
     tauri::async_runtime::spawn_blocking(move || {
+        let _watcher_pause = watcher.pause_guard();
         let rows: Vec<(String, String, String, Option<String>, Option<String>)> = {
             let conn = db.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
@@ -4659,7 +4671,9 @@ pub async fn library_resort_folder(
     dry_run: bool,
 ) -> Result<FolderResortResult, String> {
     let db = Arc::clone(&state.db);
+    let watcher = Arc::clone(&state.watcher);
     tauri::async_runtime::spawn_blocking(move || {
+        let _watcher_pause = if !dry_run { Some(watcher.pause_guard()) } else { None };
         let src_root = PathBuf::from(&source_folder);
         let dst_root = PathBuf::from(&target_root);
         if !src_root.exists() {
@@ -5207,4 +5221,14 @@ pub async fn archive_restore_from_backup(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Fast non-blocking reconciliation that prunes indexed assets whose files have been removed on disk
+/// across all currently online library folders (offline / disconnected drives are preserved untouched).
+#[tauri::command]
+pub async fn library_reconcile_missing(state: State<'_, AppState>) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.reconcile_removed_files())
+        .await
+        .map_err(|e| e.to_string())?
 }

@@ -503,10 +503,10 @@ pub fn run() {
                 let _ = win.maximize();
             }
 
-            // Auto-start OS-native watchers for all previously added folders
+            // Auto-start OS-native watchers for all previously added online folders
             if let Ok(folders) = db.list_folders() {
                 for f in folders {
-                    if f.watch_enabled && f.status == "active" {
+                    if f.watch_enabled && f.status != "offline" {
                         let _ = watcher.watch_folder(
                             app.handle().clone(),
                             Arc::clone(&db),
@@ -518,10 +518,22 @@ pub fn run() {
                 }
             }
 
-            // Quietly backfill missing video durations + thumbnails after initial UI load settles
+            // Immediately reconcile removed files on startup + quietly backfill durations, thumbs & visual index
             let db_backfill = Arc::clone(&db);
             let app_backfill = app.handle().clone();
             std::thread::spawn(move || {
+                if let Ok(pruned) = db_backfill.reconcile_removed_files() {
+                    if pruned > 0 {
+                        let _ = app_backfill.emit(
+                            "library://fs-delta",
+                            crate::models::FsDeltaEvent {
+                                event_type: "deleted".to_string(),
+                                folder_id: String::new(),
+                                paths: Vec::new(),
+                            },
+                        );
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 if db_backfill.backfill_missing_video_durations() > 0 {
                     let _ = app_backfill.emit(
@@ -651,6 +663,7 @@ pub fn run() {
             commands::archive_health_summary,
             commands::archive_health_scrub,
             commands::archive_restore_from_backup,
+            commands::library_reconcile_missing,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");
