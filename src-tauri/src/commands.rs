@@ -2527,6 +2527,496 @@ pub fn stats_get(state: State<'_, AppState>) -> Result<LibraryStats, String> {
     })
 }
 
+#[cfg(target_os = "windows")]
+mod win32_storage {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::windows::ffi::OsStrExt;
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+        fn GetVolumeInformationW(
+            lpRootPathName: *const u16,
+            lpVolumeNameBuffer: *mut u16,
+            nVolumeNameSize: u32,
+            lpVolumeSerialNumber: *mut u32,
+            lpMaximumComponentLength: *mut u32,
+            lpFileSystemFlags: *mut u32,
+            lpFileSystemNameBuffer: *mut u16,
+            nFileSystemNameSize: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn extract_drive_root(path_str: &str) -> Option<String> {
+        let trimmed = path_str.trim();
+        let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
+        }
+        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+            let norm = trimmed.replace('/', "\\");
+            let rest = norm.trim_start_matches('\\');
+            let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+            if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+                return Some(format!("\\\\{}\\{}\\", server, share));
+            }
+        }
+        None
+    }
+
+    fn query_disk_space(root: &str) -> Option<(u64, u64)> {
+        let wide = to_wide_null(root);
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free)
+        };
+        if ok != 0 && total > 0 {
+            Some((total, avail.min(total)))
+        } else {
+            None
+        }
+    }
+
+    fn query_volume_label(root: &str) -> Option<String> {
+        let wide = to_wide_null(root);
+        let mut vol_buf = [0u16; 260];
+        let mut fs_buf = [0u16; 64];
+        let mut serial: u32 = 0;
+        let mut max_comp: u32 = 0;
+        let mut flags: u32 = 0;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+                &mut serial,
+                &mut max_comp,
+                &mut flags,
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+        let name = String::from_utf16_lossy(&vol_buf[..end]).trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    pub fn collect_system_storage(
+        folders: &[LibraryFolder],
+        data_dir: &Path,
+    ) -> SystemStorageInfo {
+        let mut library_by_root: HashMap<String, Vec<String>> = HashMap::new();
+        let mut unc_roots: Vec<String> = Vec::new();
+        let mut seen_unc: HashSet<String> = HashSet::new();
+
+        for f in folders {
+            if let Some(root) = extract_drive_root(&f.root_path) {
+                let key = root.to_ascii_lowercase();
+                library_by_root.entry(key.clone()).or_default().push(f.name.clone());
+                if root.starts_with("\\\\") && seen_unc.insert(key) {
+                    unc_roots.push(root);
+                }
+            }
+        }
+
+        let data_root_key = extract_drive_root(&data_dir.to_string_lossy())
+            .map(|r| r.to_ascii_lowercase());
+
+        let mut drives: Vec<DriveStorageInfo> = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for bit in 0..26u32 {
+            if (mask & (1 << bit)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let root = format!("{}:\\", letter);
+            let key = root.to_ascii_lowercase();
+            let lib_folders = library_by_root.get(&key).cloned().unwrap_or_default();
+            let is_lib = !lib_folders.is_empty();
+            let is_data_drive = data_root_key.as_deref() == Some(key.as_str());
+
+            // Skip legacy floppy drive letters unless explicitly used by library/data
+            if matches!(letter, 'A' | 'B') && !is_lib && !is_data_drive {
+                continue;
+            }
+
+            let wide_root = to_wide_null(&root);
+            let dtype = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+            let include = dtype == DRIVE_FIXED || is_lib || is_data_drive;
+            if !include {
+                continue;
+            }
+
+            if let Some((total_bytes, available_bytes)) = query_disk_space(&root) {
+                let default_name = match dtype {
+                    DRIVE_REMOVABLE => "External Drive",
+                    DRIVE_REMOTE => "Network Drive",
+                    _ => "Local Disk",
+                };
+                let label = match query_volume_label(&root) {
+                    Some(v) => format!("{} ({}:)", v, letter),
+                    None => format!("{} ({}:)", default_name, letter),
+                };
+                drives.push(DriveStorageInfo {
+                    id: root.clone(),
+                    label,
+                    mount_path: root,
+                    total_bytes,
+                    available_bytes,
+                    used_bytes: total_bytes.saturating_sub(available_bytes),
+                    is_library_drive: is_lib,
+                    is_removable: dtype == DRIVE_REMOVABLE,
+                    library_folder_names: lib_folders,
+                });
+            }
+        }
+
+        // Also include any mounted UNC network shares configured as library folders
+        for root in unc_roots {
+            let key = root.to_ascii_lowercase();
+            let lib_folders = library_by_root.get(&key).cloned().unwrap_or_default();
+            if let Some((total_bytes, available_bytes)) = query_disk_space(&root) {
+                let clean = root.trim_end_matches('\\').to_string();
+                drives.push(DriveStorageInfo {
+                    id: root.clone(),
+                    label: clean,
+                    mount_path: root,
+                    total_bytes,
+                    available_bytes,
+                    used_bytes: total_bytes.saturating_sub(available_bytes),
+                    is_library_drive: true,
+                    is_removable: false,
+                    library_folder_names: lib_folders,
+                });
+            }
+        }
+
+        drives.sort_by(|a, b| {
+            b.is_library_drive
+                .cmp(&a.is_library_drive)
+                .then_with(|| a.mount_path.cmp(&b.mount_path))
+        });
+
+        let total_bytes: u64 = drives.iter().map(|d| d.total_bytes).sum();
+        let available_bytes: u64 = drives.iter().map(|d| d.available_bytes).sum();
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+
+        let has_lib_drives = drives.iter().any(|d| d.is_library_drive);
+        let (library_drives_total_bytes, library_drives_available_bytes) = if has_lib_drives {
+            (
+                drives
+                    .iter()
+                    .filter(|d| d.is_library_drive)
+                    .map(|d| d.total_bytes)
+                    .sum(),
+                drives
+                    .iter()
+                    .filter(|d| d.is_library_drive)
+                    .map(|d| d.available_bytes)
+                    .sum(),
+            )
+        } else {
+            (total_bytes, available_bytes)
+        };
+
+        SystemStorageInfo {
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            library_drives_total_bytes,
+            library_drives_available_bytes,
+            drives,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod unix_storage {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    struct DfEntry {
+        fs_name: String,
+        total_bytes: u64,
+        available_bytes: u64,
+        mount_point: String,
+    }
+
+    fn parse_df_kp_line(line: &str) -> Option<DfEntry> {
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if start < i {
+                spans.push((start, i, &line[start..i]));
+            }
+        }
+        if spans.len() < 5 {
+            return None;
+        }
+        // Locate the capacity percentage token (e.g. "42%") preceded by 3 integer KB columns:
+        // [total_kb, used_kb, avail_kb, pct%, mount_point...]
+        for idx in 3..spans.len() {
+            let tok = spans[idx].2;
+            let is_pct = tok.ends_with('%')
+                && tok.len() >= 2
+                && tok[..tok.len() - 1].chars().all(|c| c.is_ascii_digit());
+            if !is_pct {
+                continue;
+            }
+            let Ok(total_kb) = spans[idx - 3].2.parse::<u64>() else {
+                continue;
+            };
+            let Ok(_used_kb) = spans[idx - 2].2.parse::<u64>() else {
+                continue;
+            };
+            let Ok(avail_kb) = spans[idx - 1].2.parse::<u64>() else {
+                continue;
+            };
+            let mount_point = line[spans[idx].1..].trim().to_string();
+            if mount_point.is_empty() || total_kb == 0 {
+                continue;
+            }
+            let fs_name = line[..spans[idx - 3].0].trim().to_string();
+            let total_bytes = total_kb.saturating_mul(1024);
+            let available_bytes = avail_kb.saturating_mul(1024).min(total_bytes);
+            return Some(DfEntry {
+                fs_name,
+                total_bytes,
+                available_bytes,
+                mount_point,
+            });
+        }
+        None
+    }
+
+    fn query_df_path(path: &Path) -> Option<DfEntry> {
+        let output = Command::new("df").arg("-kP").arg(path).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().skip(1) {
+            if let Some(entry) = parse_df_kp_line(line) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn is_virtual_fs(fs_name: &str, mount_point: &str) -> bool {
+        if mount_point == "/" {
+            return false;
+        }
+        let lower = fs_name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "tmpfs" | "devtmpfs" | "proc" | "sysfs" | "devfs" | "squashfs" | "cgroup" | "cgroup2"
+        ) || mount_point.starts_with("/proc")
+            || mount_point.starts_with("/sys")
+            || mount_point.starts_with("/dev")
+            || mount_point.starts_with("/run")
+            || mount_point.starts_with("/snap")
+    }
+
+    pub fn collect_system_storage(
+        folders: &[LibraryFolder],
+        data_dir: &Path,
+    ) -> SystemStorageInfo {
+        let mut by_dev: HashMap<u64, DriveStorageInfo> = HashMap::new();
+        let mut seen_mounts: HashSet<String> = HashSet::new();
+
+        let mut register_path = |path: &Path, lib_folder_name: Option<&str>, force_include: bool| {
+            let Ok(meta) = fs::metadata(path) else {
+                return;
+            };
+            let dev_id = meta.dev();
+            if let Some(existing) = by_dev.get_mut(&dev_id) {
+                if let Some(name) = lib_folder_name {
+                    existing.is_library_drive = true;
+                    if !existing.library_folder_names.iter().any(|n| n == name) {
+                        existing.library_folder_names.push(name.to_string());
+                    }
+                }
+                return;
+            }
+            let Some(entry) = query_df_path(path) else {
+                return;
+            };
+            if !force_include && is_virtual_fs(&entry.fs_name, &entry.mount_point) {
+                return;
+            }
+            if !seen_mounts.insert(entry.mount_point.clone()) {
+                return;
+            }
+            let label = if entry.mount_point == "/" {
+                if cfg!(target_os = "macos") {
+                    "Macintosh HD (/)".to_string()
+                } else {
+                    "System Volume (/)".to_string()
+                }
+            } else {
+                Path::new(&entry.mount_point)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("{} ({})", n, entry.mount_point))
+                    .unwrap_or_else(|| entry.mount_point.clone())
+            };
+            let is_removable = entry.mount_point.starts_with("/Volumes/")
+                || entry.mount_point.starts_with("/media/")
+                || entry.mount_point.starts_with("/run/media/")
+                || entry.mount_point.starts_with("/mnt/");
+            let lib_names = lib_folder_name
+                .map(|n| vec![n.to_string()])
+                .unwrap_or_default();
+            by_dev.insert(
+                dev_id,
+                DriveStorageInfo {
+                    id: entry.mount_point.clone(),
+                    label,
+                    mount_path: entry.mount_point,
+                    total_bytes: entry.total_bytes,
+                    available_bytes: entry.available_bytes,
+                    used_bytes: entry.total_bytes.saturating_sub(entry.available_bytes),
+                    is_library_drive: lib_folder_name.is_some(),
+                    is_removable,
+                    library_folder_names: lib_names,
+                },
+            );
+        };
+
+        // 1. Register library folders first so their volumes are marked as library drives
+        for f in folders {
+            let p = Path::new(&f.root_path);
+            if p.exists() {
+                register_path(p, Some(&f.name), true);
+            }
+        }
+
+        // 2. Always include root volume & active data directory volume
+        register_path(Path::new("/"), None, true);
+        if data_dir.exists() {
+            register_path(data_dir, None, true);
+        }
+        let home_dir = Path::new("/home");
+        if home_dir.exists() {
+            register_path(home_dir, None, false);
+        }
+
+        // 3. Include mounted external/secondary volumes
+        let mut extra_bases = vec![PathBuf::from("/Volumes"), PathBuf::from("/mnt")];
+        if let Ok(user) = std::env::var("USER") {
+            extra_bases.push(PathBuf::from(format!("/media/{}", user)));
+            extra_bases.push(PathBuf::from(format!("/run/media/{}", user)));
+        }
+        for base in extra_bases {
+            if let Ok(entries) = fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        register_path(&p, None, false);
+                    }
+                }
+            }
+        }
+
+        let mut drives: Vec<DriveStorageInfo> = by_dev.into_values().collect();
+        drives.sort_by(|a, b| {
+            b.is_library_drive
+                .cmp(&a.is_library_drive)
+                .then_with(|| a.mount_path.cmp(&b.mount_path))
+        });
+
+        let total_bytes: u64 = drives.iter().map(|d| d.total_bytes).sum();
+        let available_bytes: u64 = drives.iter().map(|d| d.available_bytes).sum();
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+
+        let has_lib_drives = drives.iter().any(|d| d.is_library_drive);
+        let (library_drives_total_bytes, library_drives_available_bytes) = if has_lib_drives {
+            (
+                drives
+                    .iter()
+                    .filter(|d| d.is_library_drive)
+                    .map(|d| d.total_bytes)
+                    .sum(),
+                drives
+                    .iter()
+                    .filter(|d| d.is_library_drive)
+                    .map(|d| d.available_bytes)
+                    .sum(),
+            )
+        } else {
+            (total_bytes, available_bytes)
+        };
+
+        SystemStorageInfo {
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            library_drives_total_bytes,
+            library_drives_available_bytes,
+            drives,
+        }
+    }
+}
+
+/// Query real remaining system storage across deduplicated system & photo library drives.
+#[tauri::command]
+pub fn system_storage_get(state: State<'_, AppState>) -> Result<SystemStorageInfo, String> {
+    let folders = state.db.list_folders().unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        Ok(win32_storage::collect_system_storage(
+            &folders,
+            &state.db.data_dir,
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(unix_storage::collect_system_storage(
+            &folders,
+            &state.db.data_dir,
+        ))
+    }
+}
+
 /// F10: External Program Launch (Open With saved or user-chosen external application).
 #[tauri::command]
 pub fn external_program_launch(

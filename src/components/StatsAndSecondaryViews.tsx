@@ -1,120 +1,17 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import {
-  BarChart3,
   Users,
   FolderHeart,
   Trash2,
   RotateCcw,
   Plus,
-  Camera,
   Sparkles,
   ShieldAlert,
 } from "lucide-react";
 import { Album, Asset, PersonCluster } from "../types";
 import { formatBytes, getAssetMediaUrl } from "../lib/api";
 
-/* ================= STATISTICS DASHBOARD ================= */
-export const StatsDashboard: React.FC<{
-  assets: Asset[];
-}> = ({ assets }) => {
-  const active = useMemo(() => assets.filter((a) => !a.isTrashed), [assets]);
-  const totalBytes = useMemo(() => active.reduce((s, a) => s + a.fileSizeBytes, 0), [active]);
-  const rawCount = active.filter((a) => a.mediaType === "raw").length;
-  const jpegCount = active.filter((a) => a.mediaType === "jpeg" || a.mediaType === "image").length;
-  const videoCount = active.filter((a) => a.mediaType === "video").length;
-  const pct = (n: number) =>
-    active.length === 0 ? "0% of library" : `${Math.round((n / active.length) * 100)}% of library`;
-
-  const byCamera = useMemo(() => {
-    const map = new Map<string, number>();
-    active.forEach((a) => {
-      const k = a.exif?.cameraModel || "Unknown / Video";
-      map.set(k, (map.get(k) || 0) + 1);
-    });
-    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [active]);
-
-  const byLens = useMemo(() => {
-    const map = new Map<string, number>();
-    active.forEach((a) => {
-      const k = a.exif?.lensModel || "Unknown / N/A";
-      map.set(k, (map.get(k) || 0) + 1);
-    });
-    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [active]);
-
-  return (
-    <div className="p-6 overflow-y-auto h-full space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold flex items-center gap-2">
-            <BarChart3 className="w-5 h-5 text-blue-400" /> Photo &amp; Library Statistics
-          </h2>
-          <p className="text-xs text-[var(--text-secondary)]">
-            Overview of your library, storage size, cameras, and lenses
-          </p>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          { label: "Total Items", val: active.length.toLocaleString(), sub: formatBytes(totalBytes) },
-          { label: "RAW Files", val: rawCount.toLocaleString(), sub: pct(rawCount) },
-          { label: "Standard Photos", val: jpegCount.toLocaleString(), sub: pct(jpegCount) },
-          { label: "Videos", val: videoCount.toLocaleString(), sub: pct(videoCount) },
-        ].map((c) => (
-          <div key={c.label} className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
-            <div className="text-xs text-[var(--text-secondary)]">{c.label}</div>
-            <div className="text-2xl font-bold mt-1">{c.val}</div>
-            <div className="text-[11px] text-[var(--text-muted)] mt-1">{c.sub}</div>
-          </div>
-        ))}
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] flex items-center gap-1.5">
-            <Camera className="w-4 h-4" /> Cameras
-          </h3>
-          {byCamera.map(([name, count]) => (
-            <div key={name} className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span>{name}</span>
-                <span className="text-[var(--text-secondary)]">{count}</span>
-              </div>
-              <div className="h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-                <div
-                  className="h-full bg-blue-500 rounded-full"
-                  style={{ width: `${Math.max(6, (count / Math.max(1, active.length)) * 100)}%` }}
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="p-4 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-            Lenses
-          </h3>
-          {byLens.map(([name, count]) => (
-            <div key={name} className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="truncate pr-2">{name}</span>
-                <span className="text-[var(--text-secondary)]">{count}</span>
-              </div>
-              <div className="h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-                <div
-                  className="h-full bg-emerald-500 rounded-full"
-                  style={{ width: `${Math.max(6, (count / Math.max(1, active.length)) * 100)}%` }}
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-};
+export { AnalyticsDashboard as StatsDashboard } from "./AnalyticsDashboard";
 
 /* ================= PEOPLE VIEW ================= */
 export const PeopleView: React.FC<{

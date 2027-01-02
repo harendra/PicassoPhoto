@@ -176,6 +176,8 @@ export default function App() {
   const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
   const [selectedYear, setSelectedYear] = useState<string>("all");
+  const [pendingTimelineJumpDay, setPendingTimelineJumpDay] = useState<string | null>(null);
+  const [highlightedDayKey, setHighlightedDayKey] = useState<string | null>(null);
   const [activeScrollDate, setActiveScrollDate] = useState<VisibleDateInfo | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [qualityFilter, setQualityFilter] = useState<QualityTier | "all">("all");
@@ -1851,6 +1853,58 @@ export default function App() {
     timelineRef.current?.scrollToYear(year);
   };
 
+  const handleJumpToTimelineDate = useCallback(
+    (dayKey: string) => {
+      setActiveAlbum(null);
+      setSearchQuery("");
+      setMediaFilter("all");
+      setSelectedYear("all");
+      setViewMode("chronological");
+      setPendingTimelineJumpDay(dayKey);
+      setHighlightedDayKey(dayKey);
+    },
+    []
+  );
+
+  // Execute deferred Timeline jump once VirtualizedTimeline mounts and lays out dayGroups
+  useEffect(() => {
+    if (viewMode !== "chronological" || !pendingTimelineJumpDay) return;
+    const targetDay = pendingTimelineJumpDay;
+    const hasDay = dayGroups.some((g) => g.dayKey === targetDay);
+    if (!hasDay) {
+      setPendingTimelineJumpDay(null);
+      notify(`No photos found on ${targetDay}.`);
+      return;
+    }
+
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+    const tryJump = () => {
+      timelineRef.current?.scrollToDay(targetDay);
+    };
+    tryJump();
+    raf1 = window.requestAnimationFrame(() => {
+      tryJump();
+      raf2 = window.requestAnimationFrame(() => {
+        tryJump();
+        setPendingTimelineJumpDay(null);
+      });
+    });
+    return () => {
+      if (raf1 != null) window.cancelAnimationFrame(raf1);
+      if (raf2 != null) window.cancelAnimationFrame(raf2);
+    };
+  }, [viewMode, pendingTimelineJumpDay, dayGroups, notify]);
+
+  // Clear temporary emerald highlight on jumped-to date header after 3 seconds
+  useEffect(() => {
+    if (!highlightedDayKey) return;
+    const timer = window.setTimeout(() => {
+      setHighlightedDayKey((cur) => (cur === highlightedDayKey ? null : cur));
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [highlightedDayKey]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
       {/* ================= TOP WORKSPACE HEADER ================= */}
@@ -2040,7 +2094,7 @@ export default function App() {
               { id: "folders" as const, label: "Folder View", icon: Folder },
               { id: "map" as const, label: "Map", icon: MapIcon },
               { id: "albums" as const, label: "Albums", icon: FolderHeart },
-              { id: "stats" as const, label: "Statistics", icon: BarChart3 },
+              { id: "stats" as const, label: "Analytics", icon: BarChart3 },
               { id: "duplicates" as const, label: "Duplicates", icon: Copy },
               {
                 id: "trash" as const,
@@ -2257,7 +2311,11 @@ export default function App() {
               onOpenAsset={(a) => handleOpenAsset(a)}
             />
           ) : viewMode === "stats" ? (
-            <StatsDashboard assets={assets} />
+            <StatsDashboard
+              assets={assets}
+              folders={folders}
+              onJumpToDate={handleJumpToTimelineDate}
+            />
           ) : viewMode === "duplicates" ? (
             <DuplicatesView
               assets={assets}
@@ -2303,6 +2361,7 @@ export default function App() {
                 selectedIdSet={selectedIdSet}
                 backingUpIdSet={backingUpIds}
                 anchorAssetId={primarySelected?.id ?? null}
+                highlightedDayKey={viewMode === "chronological" ? highlightedDayKey : null}
                 layoutTrigger={metadataPanelOpen}
                 groupBursts={groupBursts}
                 showQualityBadges={viewMode === "folders" && showQualityBadges}
@@ -2676,25 +2735,29 @@ export default function App() {
           )}
         </div>
 
-        {/* Action Buttons */}
+        {/* Action Buttons — Resize / Export & Slideshow shown only on Timeline and Folder View */}
         <div className="flex items-center gap-1.5">
-          <button
-            disabled={selectedIds.length === 0 && trayIds.length === 0}
-            onClick={() => {
-              setExportTargetIds(null);
-              setShowExportModal(true);
-            }}
-            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" /> Resize / Export
-          </button>
-          <button
-            disabled={visibleAssets.length === 0}
-            onClick={() => visibleAssets[0] && handleOpenAsset(visibleAssets[0], true)}
-            className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
-          >
-            <Play className="w-3.5 h-3.5" /> Slideshow
-          </button>
+          {((viewMode === "chronological" && !activeAlbum) || viewMode === "folders") && (
+            <>
+              <button
+                disabled={selectedIds.length === 0 && trayIds.length === 0}
+                onClick={() => {
+                  setExportTargetIds(null);
+                  setShowExportModal(true);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" /> Resize / Export
+              </button>
+              <button
+                disabled={visibleAssets.length === 0}
+                onClick={() => visibleAssets[0] && handleOpenAsset(visibleAssets[0], true)}
+                className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 flex items-center gap-1"
+              >
+                <Play className="w-3.5 h-3.5" /> Slideshow
+              </button>
+            </>
+          )}
           {viewMode === "folders" && showQualityBadges && (
             <button
               onClick={() => {

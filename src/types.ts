@@ -380,3 +380,24 @@ export interface BackupProgressEvent {
   provider: CloudBackupProvider;
   done: boolean;
 }
+
+export interface DriveStorageInfo {
+  id: string;
+  label: string;
+  mountPath: string;
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  isLibraryDrive: boolean;
+  isRemovable: boolean;
+  libraryFolderNames: string[];
+}
+
+export interface SystemStorageInfo {
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  libraryDrivesTotalBytes: number;
+  libraryDrivesAvailableBytes: number;
+  drives: DriveStorageInfo[];
+}

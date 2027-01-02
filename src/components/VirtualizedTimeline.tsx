@@ -19,6 +19,7 @@ const MONTH_ABBR = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", 
 
 export interface VirtualizedTimelineHandle {
   scrollToYear: (year: string) => void;
+  scrollToDay: (dayKey: string) => boolean;
   scrollToTop: () => void;
   scrollToAsset: (assetId: string) => void;
 }
@@ -30,6 +31,7 @@ interface VirtualizedTimelineProps {
   selectedIdSet: Set<string>;
   backingUpIdSet?: Set<string>;
   anchorAssetId?: string | null;
+  highlightedDayKey?: string | null;
   layoutTrigger?: unknown;
   groupBursts: boolean;
   showQualityBadges: boolean;
@@ -45,6 +47,7 @@ type VirtualRow =
   | {
       kind: "header";
       key: string;
+      dayKey: string;
       year: string;
       monthNum: string;
       monthLabel: string;
@@ -82,6 +85,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       selectedIdSet,
       backingUpIdSet,
       anchorAssetId,
+      highlightedDayKey,
       layoutTrigger,
       groupBursts,
       showQualityBadges,
@@ -147,10 +151,11 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
       };
     }, []);
 
-    // Precompute virtual rows, year-offset map & O(1) asset-offset map whenever layout, width, or groups change
-    const { rows, totalHeight, yearOffsets, assetOffsets } = useMemo(() => {
+    // Precompute virtual rows, year/day-offset maps & O(1) asset-offset map whenever layout, width, or groups change
+    const { rows, totalHeight, yearOffsets, dayOffsets, assetOffsets } = useMemo(() => {
       const built: VirtualRow[] = [];
       const yOffsets = new Map<string, number>();
+      const dOffsets = new Map<string, number>();
       const aOffsets = new Map<string, { top: number; height: number }>();
       const containerW = viewport.width;
       let y = 0;
@@ -162,9 +167,11 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
         if (!yOffsets.has(grp.year)) {
           yOffsets.set(grp.year, y);
         }
+        dOffsets.set(grp.dayKey, y);
         built.push({
           kind: "header",
           key: `hdr-${grp.dayKey}`,
+          dayKey: grp.dayKey,
           year: grp.year,
           monthNum,
           monthLabel,
@@ -247,7 +254,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
         y += 14; // spacing between days
       }
 
-      return { rows: built, totalHeight: y, yearOffsets: yOffsets, assetOffsets: aOffsets };
+      return { rows: built, totalHeight: y, yearOffsets: yOffsets, dayOffsets: dOffsets, assetOffsets: aOffsets };
     }, [dayGroups, gridLayout, thumbSize, viewport.width]);
 
     // Synchronously anchor scroll position before paint whenever geometry reflows
@@ -345,6 +352,17 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
             });
           }
         },
+        scrollToDay(dayKey: string): boolean {
+          const offset = dayOffsets.get(dayKey);
+          const el = scrollRef.current;
+          if (offset == null || !el) return false;
+          const topSlotH = contentRef.current?.offsetTop || 0;
+          const targetTop = Math.max(0, Math.round(topSlotH + offset - 8));
+          el.scrollTop = targetTop;
+          liveScrollTopRef.current = el.scrollTop;
+          setScrollTop(el.scrollTop);
+          return true;
+        },
         scrollToTop() {
           if (scrollRef.current) {
             scrollRef.current.scrollTop = 0;
@@ -370,7 +388,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
           }
         },
       }),
-      [yearOffsets, assetOffsets]
+      [yearOffsets, dayOffsets, assetOffsets]
     );
 
     // Binary search visible row window [startIdx .. endIdx] in O(log N)
@@ -465,6 +483,7 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
         <div ref={contentRef} style={{ position: "relative", height: `${totalHeight}px`, width: "100%" }}>
           {visibleRows.map((row) => {
             if (row.kind === "header") {
+              const isHighlighted = highlightedDayKey === row.dayKey;
               return (
                 <div
                   key={row.key}
@@ -475,9 +494,16 @@ export const VirtualizedTimeline = React.forwardRef<VirtualizedTimelineHandle, V
                     right: 0,
                     height: `${row.height}px`,
                   }}
-                  className="flex items-center justify-between pt-2 pb-1"
+                  className={`flex items-center justify-between pt-2 pb-1 transition-colors ${
+                    isHighlighted
+                      ? "px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/45 shadow-sm"
+                      : ""
+                  }`}
                 >
-                  <h3 className="text-sm font-bold tracking-tight">{row.label}</h3>
+                  <h3 className="text-sm font-bold tracking-tight flex items-center gap-2">
+                    {isHighlighted && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
+                    <span>{row.label}</span>
+                  </h3>
                   <span className="text-[11px] text-[var(--text-muted)]">{row.count} items</span>
                 </div>
               );

@@ -588,6 +588,7 @@ pub fn run() {
             commands::folder_open_in_explorer,
             commands::assets_copy_to_folder,
             commands::stats_get,
+            commands::system_storage_get,
             commands::external_program_launch,
             commands::maintenance_enforce_cache,
             commands::maintenance_backup_catalog,

@@ -353,6 +353,31 @@ pub struct StatBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DriveStorageInfo {
+    pub id: String,
+    pub label: String,
+    pub mount_path: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub is_library_drive: bool,
+    pub is_removable: bool,
+    pub library_folder_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStorageInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub library_drives_total_bytes: u64,
+    pub library_drives_available_bytes: u64,
+    pub drives: Vec<DriveStorageInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DuplicateGroup {
     pub group_id: String,
     pub match_type: String,

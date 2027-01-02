@@ -17,6 +17,7 @@ import {
   OpenMediaFileResult,
   SetDataDirResult,
   StorageConfigInfo,
+  SystemStorageInfo,
   TrashPreview,
   UserSettings,
 } from "../types";
@@ -590,6 +591,11 @@ export const desktopApi = {
       return;
     }
     await tauriInvoke("backup_open_url", { url });
+  },
+
+  async getSystemStorage(): Promise<SystemStorageInfo | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<SystemStorageInfo>("system_storage_get");
   },
 };
 
