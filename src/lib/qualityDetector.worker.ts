@@ -6,7 +6,7 @@ import type { SubjectCategory } from "../types";
 import { classifyImageQuality } from "./qualityMetrics";
 import type { PixelBox, QualityEvaluationResult } from "./qualityMetrics";
 
-export const QUALITY_DETECTOR_MODEL_ID = "Xenova/owlvit-base-patch32";
+export const QUALITY_DETECTOR_MODEL_ID = "onnx-community/owlvit-base-patch32-ONNX";
 const FACE_CDN_MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model";
 
 export type QualityWorkerInbound =
@@ -270,7 +270,31 @@ async function hasUsableWebGpu(): Promise<boolean> {
   }
 }
 
-async function ensureOwlDetector(): Promise<{ detector: OwlDetectorFn; backend: "webgpu" | "wasm" }> {
+async function loadOwlOnDevice(
+  device: "webgpu" | "wasm",
+  onProgress?: (info: {
+    status?: string;
+    file?: string;
+    loaded?: number;
+    total?: number;
+    progress?: number;
+  }) => void
+): Promise<{ detector: OwlDetectorFn; backend: "webgpu" | "wasm" }> {
+  const det = (await pipeline("zero-shot-object-detection", QUALITY_DETECTOR_MODEL_ID, {
+    dtype: "q8",
+    device,
+    progress_callback: onProgress,
+  })) as unknown as OwlDetectorFn;
+  return { detector: det, backend: device };
+}
+
+async function ensureOwlDetector(
+  forceWasm = false
+): Promise<{ detector: OwlDetectorFn; backend: "webgpu" | "wasm" }> {
+  if (forceWasm && loadedOwl?.backend === "webgpu") {
+    loadedOwl = null;
+    owlPromise = null;
+  }
   if (loadedOwl) return loadedOwl;
   if (owlPromise) return owlPromise;
 
@@ -317,25 +341,16 @@ async function ensureOwlDetector(): Promise<{ detector: OwlDetectorFn; backend: 
 
     post({ type: "model-progress", phase: "loading", percent: 0 });
 
-    const loadOnDevice = async (device: "webgpu" | "wasm") => {
-      const det = (await pipeline("zero-shot-object-detection", QUALITY_DETECTOR_MODEL_ID, {
-        dtype: "q8",
-        device,
-        progress_callback: onProgress,
-      })) as unknown as OwlDetectorFn;
-      return { detector: det, backend: device };
-    };
-
-    const preferWebGpu = await hasUsableWebGpu();
+    const preferWebGpu = !forceWasm && (await hasUsableWebGpu());
     let engine: { detector: OwlDetectorFn; backend: "webgpu" | "wasm" };
     if (preferWebGpu) {
       try {
-        engine = await loadOnDevice("webgpu");
+        engine = await loadOwlOnDevice("webgpu", onProgress);
       } catch {
-        engine = await loadOnDevice("wasm");
+        engine = await loadOwlOnDevice("wasm", onProgress);
       }
     } else {
-      engine = await loadOnDevice("wasm");
+      engine = await loadOwlOnDevice("wasm", onProgress);
     }
 
     loadedOwl = engine;
@@ -347,6 +362,23 @@ async function ensureOwlDetector(): Promise<{ detector: OwlDetectorFn; backend: 
   });
 
   return owlPromise;
+}
+
+async function runOwlDetection(
+  image: RawImage,
+  labels: string[],
+  options: { threshold?: number; top_k?: number | null; percentage?: boolean }
+): Promise<OwlDetection[]> {
+  const engine = await ensureOwlDetector();
+  try {
+    return await engine.detector(image, labels, options);
+  } catch (err) {
+    if (engine.backend === "webgpu") {
+      const wasmEngine = await ensureOwlDetector(true);
+      return await wasmEngine.detector(image, labels, options);
+    }
+    throw err;
+  }
 }
 
 function normalizedDetToPixelBox(
@@ -426,7 +458,7 @@ async function locateSubjectAndEyesWithOwl(
   category: SubjectCategory,
   speciesFamily: string | null
 ): Promise<{ subjectBox: PixelBox | null; eyeBoxes: PixelBox[] }> {
-  const { detector } = await ensureOwlDetector();
+  await ensureOwlDetector();
   const fullRaw = new RawImage(rgba, width, height, 4).rgb();
 
   let pass1Labels: string[];
@@ -457,7 +489,7 @@ async function locateSubjectAndEyesWithOwl(
     bodyLabels = new Set(["person"]);
   }
 
-  const dets1 = await detector(fullRaw, pass1Labels, {
+  const dets1 = await runOwlDetection(fullRaw, pass1Labels, {
     threshold: 0.11,
     percentage: true,
   });
@@ -515,7 +547,7 @@ async function locateSubjectAndEyesWithOwl(
           ? ["animal eye", "eye"]
           : ["human eye", "eye"];
 
-      const dets2 = await detector(cropRaw, pass2Labels, {
+      const dets2 = await runOwlDetection(cropRaw, pass2Labels, {
         threshold: 0.13,
         percentage: true,
       });
@@ -597,20 +629,28 @@ async function evaluateAsset(
     eyeBoxes = human.eyeBoxes;
     // Fallback to open-vocabulary detector for side-profiles or distant people
     if (!subjectBox && eyeBoxes.length === 0) {
-      const fallback = await locateSubjectAndEyesWithOwl(rgba, width, height, "people", null);
-      subjectBox = fallback.subjectBox;
-      eyeBoxes = fallback.eyeBoxes;
+      try {
+        const fallback = await locateSubjectAndEyesWithOwl(rgba, width, height, "people", null);
+        subjectBox = fallback.subjectBox;
+        eyeBoxes = fallback.eyeBoxes;
+      } catch {
+        // Gracefully evaluate overall portrait sharpness if OWL-ViT is unavailable offline
+      }
     }
   } else if (subjectCategory === "birds" || subjectCategory === "animals") {
-    const located = await locateSubjectAndEyesWithOwl(
-      rgba,
-      width,
-      height,
-      subjectCategory,
-      speciesFamily
-    );
-    subjectBox = located.subjectBox;
-    eyeBoxes = located.eyeBoxes;
+    try {
+      const located = await locateSubjectAndEyesWithOwl(
+        rgba,
+        width,
+        height,
+        subjectCategory,
+        speciesFamily
+      );
+      subjectBox = located.subjectBox;
+      eyeBoxes = located.eyeBoxes;
+    } catch {
+      // Fall back to center-weighted subject sharpness rather than failing the photo
+    }
   }
 
   const evaluation = classifyImageQuality({

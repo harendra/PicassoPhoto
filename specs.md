@@ -2,6 +2,99 @@
 
 ## Change Log
 
+### 2027-01-02 20:05:04 +09:00
+- **Fixed Quality Detection Worker Session-Creation Failure & Rebuilt Windows Release Binaries**:
+  - **Root Cause**: `Xenova/owlvit-base-patch32` (`onnx/model_quantized.onnx`) downloaded from Hugging Face up to 99%, then failed `InferenceSession.create` in `onnxruntime-web@1.31.1` on both WebGPU and WASM with `ERROR_CODE: 9, ERROR_MESSAGE: Could not find an implementation for Cast(13) node with name '/class_head/Cast'`, triggering `"Quality detection paused due to an unexpected error. Click Retry to continue."` in `useQualityDetection.ts`.
+  - **Fix (`src/lib/qualityDetector.worker.ts`)**:
+    - Switched `QUALITY_DETECTOR_MODEL_ID` to `"onnx-community/owlvit-base-patch32-ONNX"` (Transformers.js v4 ONNX export verified end-to-end on both WebGPU and WASM in Edge/WebView2).
+    - Added `runOwlDetection` runtime fallback from `"webgpu"` to `"wasm"` if WebGPU inference throws after session initialization, plus graceful `try/catch` fallback in `evaluateAsset` so transient/offline detector errors fall back to subject sharpness instead of failing evaluation.
+  - **Fix (`src/lib/useQualityDetection.ts`)**:
+    - Tracked `owlReadyRef` separately from `modelReadyRef` so batches introducing `birds`/`animals` after an initial `people`/`landscape`-only run properly initialize OWL-ViT with download progress.
+    - Logged worker errors to `console.error` and surfaced concise diagnostic text on unexpected errors.
+  - Restored `src-tauri/gen/schemas/capabilities.json` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 25.87 MB (`27,131,392` bytes), SHA256: `50EDE7C531C0AD531448B31E990FDACDE09A082E14393559164D241F8AC64D8D`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 19.37 MB (`20,305,850` bytes), SHA256: `31E9273372A25A6B672785659EDB563E7F6F242C8E0D70E81FE1D268D11D38E9`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 20.72 MB (`21,729,280` bytes), SHA256: `A0B93C96B480E442586CF8C8A378DD767FB273D45FF421655BB9CF7915A9CE43`
+
+### 2027-01-02 19:31:00 +09:00
+- **Fixed Rust `E0597` Borrow-Drop Error & Rebuilt Windows Release Binaries (Commit `bdfb244` — "high to medium impact features added.")**:
+  - Fixed `error[E0597]: conn does not live long enough` in `src-tauri/src/commands.rs:4763` by adding a trailing semicolon after `if let Ok(tx) = conn.transaction() { ... };` so the temporary `Result<Transaction<'_>, _>` drops before `conn`.
+  - Rebuilt frontend (`tsc && vite build`, including `LibraryToolsModals.tsx` and `smartAlbums.ts`) and Rust Tauri backend + NSIS/MSI installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 25.87 MB (`27,131,392` bytes), SHA256: `004FD1B3F7B4218B706B218D072887E1BAF5596065111460484D124C32C9B830`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 19.36 MB (`20,304,573` bytes), SHA256: `367C85D7958254300093B3EB5EEFFE9E2D09A6E7A7F4889EAEEF942E8D6F34CE`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 20.72 MB (`21,729,280` bytes), SHA256: `1D6CA9E32C38BAF2DFC4B4BF83E27E9C01B80DA3F62A71455FCF9E19646A7365`
+
+### 2027-01-02 14:37:30 +09:00
+- **Rebuilt Windows Release Binaries (Commit `6602a8e` — "manual detection.")**:
+  - Unlocked output binary paths (`picasso-photo-manager.exe` and `WebView2Loader.dll`), rebuilt frontend (`tsc && vite build`), and built Rust Tauri backend + NSIS/MSI installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 25.61 MB (`26,856,448` bytes), SHA256: `C2E49E23305AD0663271F84A70D0C4C2EB642961CF2C52C5B090E87813199E8C`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 19.28 MB (`20,221,652` bytes), SHA256: `E8CA0DB131F2E15B71405185CC8A6459FDF7E822E6230F86DE1AC297A93F1248`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 20.62 MB (`21,618,688` bytes), SHA256: `2FA486E16407F4C7A27016228D38DA986AC573D0BE5AF08C32590F1CA5823858`
+
+### 2027-01-02 14:20:10 +09:00
+- **Rebuilt Windows Release Binaries (Commit `f1bd128` — "quality detection.")**:
+  - Unlocked output binary paths (`picasso-photo-manager.exe` and `WebView2Loader.dll`), rebuilt frontend (`tsc && vite build`, including `QualityOverviewPanel.tsx`, `qualityMetrics.ts`, and `qualityDetector.worker.ts`), and built Rust Tauri backend + NSIS/MSI installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 25.61 MB (`26,856,448` bytes), SHA256: `60A48AB3BDFE40C88582E76766F75B337C594BF7DF359B612B02D7F02AA1778E`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 19.29 MB (`20,222,689` bytes), SHA256: `1D2A5967A0B87249E18A5BC0BC29A3C11D392E19799FBA487BB0FD974EC3E910`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 20.62 MB (`21,618,688` bytes), SHA256: `8BBF17B73F871539D1E06A99BA99F199C4F825EDF67ADD8B112219CE8F080322`
+
+### 2027-01-02 13:58:50 +09:00
+- **Rebuilt Windows Release Binaries (Commit `de239fb` — "ML model for species detection.")**:
+  - Unlocked output binary paths (`picasso-photo-manager.exe` and `WebView2Loader.dll`), rebuilt frontend (`tsc && vite build`, including `WildlifeSpeciesPanel.tsx`, `speciesTaxonomy.ts`, and `speciesClassifier.worker.ts`), and built Rust Tauri backend + NSIS/MSI installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 25.14 MB (`26,364,928` bytes), SHA256: `487AD13B0404544BD88C86B27B2B7C7CE92254A6F7AD20E3DFA651D5DA566568`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 18.83 MB (`19,746,365` bytes), SHA256: `45FACAFC9CDE9C2A8B12F5A821A8F4B05F6C262EDE0AE4CF8C5453268C5B18BE`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 20.16 MB (`21,143,552` bytes), SHA256: `645149DB06A051011B775786AB76FEA2793C7BB202C2A49A12B514FBF50645B8`
+
+### 2027-01-02 13:37:15 +09:00
+- **Rebuilt Windows Release Binaries (Commit `2d62083` — "Added human detection")**:
+  - Installed newly added `@vladmandic/face-api` (`^1.7.15`) via `npm install --no-package-lock` to keep `package-lock.json` clean.
+  - Rebuilt frontend (`tsc && vite build`, including `PeopleFacesPanel.tsx`, `TitleBar.tsx`, and `faceDetector.worker.ts`) and Rust Tauri backend + installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 24.95 MB (`26,157,568` bytes), SHA256: `4174F3E509328F887CDFBDCFD437BB9A4E4FE0B9D5CF36EABFD94440604C5AF0`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 18.65 MB (`19,559,457` bytes), SHA256: `70F8F61E2E1638E99E140EF332A21476056CB114991F235056B58E8F24E54E78`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 19.98 MB (`20,951,040` bytes), SHA256: `61EEDC0EC38E7991A5E10758BCB3848611EBE411267CFF249D7D77BBDCCA659C`
+
+### 2027-01-02 13:02:40 +09:00
+- **Rebuilt Windows Release Binaries (Commit `9342af8` — "ML model for subject detection.")**:
+  - Rebuilt frontend (`tsc && vite build`, including `SubjectsView.tsx`, `subjectClassifier.worker.ts`, and ONNX Runtime WASM SIMD bundle) and Rust Tauri backend + installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 17.05 MB (`17,883,136` bytes), SHA256: `74C481FDFBA848A0AECD4AFF877D48FBB0B89DAC5874D6437F4A8BA880B40863`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 10.71 MB (`11,228,128` bytes), SHA256: `87E83DAC339F5B607A81688B1DE1F7233A6D20163849AC76E4E3E37BDB184343`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 12.12 MB (`12,709,888` bytes), SHA256: `33C604EA8EE98A427B22FBAE27D65FEB727E6FF008A2B8292D35F9DBE94C5481`
+
+### 2027-01-02 12:56:45 +09:00
+- **Cleaned Git Working Tree, Pulled `origin/main` (`9342af8` — "ML model for subject detection."), and Installed New Dependencies**:
+  - Discarded local Windows optional-dependency churn in `package-lock.json`, removed untracked `firebase-debug.log`, and fast-forwarded `main` (`b3d0905..9342af8`) while preserving `specs.md`.
+  - Installed newly added `@huggingface/transformers` (`^4.4.0`) via `npm install --no-package-lock` so `package-lock.json` stays clean in Git.
+
+### 2027-01-02 12:36:30 +09:00
+- **Rebuilt Windows Release Binaries (Commit `b3d0905` — "analytics")**:
+  - Unlocked output binary paths (`picasso-photo-manager.exe` and `WebView2Loader.dll`), rebuilt frontend (`tsc && vite build`, including `AnalyticsDashboard.tsx`), and built Rust Tauri backend + NSIS/MSI installers (`npm run tauri:build:win`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 11.98 MB (`12,559,360` bytes), SHA256: `E5BDFC8D52FD748E0C92A8596D07D83A58E0A8969CA30EF7E59025654E9F5AC6`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 5.60 MB (`5,868,879` bytes), SHA256: `CDCE0E36EF2B415E5A79B2F1F40AC168F487F1781858940A66431D88E7DC374C`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 7.05 MB (`7,397,376` bytes), SHA256: `F64DCEF2AB3CCFD3E9B9E22E7FF86BF63A24C86CCD203B98B839264C5978271C`
+
+### 2027-01-01 21:27:40 +09:00
+- **Rebuilt Windows Release Binaries (Commit `876395f` — "google loign")**:
+  - Rebuilt frontend (`tsc && vite build`) and Rust Tauri backend + installers (`npm run tauri:build:win`, including `build.rs` `.env.local` OAuth embedding).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 11.96 MB (`12,536,320` bytes), SHA256: `9A46699C66D8BA68F30B99E041DCF6170A552F96680E0EF749CB74F3827AE724`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 5.58 MB (`5,854,489` bytes), SHA256: `08A1DA1F4D25F0C6D57D942552F3B76D4D30A63CCE293E3792518078A753F132`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 7.04 MB (`7,380,992` bytes), SHA256: `278F55A97D96D6A524804C536DA3C0022E99CE8F65E32F1864227364A1A1BA3E`
+
+### 2027-01-01 20:51:55 +09:00
+- **Rebuilt Windows Release Binaries (Commit `2d9412e` — "online backup added.")**:
+  - Rebuilt frontend (`tsc && vite build`, including `SettingsView.tsx` and `CloudBackupIcons.tsx`) and Rust Tauri backend + installers (`npm run tauri:build:win`, including `cloud_backup.rs`).
+  - Restored `src-tauri/gen/schemas/` to `HEAD` after build to keep future `git pull` operations conflict-free.
+  - **Standalone Executable**: `src-tauri/target/release/picasso-photo-manager.exe` — 11.95 MB (`12,535,296` bytes), SHA256: `9013ED89A66F059C04F915DCDEA32F2AD3FB1DE9C42728D53B624C1FFA3BD740`
+  - **NSIS Installer (`.exe`)**: `src-tauri/target/release/bundle/nsis/Picasso Photo Manager_1.0.0_x64-setup.exe` — 5.58 MB (`5,852,958` bytes), SHA256: `F7C802227A26735979162E3B90F1280EDF9ED3D20FDCB11F7910C665B3B31D72`
+  - **WiX Installer (`.msi`)**: `src-tauri/target/release/bundle/msi/Picasso Photo Manager_1.0.0_x64_en-US.msi` — 7.04 MB (`7,380,992` bytes), SHA256: `3C0B10CBFB217F488D23AF8813152E46FD1B3AFDF646E59A1C603331B9EDAD0A`
+
 ### 2027-01-01 19:30:40 +09:00
 - **Camera Import Copy Benchmark (`F:\DCIM` Nikon Z 8 USB exFAT Card -> `D:\Photos3` WD 6 TB SATA HDD)**:
   - Tested 17 configurations across cold uncached `.NEF` slices, sustained physical disk flushes (`sync_data()`), and cached/fast transfers:

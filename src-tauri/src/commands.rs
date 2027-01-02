@@ -4760,7 +4760,7 @@ pub async fn library_resort_folder(
                     );
                 }
                 let _ = tx.commit();
-            }
+            };
         }
 
         Ok(FolderResortResult {

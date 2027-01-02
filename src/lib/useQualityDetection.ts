@@ -125,6 +125,8 @@ export function useQualityDetection(opts: {
   const readyResolveRef = useRef<(() => void) | null>(null);
   const readyRejectRef = useRef<((err: Error) => void) | null>(null);
   const modelReadyRef = useRef<boolean>(false);
+  const owlReadyRef = useRef<boolean>(false);
+  const pendingNeedOwlRef = useRef<boolean>(false);
   const backendRef = useRef<"webgpu" | "wasm" | null>(null);
 
   const runTokenRef = useRef<number>(0);
@@ -152,6 +154,9 @@ export function useQualityDetection(opts: {
         }));
       } else if (msg.type === "ready") {
         modelReadyRef.current = true;
+        if (pendingNeedOwlRef.current) {
+          owlReadyRef.current = true;
+        }
         backendRef.current = msg.backend;
         setProgress((prev) => ({
           ...prev,
@@ -200,9 +205,10 @@ export function useQualityDetection(opts: {
 
   const ensureModelInitialized = useCallback(
     async (needObjectDetector: boolean) => {
-      if (modelReadyRef.current) return;
+      if (modelReadyRef.current && (!needObjectDetector || owlReadyRef.current)) return;
       const worker = ensureWorker();
       const faceModelBaseUrl = getLocalFaceModelBaseUrl();
+      pendingNeedOwlRef.current = needObjectDetector;
       await new Promise<void>((resolve, reject) => {
         readyResolveRef.current = resolve;
         readyRejectRef.current = reject;
@@ -493,9 +499,10 @@ export function useQualityDetection(opts: {
           passiveFailedOnceRef.current = true;
         }
         const msg = err instanceof Error ? err.message : String(err);
+        console.error("[QualityDetection] Worker error:", err);
         const friendly = /fetch|network|failed to load|offline|ERR_/i.test(msg)
           ? "Quality detection could not start. Check your internet connection and try again."
-          : "Quality detection paused due to an unexpected error. Click Retry to continue.";
+          : `Quality detection paused due to an unexpected error (${msg.slice(0, 140)}). Click Retry to continue.`;
         setProgress((prev) => ({
           ...prev,
           phase: "error",
