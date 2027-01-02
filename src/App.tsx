@@ -1368,24 +1368,6 @@ export default function App() {
     }).then((fn) => {
       cleanupFs = fn;
     });
-
-    // Reconcile files removed outside the app (e.g. Explorer, Finder, NAS shares) when returning to the window
-    let lastFocusReconcileAt = 0;
-    const onWindowFocus = () => {
-      if (!isTauriRuntime()) return;
-      const now = Date.now();
-      if (now - lastFocusReconcileAt < 10_000) return;
-      lastFocusReconcileAt = now;
-      desktopApi
-        .reconcileMissingFiles()
-        .then((pruned) => {
-          if (pruned > 0) {
-            refreshFromNative(false, false);
-          }
-        })
-        .catch(() => {});
-    };
-    window.addEventListener("focus", onWindowFocus);
     subscribeScanProgress((evt) => {
       setScanProgress(evt);
       const now = Date.now();
@@ -1437,7 +1419,6 @@ export default function App() {
     });
     return () => {
       if (fsDebounceTimer !== null) window.clearTimeout(fsDebounceTimer);
-      window.removeEventListener("focus", onWindowFocus);
       cleanupFs();
       cleanupScan();
       cleanupThumbs();

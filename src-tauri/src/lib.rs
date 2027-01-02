@@ -518,10 +518,11 @@ pub fn run() {
                 }
             }
 
-            // Immediately reconcile removed files on startup + quietly backfill durations, thumbs & visual index
+            // Wait until initial UI & thumbnails have rendered instantaneously before running gentle background tasks
             let db_backfill = Arc::clone(&db);
             let app_backfill = app.handle().clone();
             std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(6));
                 if let Ok(pruned) = db_backfill.reconcile_removed_files() {
                     if pruned > 0 {
                         let _ = app_backfill.emit(
@@ -534,7 +535,6 @@ pub fn run() {
                         );
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
                 if db_backfill.backfill_missing_video_durations() > 0 {
                     let _ = app_backfill.emit(
                         "library://fs-delta",
@@ -549,16 +549,6 @@ pub fn run() {
                 let _ = db_backfill.backfill_missing_thumbnails(cancel, |asset_ids| {
                     let _ = app_backfill.emit("library://thumbs-updated", asset_ids);
                 });
-                if db_backfill.backfill_visual_index(4000) > 0 {
-                    let _ = app_backfill.emit(
-                        "library://fs-delta",
-                        crate::models::FsDeltaEvent {
-                            event_type: "modified".to_string(),
-                            folder_id: String::new(),
-                            paths: Vec::new(),
-                        },
-                    );
-                }
             });
 
             // Detect any JPEG/RAW/media file passed via OS "Open With" or command-line argument

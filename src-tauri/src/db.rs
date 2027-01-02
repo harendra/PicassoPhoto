@@ -13,6 +13,8 @@ use std::sync::{
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+static RECONCILE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
 pub struct Database {
     pub conn: Mutex<Connection>,
     pub thumb_conn: Mutex<Connection>,
@@ -3073,7 +3075,7 @@ impl Database {
         }
 
         let computed: Vec<(String, String, String)> = blobs
-            .par_iter()
+            .iter()
             .filter_map(|(id, bytes)| {
                 let (dhash, color) = media::compute_dhash_and_color_from_jpeg(bytes)?;
                 Some((id.clone(), dhash, color))
@@ -3113,7 +3115,7 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<SimilarAssetResult>, String> {
         // Ensure visual index has populated recent assets from thumbnails.db
-        let _ = self.backfill_visual_index(4000);
+        let _ = self.backfill_visual_index(1200);
 
         let target_info: (Option<String>, Option<String>, Option<String>) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -3407,6 +3409,19 @@ impl Database {
         {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let mut affected_bursts: HashSet<String> = HashSet::new();
+            {
+                let mut bg_stmt = tx
+                    .prepare_cached("SELECT burst_group_id FROM assets WHERE id = ?1")
+                    .map_err(|e| e.to_string())?;
+                for id in asset_ids {
+                    if let Ok(Some(Some(bg))) =
+                        bg_stmt.query_row(params![id], |r| r.get::<_, Option<String>>(0)).optional()
+                    {
+                        affected_bursts.insert(bg);
+                    }
+                }
+            }
             {
                 let mut stmt = tx
                     .prepare_cached("DELETE FROM assets WHERE id = ?1")
@@ -3416,18 +3431,28 @@ impl Database {
                 }
             }
             if deleted > 0 {
-                // Clean up burst groups that dropped below 2 remaining assets
-                let _ = tx.execute(
-                    "UPDATE burst_groups
-                     SET asset_count = (SELECT COUNT(*) FROM assets a WHERE a.burst_group_id = burst_groups.id AND a.is_trashed = 0)",
-                    [],
-                );
-                let _ = tx.execute(
-                    "UPDATE assets SET burst_group_id = NULL
-                     WHERE burst_group_id IN (SELECT id FROM burst_groups WHERE asset_count < 2)",
-                    [],
-                );
-                let _ = tx.execute("DELETE FROM burst_groups WHERE asset_count < 2", []);
+                // Only update burst groups that actually lost a member (O(affected), not full table!)
+                for bg_id in affected_bursts {
+                    let rem: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM assets WHERE burst_group_id = ?1 AND is_trashed = 0",
+                            params![&bg_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if rem < 2 {
+                        let _ = tx.execute(
+                            "UPDATE assets SET burst_group_id = NULL WHERE burst_group_id = ?1",
+                            params![&bg_id],
+                        );
+                        let _ = tx.execute("DELETE FROM burst_groups WHERE id = ?1", params![&bg_id]);
+                    } else {
+                        let _ = tx.execute(
+                            "UPDATE burst_groups SET asset_count = ?1 WHERE id = ?2",
+                            params![rem, &bg_id],
+                        );
+                    }
+                }
                 // Clean up unnamed people clusters with zero remaining face detections
                 let _ = tx.execute(
                     "DELETE FROM people
@@ -3464,35 +3489,92 @@ impl Database {
     }
 
     /// Remove indexed non-trashed assets matching any of the given removed file OR directory paths.
-    /// Uses cross-platform normalized path keys (handling Windows casing, slashes, and `\\?\` prefixes)
-    /// and automatically removes all descendant assets when an entire subfolder is deleted or moved away.
-    pub fn remove_assets_by_paths(&self, removed_paths: &[PathBuf]) -> Result<usize, String> {
-        let removed_keys: Vec<String> = removed_paths
-            .iter()
-            .filter(|p| !p.exists())
-            .map(|p| normalize_path_key(&p.to_string_lossy()))
-            .filter(|k| !k.is_empty())
-            .collect();
+    /// Uses fast O(log N) exact path lookup first, falling back to normalized / folder-descendant matching
+    /// scoped to `folder_id` so watcher events never full-scan the catalog or block thumbnail rendering.
+    pub fn remove_assets_by_paths(
+        &self,
+        folder_id: Option<&str>,
+        removed_paths: &[PathBuf],
+    ) -> Result<usize, String> {
+        let mut exact_candidates: Vec<String> = Vec::new();
+        let mut removed_keys: Vec<String> = Vec::new();
+        let mut dir_prefixes: Vec<String> = Vec::new();
+
+        for p in removed_paths {
+            if p.exists() {
+                continue;
+            }
+            // Fast-skip known non-media file extensions (e.g. .tmp, .db, .ini, .xmp, .log)
+            if p.extension().is_some() && media::classify_media(p).is_none() {
+                continue;
+            }
+            let raw = p.to_string_lossy().to_string();
+            let norm = normalize_path_key(&raw);
+            if norm.is_empty() {
+                continue;
+            }
+            exact_candidates.push(raw);
+            if p.extension().is_none() {
+                let pref = if norm.ends_with('/') {
+                    norm.clone()
+                } else {
+                    format!("{}/", norm)
+                };
+                dir_prefixes.push(pref);
+            }
+            removed_keys.push(norm);
+        }
+
         if removed_keys.is_empty() {
             return Ok(0);
         }
 
-        let removed_set: HashSet<&str> = removed_keys.iter().map(|s| s.as_str()).collect();
-        let dir_prefixes: Vec<String> = removed_keys
-            .iter()
-            .map(|k| if k.ends_with('/') { k.clone() } else { format!("{}/", k) })
-            .collect();
-
-        let matched_ids: Vec<String> = {
+        // Fast O(log N) path via UNIQUE index on `assets.file_path` when only media files were removed
+        let mut matched_ids: Vec<String> = Vec::new();
+        if dir_prefixes.is_empty() {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT id, file_path FROM assets WHERE is_trashed = 0")
+                .prepare_cached("SELECT id FROM assets WHERE file_path = ?1 AND is_trashed = 0")
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| e.to_string())?;
+            for raw in &exact_candidates {
+                if let Ok(Some(id)) = stmt.query_row(params![raw], |r| r.get::<_, String>(0)).optional() {
+                    matched_ids.push(id);
+                }
+            }
+            if matched_ids.len() == exact_candidates.len() {
+                drop(stmt);
+                drop(conn);
+                return self.delete_assets_cleanup(&matched_ids);
+            }
+        }
+
+        // Fallback for Windows casing / `\\?\` prefix differences or deleted subfolders (scoped to folder_id)
+        let removed_set: HashSet<&str> = removed_keys.iter().map(|s| s.as_str()).collect();
+        let matched_set: HashSet<String> = matched_ids.iter().cloned().collect();
+        let extra_ids: Vec<String> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let rows_vec: Vec<(String, String)> = if let Some(fid) = folder_id {
+                let mut stmt = conn
+                    .prepare("SELECT id, file_path FROM assets WHERE folder_id = ?1 AND is_trashed = 0")
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map(params![fid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT id, file_path FROM assets WHERE is_trashed = 0")
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            };
             let mut ids = Vec::new();
-            for (id, fp) in rows.flatten() {
+            for (id, fp) in rows_vec {
+                if matched_set.contains(&id) {
+                    continue;
+                }
                 let norm = normalize_path_key(&fp);
                 if removed_set.contains(norm.as_str())
                     || dir_prefixes.iter().any(|pref| norm.starts_with(pref))
@@ -3505,14 +3587,27 @@ impl Database {
             ids
         };
 
+        matched_ids.extend(extra_ids);
         self.delete_assets_cleanup(&matched_ids)
     }
 
-    /// Reconcile the SQLite catalog against disk across all currently online library folders,
-    /// pruning any indexed non-trashed assets whose files were removed outside the app
-    /// (e.g. while closed, via Explorer/Finder, or on NAS shares).
-    /// Offline / unplugged external drives (where `folder.root_path` does not exist) are never pruned.
+    /// Gently reconcile the SQLite catalog against disk across currently online library folders,
+    /// pruning any indexed non-trashed assets whose files were removed outside the app.
+    /// Runs sequentially with short yields (NEVER saturates the global Rayon pool used by `media://`
+    /// thumbnails) and strictly preserves offline/unplugged external drives.
     pub fn reconcile_removed_files(&self) -> Result<usize, String> {
+        if RECONCILE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        let res = self.reconcile_removed_files_inner();
+        RECONCILE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        res
+    }
+
+    fn reconcile_removed_files_inner(&self) -> Result<usize, String> {
         let online_folder_ids: Vec<String> = {
             let folders = self.list_folders()?;
             folders
@@ -3525,41 +3620,29 @@ impl Database {
             return Ok(0);
         }
 
-        let online_set: HashSet<String> = online_folder_ids.into_iter().collect();
-        let candidates: Vec<(String, String)> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare("SELECT id, folder_id, file_path FROM assets WHERE is_trashed = 0")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            rows.filter_map(|r| r.ok())
-                .filter(|(_, fid, _)| online_set.contains(fid))
-                .map(|(id, _, fp)| (id, fp))
-                .collect()
-        };
+        let mut missing_ids: Vec<String> = Vec::new();
+        for fid in &online_folder_ids {
+            let candidates: Vec<(String, String)> = {
+                let conn = self.conn.lock().map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare("SELECT id, file_path FROM assets WHERE folder_id = ?1 AND is_trashed = 0")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![fid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
 
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let missing_ids: Vec<String> = candidates
-            .into_par_iter()
-            .filter_map(|(id, fp)| {
+            // Gentle sequential check with yields every 400 files so disk I/O and Rayon stay 100% free for thumbnails
+            for (idx, (id, fp)) in candidates.into_iter().enumerate() {
                 if !Path::new(&fp).exists() {
-                    Some(id)
-                } else {
-                    None
+                    missing_ids.push(id);
                 }
-            })
-            .collect();
+                if idx % 400 == 399 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
 
         if missing_ids.is_empty() {
             return Ok(0);
