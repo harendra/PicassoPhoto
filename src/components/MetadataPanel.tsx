@@ -14,6 +14,8 @@ import {
   ExternalLink,
   RefreshCw,
   ScanSearch,
+  Pencil,
+  Check,
 } from "lucide-react";
 import { Asset, CloudBackupProvider, QualityTier, SubjectCategory } from "../types";
 import { backupProviderLabel, desktopApi, formatBytes, getAssetMediaUrl } from "../lib/api";
@@ -33,6 +35,8 @@ interface MetadataPanelProps {
   onOpenBatchLocation?: () => void;
   onBackupAssets?: (assetIds: string[]) => void;
   onSetSubjectCategory?: (category: SubjectCategory) => void;
+  onSetSpeciesTag?: (speciesName: string) => void;
+  onSearchBySpecies?: (speciesName: string, category: "birds" | "animals") => void;
   onSearchByPerson?: (personName: string) => void;
 }
 
@@ -48,9 +52,13 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onOpenBatchLocation,
   onBackupAssets,
   onSetSubjectCategory,
+  onSetSpeciesTag,
+  onSearchBySpecies,
   onSearchByPerson,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
+  const [editingSpecies, setEditingSpecies] = useState(false);
+  const [speciesDraft, setSpeciesDraft] = useState("");
   const [previewErr, setPreviewErr] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
@@ -58,7 +66,9 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
     setPreviewErr(false);
     setRetryCount(0);
     setEditingLocation(false);
-  }, [asset?.id]);
+    setEditingSpecies(false);
+    setSpeciesDraft(asset?.speciesName || "");
+  }, [asset?.id, asset?.speciesName]);
 
   useEffect(() => {
     if (selectedCount > 1) {
@@ -393,6 +403,113 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
                       </button>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Bird & Animal Species / Family Tag */}
+              {(asset.subjectCategory === "birds" || asset.subjectCategory === "animals") && (
+                <div className="pt-2 mt-1 border-t border-[var(--border-subtle)] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      {asset.speciesLevel === "family" ? "Wildlife Family" : "Species"}
+                    </span>
+                    {onSetSpeciesTag && !editingSpecies && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSpeciesDraft(asset.speciesName || "");
+                          setEditingSpecies(true);
+                        }}
+                        className="text-[10px] text-blue-400 hover:underline flex items-center gap-0.5"
+                      >
+                        <Pencil className="w-2.5 h-2.5" /> {asset.speciesName ? "Edit" : "Add"}
+                      </button>
+                    )}
+                  </div>
+
+                  {editingSpecies ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onSetSpeciesTag?.(speciesDraft);
+                        setEditingSpecies(false);
+                      }}
+                      className="flex items-center gap-1"
+                    >
+                      <input
+                        value={speciesDraft}
+                        onChange={(e) => setSpeciesDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setEditingSpecies(false);
+                          }
+                        }}
+                        placeholder="e.g. Warbler, California Gull..."
+                        autoFocus
+                        className="flex-1 min-w-0 bg-[var(--bg-panel)] border border-blue-500 rounded-md px-2 py-1 text-[11px] outline-none"
+                      />
+                      <button
+                        type="submit"
+                        title="Save species tag"
+                        className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shrink-0"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingSpecies(false)}
+                        title="Cancel"
+                        className="p-1 rounded-md bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </form>
+                  ) : asset.speciesName ? (
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSearchBySpecies?.(
+                              asset.speciesName!,
+                              asset.subjectCategory as "birds" | "animals"
+                            )
+                          }
+                          title={`View all ${asset.speciesName} photos in Timeline`}
+                          className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold transition ${
+                            asset.subjectCategory === "birds"
+                              ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/40 text-sky-300"
+                              : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300"
+                          }`}
+                        >
+                          {asset.speciesName}
+                        </button>
+                        {asset.speciesLevel === "species" &&
+                          asset.speciesFamily &&
+                          asset.speciesFamily.toLowerCase() !== asset.speciesName.toLowerCase() && (
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              Family: {asset.speciesFamily}
+                            </span>
+                          )}
+                        {asset.speciesLevel === "family" && (
+                          <span className="text-[10px] text-[var(--text-muted)]">
+                            Family fallback
+                          </span>
+                        )}
+                      </div>
+                      {asset.speciesGeoRegion && (
+                        <div className="text-[10px] text-[var(--text-muted)] flex items-center gap-1">
+                          <MapPin className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
+                          <span>Region used: {asset.speciesGeoRegion}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-[var(--text-muted)]">
+                      {asset.speciesScanned ? "No confident species match" : "Pending species detection"}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

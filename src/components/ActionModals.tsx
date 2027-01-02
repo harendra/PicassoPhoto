@@ -520,7 +520,7 @@ export const ImportModal: React.FC<{
             </label>
             <p className="text-[11px] text-[var(--text-secondary)]">
               Photos that already have a location keep their original GPS coordinates. Photos without one will use
-              this location.
+              this location — which also improves automatic bird and animal species detection.
             </p>
             {assignFallbackGeo && (
               <OsmLocationPicker

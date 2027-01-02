@@ -447,6 +447,13 @@ impl Database {
                 subject_confidence REAL,
                 subject_source TEXT,
                 face_scanned INTEGER NOT NULL DEFAULT 0,
+                species_name TEXT,
+                species_family TEXT,
+                species_level TEXT,
+                species_confidence REAL,
+                species_source TEXT,
+                species_geo_region TEXT,
+                species_scanned INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
             );
 
@@ -631,6 +638,13 @@ impl Database {
             ("subject_confidence", "REAL"),
             ("subject_source", "TEXT"),
             ("face_scanned", "INTEGER NOT NULL DEFAULT 0"),
+            ("species_name", "TEXT"),
+            ("species_family", "TEXT"),
+            ("species_level", "TEXT"),
+            ("species_confidence", "REAL"),
+            ("species_source", "TEXT"),
+            ("species_geo_region", "TEXT"),
+            ("species_scanned", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(
@@ -642,6 +656,10 @@ impl Database {
         }
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assets_subject ON assets(subject_category)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_species ON assets(species_name)",
             [],
         );
 
@@ -1890,6 +1908,16 @@ impl Database {
                             .unwrap_or("")
                             .to_ascii_lowercase()
                             .contains(&needle)
+                        || a.species_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || a.species_family
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
                         || a.exif
                             .as_ref()
                             .and_then(|e| e.camera_model.as_deref())
@@ -2195,7 +2223,28 @@ impl Database {
                     "UPDATE assets
                      SET subject_category = ?1,
                          subject_confidence = ?2,
-                         subject_source = ?3
+                         subject_source = ?3,
+                         species_name = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_name END,
+                         species_family = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_family END,
+                         species_level = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_level END,
+                         species_confidence = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_confidence END,
+                         species_source = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_source END,
+                         species_geo_region = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN NULL ELSE species_geo_region END,
+                         species_scanned = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
+                             THEN 0 ELSE species_scanned END
                      WHERE id = ?4",
                 )
                 .map_err(|e| e.to_string())?;
@@ -2607,6 +2656,84 @@ impl Database {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// Persist bird & animal species/family identifications in one atomic SQLite transaction.
+    pub fn save_species_classifications(
+        &self,
+        items: &[SpeciesClassificationItem],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE assets
+                     SET species_name = ?1,
+                         species_family = ?2,
+                         species_level = ?3,
+                         species_confidence = ?4,
+                         species_source = ?5,
+                         species_geo_region = ?6,
+                         species_scanned = 1
+                     WHERE id = ?7",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let src = if item.source == "user" { "user" } else { "ml" };
+                let clean_name = item
+                    .species_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let clean_family = item
+                    .species_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let clean_level = match item.species_level.as_deref() {
+                    Some("species") => Some("species"),
+                    Some("family") => Some("family"),
+                    _ => clean_name.map(|_| "species"),
+                };
+                let clean_conf = item.confidence.map(|c| c.clamp(0.0, 1.0));
+                let clean_geo = item
+                    .geo_region
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let changed = stmt
+                    .execute(params![
+                        clean_name,
+                        clean_family,
+                        clean_level,
+                        clean_conf,
+                        clean_name.map(|_| src),
+                        clean_geo,
+                        &item.asset_id,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                updated += changed;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn reset_species_scans(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE assets
+             SET species_scanned = 0
+             WHERE COALESCE(species_source, '') != 'user'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 fn euclidean_distance_vec(a: &[f64], b: &[f64]) -> f64 {
@@ -2637,7 +2764,9 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         ed.edit_json,
         ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason,
         a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url,
-        a.subject_category, a.subject_confidence, a.subject_source, COALESCE(a.face_scanned, 0)
+        a.subject_category, a.subject_confidence, a.subject_source, COALESCE(a.face_scanned, 0),
+        a.species_name, a.species_family, a.species_level, a.species_confidence,
+        a.species_source, a.species_geo_region, COALESCE(a.species_scanned, 0)
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2719,6 +2848,13 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         subject_confidence: r.get(59)?,
         subject_source: r.get(60)?,
         face_scanned: r.get::<_, i32>(61)? != 0,
+        species_name: r.get(62)?,
+        species_family: r.get(63)?,
+        species_level: r.get(64)?,
+        species_confidence: r.get(65)?,
+        species_source: r.get(66)?,
+        species_geo_region: r.get(67)?,
+        species_scanned: r.get::<_, i32>(68)? != 0,
         exif,
         edit,
         ai_subject: r.get(50)?,

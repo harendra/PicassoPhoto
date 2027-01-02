@@ -57,6 +57,7 @@ import {
   SavedExternalProgram,
   ScrollWheelMode,
   SetDataDirResult,
+  SpeciesClassificationItem,
   StorageConfigInfo,
   SubjectCategory,
   SubjectClassificationItem,
@@ -129,6 +130,7 @@ import {
 } from "./components/SubjectsView";
 import { subjectCategoryLabel } from "./lib/subjectBurstSampler";
 import { useSubjectDetection } from "./lib/useSubjectDetection";
+import { useSpeciesDetection } from "./lib/useSpeciesDetection";
 import { applyPeopleNamesToAssets } from "./lib/faceUtils";
 import { useFaceDetection } from "./lib/useFaceDetection";
 
@@ -176,22 +178,43 @@ export default function App() {
   const [assets, setAssets] = useState<Asset[]>(() => {
     if (isTauriRuntime()) return [];
     try {
-      const saved = window.localStorage.getItem("picasso:subjectClassifications");
-      if (saved) {
-        const map = JSON.parse(saved) as Record<
-          string,
-          { category: SubjectCategory; confidence: number; source: "ml" | "user" }
-        >;
-        return DEMO_ASSETS.map((a) =>
-          map[a.id]
-            ? {
-                ...a,
-                subjectCategory: map[a.id].category,
-                subjectConfidence: map[a.id].confidence,
-                subjectSource: map[a.id].source,
-              }
-            : a
-        );
+      const savedSubj = window.localStorage.getItem("picasso:subjectClassifications");
+      const savedSp = window.localStorage.getItem("picasso:speciesClassifications");
+      const subjMap = savedSubj
+        ? (JSON.parse(savedSubj) as Record<
+            string,
+            { category: SubjectCategory; confidence: number; source: "ml" | "user" }
+          >)
+        : {};
+      const spMap = savedSp
+        ? (JSON.parse(savedSp) as Record<string, SpeciesClassificationItem>)
+        : {};
+      if (savedSubj || savedSp) {
+        return DEMO_ASSETS.map((a) => {
+          const s = subjMap[a.id];
+          const sp = spMap[a.id];
+          return {
+            ...a,
+            ...(s
+              ? {
+                  subjectCategory: s.category,
+                  subjectConfidence: s.confidence,
+                  subjectSource: s.source,
+                }
+              : {}),
+            ...(sp
+              ? {
+                  speciesName: sp.speciesName,
+                  speciesFamily: sp.speciesFamily,
+                  speciesLevel: sp.speciesLevel,
+                  speciesConfidence: sp.confidence,
+                  speciesSource: sp.source,
+                  speciesGeoRegion: sp.geoRegion,
+                  speciesScanned: true,
+                }
+              : {}),
+          };
+        });
       }
     } catch {
       // Ignore storage error
@@ -216,8 +239,10 @@ export default function App() {
   const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
   const [subjectFilter, setSubjectFilter] = useState<SubjectCategory | null>(null);
+  const [speciesFilter, setSpeciesFilter] = useState<string | null>(null);
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [hideSubjectToastCard, setHideSubjectToastCard] = useState<boolean>(false);
+  const [hideSpeciesToastCard, setHideSpeciesToastCard] = useState<boolean>(false);
   const [hideFaceToastCard, setHideFaceToastCard] = useState<boolean>(false);
   const [searchFocused, setSearchFocused] = useState<boolean>(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
@@ -530,11 +555,24 @@ export default function App() {
     const applyPatch = (a: Asset): Asset => {
       const hit = byId.get(a.id);
       if (!hit) return a;
+      const categoryChanged = a.subjectCategory !== hit.category;
+      const clearStaleSpecies = categoryChanged && a.speciesSource !== "user";
       return {
         ...a,
         subjectCategory: hit.category,
         subjectConfidence: hit.confidence,
         subjectSource: hit.source,
+        ...(clearStaleSpecies
+          ? {
+              speciesName: null,
+              speciesFamily: null,
+              speciesLevel: null,
+              speciesConfidence: null,
+              speciesSource: null,
+              speciesGeoRegion: null,
+              speciesScanned: false,
+            }
+          : {}),
       };
     };
     startTransition(() => {
@@ -637,6 +675,107 @@ export default function App() {
     [rawRunFaceDetection]
   );
 
+  // Stage-2 Bird & Animal Species Detection (strictly waits until initial Subject classification completes)
+  const hasActiveImages = useMemo(
+    () => assets.some((a) => !a.isTrashed && a.mediaType !== "video"),
+    [assets]
+  );
+  const subjectClassificationComplete =
+    hasActiveImages && unclassifiedPhotoCount === 0 && !isSubjectDetecting;
+
+  const handleApplySpeciesClassifications = useCallback((items: SpeciesClassificationItem[]) => {
+    if (items.length === 0) return;
+    const byId = new Map(items.map((it) => [it.assetId, it]));
+    const applyPatch = (a: Asset): Asset => {
+      const hit = byId.get(a.id);
+      if (!hit) return a;
+      return {
+        ...a,
+        speciesName: hit.speciesName,
+        speciesFamily: hit.speciesFamily,
+        speciesLevel: hit.speciesLevel,
+        speciesConfidence: hit.confidence,
+        speciesSource: hit.speciesName ? hit.source : null,
+        speciesGeoRegion: hit.geoRegion,
+        speciesScanned: true,
+      };
+    };
+    startTransition(() => {
+      setAssets((prev) => prev.map(applyPatch));
+      setLightboxState((cur) => (cur ? { ...cur, assets: cur.assets.map(applyPatch) } : cur));
+    });
+    if (!isTauriRuntime()) {
+      try {
+        const raw = window.localStorage.getItem("picasso:speciesClassifications");
+        const curMap: Record<string, SpeciesClassificationItem> = raw ? JSON.parse(raw) : {};
+        for (const it of items) {
+          curMap[it.assetId] = it;
+        }
+        window.localStorage.setItem("picasso:speciesClassifications", JSON.stringify(curMap));
+      } catch {
+        // Ignore storage error
+      }
+    }
+  }, []);
+
+  const handleResetLocalSpeciesScans = useCallback(() => {
+    startTransition(() => {
+      setAssets((prev) =>
+        prev.map((a) =>
+          a.speciesSource === "user" ? a : { ...a, speciesScanned: false }
+        )
+      );
+    });
+    if (!isTauriRuntime()) {
+      try {
+        const raw = window.localStorage.getItem("picasso:speciesClassifications");
+        if (raw) {
+          const curMap: Record<string, SpeciesClassificationItem> = JSON.parse(raw);
+          const kept: Record<string, SpeciesClassificationItem> = {};
+          for (const [k, v] of Object.entries(curMap)) {
+            if (v.source === "user") kept[k] = v;
+          }
+          window.localStorage.setItem("picasso:speciesClassifications", JSON.stringify(kept));
+        }
+      } catch {
+        // Ignore storage error
+      }
+    }
+  }, []);
+
+  const {
+    speciesProgress,
+    isSpeciesDetecting,
+    wildlifePhotosTotal,
+    unscannedWildlifePhotos,
+    runSpeciesDetection: rawRunSpeciesDetection,
+    pauseSpeciesDetection,
+    resumeSpeciesDetection,
+    stopSpeciesDetection,
+    setManualSpecies,
+  } = useSpeciesDetection({
+    assets,
+    subjectClassificationComplete,
+    isAppBusy: Boolean(
+      isSubjectDetecting ||
+        isFaceDetecting ||
+        lightboxState ||
+        (scanProgress && !scanProgress.done) ||
+        (importProgress && !importProgress.done)
+    ),
+    onApplySpecies: handleApplySpeciesClassifications,
+    onResetLocalSpeciesScans: handleResetLocalSpeciesScans,
+    onNotify: notify,
+  });
+
+  const handleRunSpeciesDetection = useCallback(
+    (options?: { forceRescan?: boolean }) => {
+      setHideSpeciesToastCard(false);
+      rawRunSpeciesDetection(options);
+    },
+    [rawRunSpeciesDetection]
+  );
+
   // Matching people suggestions for the top Unified Search Bar
   const searchMatchingPeople = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -658,6 +797,7 @@ export default function App() {
     setSelectedYear("all");
     setMediaFilter("all");
     setSubjectFilter(null);
+    setSpeciesFilter(null);
     setSelectedPersonId(null);
     setViewMode("chronological");
     window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
@@ -669,10 +809,26 @@ export default function App() {
     setMediaFilter("all");
     setSelectedYear("all");
     setSubjectFilter(category);
+    setSpeciesFilter(null);
     setSelectedPersonId(null);
     setViewMode("chronological");
     window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
   }, []);
+
+  const handleOpenSpeciesInTimeline = useCallback(
+    (speciesLabel: string, category: "birds" | "animals") => {
+      setActiveAlbum(null);
+      setSearchQuery("");
+      setMediaFilter("all");
+      setSelectedYear("all");
+      setSubjectFilter(category);
+      setSpeciesFilter(speciesLabel);
+      setSelectedPersonId(null);
+      setViewMode("chronological");
+      window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
+    },
+    []
+  );
 
   const handleOpenPersonInTimeline = useCallback((person: PersonCluster) => {
     setActiveAlbum(null);
@@ -680,6 +836,7 @@ export default function App() {
     setMediaFilter("all");
     setSelectedYear("all");
     setSubjectFilter("people");
+    setSpeciesFilter(null);
     setSelectedPersonId(person.id);
     setViewMode("chronological");
     window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
@@ -1196,6 +1353,14 @@ export default function App() {
       if (subjectFilter) {
         list = list.filter((a) => a.mediaType !== "video" && a.subjectCategory === subjectFilter);
       }
+      if (speciesFilter) {
+        const needle = speciesFilter.trim().toLowerCase();
+        list = list.filter(
+          (a) =>
+            (a.speciesName || "").toLowerCase() === needle ||
+            (a.speciesFamily || "").toLowerCase() === needle
+        );
+      }
       if (selectedPersonId) {
         const person = people.find((p) => p.id === selectedPersonId);
         if (person) {
@@ -1227,6 +1392,8 @@ export default function App() {
           a.fileName.toLowerCase().includes(q) ||
           (a.locationPlaceName || "").toLowerCase().includes(q) ||
           (a.subjectCategory || "").toLowerCase().includes(q) ||
+          (a.speciesName || "").toLowerCase().includes(q) ||
+          (a.speciesFamily || "").toLowerCase().includes(q) ||
           (a.aiSubject || "").toLowerCase().includes(q) ||
           (a.aiCaption || "").toLowerCase().includes(q) ||
           a.aiKeywords.some((k) => k.toLowerCase().includes(q)) ||
@@ -1259,6 +1426,7 @@ export default function App() {
     activeFolderId,
     currentFolderPath,
     subjectFilter,
+    speciesFilter,
     selectedPersonId,
     people,
     selectedYear,
@@ -1388,7 +1556,22 @@ export default function App() {
   );
 
   const handleUpdateAsset = async (assetId: string, patch: Partial<Asset>) => {
-    setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+    const locationUpdated = patch.locationLat !== undefined && patch.locationLon !== undefined;
+    setAssets((prev) =>
+      prev.map((a) => {
+        if (a.id !== assetId) return a;
+        const shouldReevalSpecies =
+          locationUpdated &&
+          (a.subjectCategory === "birds" || a.subjectCategory === "animals") &&
+          a.speciesSource !== "user" &&
+          a.speciesLevel !== "species";
+        return {
+          ...a,
+          ...patch,
+          ...(shouldReevalSpecies ? { speciesScanned: false } : {}),
+        };
+      })
+    );
     if (
       patch.isFavorite === undefined &&
       patch.rating === undefined &&
@@ -1446,17 +1629,21 @@ export default function App() {
     setLocationTargetIds(null);
     const idSet = new Set(payload.assetIds);
     setAssets((prev) =>
-      prev.map((a) =>
-        idSet.has(a.id)
-          ? {
-              ...a,
-              locationLat: payload.lat,
-              locationLon: payload.lon,
-              locationSource: "user",
-              locationPlaceName: payload.placeName,
-            }
-          : a
-      )
+      prev.map((a) => {
+        if (!idSet.has(a.id)) return a;
+        const shouldReevalSpecies =
+          (a.subjectCategory === "birds" || a.subjectCategory === "animals") &&
+          a.speciesSource !== "user" &&
+          a.speciesLevel !== "species";
+        return {
+          ...a,
+          locationLat: payload.lat,
+          locationLon: payload.lon,
+          locationSource: "user",
+          locationPlaceName: payload.placeName,
+          ...(shouldReevalSpecies ? { speciesScanned: false } : {}),
+        };
+      })
     );
     try {
       await desktopApi.batchUpdate({
@@ -2084,6 +2271,7 @@ export default function App() {
       setMediaFilter("all");
       setSelectedYear("all");
       setSubjectFilter(null);
+      setSpeciesFilter(null);
       setSelectedPersonId(null);
       setViewMode("chronological");
       setPendingTimelineJumpDay(dayKey);
@@ -2387,13 +2575,15 @@ export default function App() {
               const Icon = item.icon;
               const active = viewMode === item.id && !activeAlbum;
               const showDetectSpinner =
-                item.id === "subjects" && (isSubjectDetecting || isFaceDetecting);
+                item.id === "subjects" &&
+                (isSubjectDetecting || isSpeciesDetecting || isFaceDetecting);
               return (
                 <button
                   key={item.id}
                   onClick={() => {
                     if (item.id === "chronological") {
                       setSubjectFilter(null);
+                      setSpeciesFilter(null);
                       setSelectedPersonId(null);
                     }
                     setViewMode(item.id);
@@ -2414,6 +2604,8 @@ export default function App() {
                       title={
                         isSubjectDetecting
                           ? "Subject detection in progress"
+                          : isSpeciesDetecting
+                          ? "Species detection in progress"
                           : "Face detection in progress"
                       }
                       className="shrink-0 inline-flex"
@@ -2616,14 +2808,24 @@ export default function App() {
             <SubjectsView
               allAssets={assets}
               onOpenCategoryInTimeline={handleOpenSubjectInTimeline}
+              onOpenSpeciesInTimeline={handleOpenSpeciesInTimeline}
               onOpenPersonInTimeline={handleOpenPersonInTimeline}
               progress={subjectProgress}
               isDetecting={isSubjectDetecting}
               unclassifiedPhotoCount={unclassifiedPhotoCount}
+              subjectClassificationComplete={subjectClassificationComplete}
               onRunDetection={handleRunSubjectDetection}
               onPauseDetection={pauseSubjectDetection}
               onResumeDetection={resumeSubjectDetection}
               onStopDetection={stopSubjectDetection}
+              speciesProgress={speciesProgress}
+              isSpeciesDetecting={isSpeciesDetecting}
+              wildlifePhotosTotal={wildlifePhotosTotal}
+              unscannedWildlifePhotos={unscannedWildlifePhotos}
+              onRunSpeciesDetection={handleRunSpeciesDetection}
+              onPauseSpeciesDetection={pauseSpeciesDetection}
+              onResumeSpeciesDetection={resumeSpeciesDetection}
+              onStopSpeciesDetection={stopSpeciesDetection}
               people={people}
               faceProgress={faceProgress}
               isFaceDetecting={isFaceDetecting}
@@ -2664,6 +2866,7 @@ export default function App() {
               onSelectAlbum={(alb) => {
                 setActiveAlbum(alb);
                 setSubjectFilter(null);
+                setSpeciesFilter(null);
                 setSelectedPersonId(null);
                 setViewMode("chronological");
               }}
@@ -2725,6 +2928,7 @@ export default function App() {
                                 <button
                                   onClick={() => {
                                     setSubjectFilter(null);
+                                    setSpeciesFilter(null);
                                     setSelectedPersonId(null);
                                     timelineRef.current?.scrollToTop();
                                   }}
@@ -2736,6 +2940,27 @@ export default function App() {
                               </span>
                             );
                           })()}
+                        {viewMode === "chronological" && speciesFilter && (
+                          <span
+                            className={`px-2.5 py-1 rounded-full border font-medium flex items-center gap-1.5 ${
+                              subjectFilter === "animals"
+                                ? "bg-amber-600/20 border-amber-500/45 text-amber-300"
+                                : "bg-sky-600/20 border-sky-500/45 text-sky-300"
+                            }`}
+                          >
+                            Species: {speciesFilter}
+                            <button
+                              onClick={() => {
+                                setSpeciesFilter(null);
+                                timelineRef.current?.scrollToTop();
+                              }}
+                              className="hover:text-white"
+                              title="Clear Species Filter"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
                         {viewMode === "chronological" && selectedPerson && (
                           <span className="px-2.5 py-1 rounded-full border bg-rose-600/20 border-rose-500/45 text-rose-300 font-medium flex items-center gap-1.5">
                             {selectedPerson.avatarDataUrl ? (
@@ -2994,6 +3219,7 @@ export default function App() {
                       !searchQuery &&
                       !activeAlbum &&
                       !subjectFilter &&
+                      !speciesFilter &&
                       !selectedPersonId &&
                       onThisDayAssets.length > 0 && (
                       <div className="p-3.5 rounded-2xl bg-gradient-to-r from-indigo-950/60 via-[var(--bg-panel)] to-[var(--bg-panel)] border border-indigo-500/30 flex items-center gap-4">
@@ -3109,6 +3335,27 @@ export default function App() {
                 }.`
               );
             }}
+            onSetSpeciesTag={(name) => {
+              const targetIds = expandTargetIdsWithBursts(
+                selectedIdsRef.current.length > 0
+                  ? selectedIdsRef.current
+                  : primarySelected
+                  ? [primarySelected.id]
+                  : []
+              );
+              if (targetIds.length === 0) return;
+              setManualSpecies(targetIds, name, primarySelected?.speciesFamily ?? null);
+              notify(
+                name.trim()
+                  ? `Tagged "${name.trim()}" on ${targetIds.length.toLocaleString()} photo${
+                      targetIds.length === 1 ? "" : "s"
+                    }.`
+                  : `Cleared species tag on ${targetIds.length.toLocaleString()} photo${
+                      targetIds.length === 1 ? "" : "s"
+                    }.`
+              );
+            }}
+            onSearchBySpecies={handleOpenSpeciesInTimeline}
             onSearchByPerson={handleSearchByPersonName}
           />
         )}
@@ -3587,12 +3834,118 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating Background Progress Cards (Subject Detection, Face Detection, Online Backup & Batch Resize/Export) */}
+      {/* Floating Background Progress Cards (Subject, Species, Face, Online Backup & Batch Resize/Export) */}
       {((isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects") ||
+        (isSpeciesDetecting && !hideSpeciesToastCard && viewMode !== "subjects") ||
         (isFaceDetecting && !hideFaceToastCard && viewMode !== "subjects") ||
         (backupProgress && !backupProgress.done) ||
         (exportProgress && !exportProgress.done)) && (
         <div className="fixed bottom-14 left-4 z-[65] flex flex-col gap-2">
+          {isSpeciesDetecting && !hideSpeciesToastCard && viewMode !== "subjects" && (
+            <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-sky-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("subjects");
+                    setActiveAlbum(null);
+                  }}
+                  className="flex items-center gap-1.5 min-w-0 hover:text-sky-300 transition text-left"
+                  title="Open Subjects view"
+                >
+                  {speciesProgress.phase === "paused" ? (
+                    <Pause className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {speciesProgress.phase === "paused"
+                      ? "Species detection paused"
+                      : "Species detection in progress"}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {speciesProgress.totalWildlifePhotos > 0 &&
+                    speciesProgress.phase !== "downloading" &&
+                    speciesProgress.phase !== "loading" && (
+                      <span className="text-[10px] font-mono text-sky-300">
+                        {speciesProgress.scannedWildlifePhotos.toLocaleString()}/
+                        {speciesProgress.totalWildlifePhotos.toLocaleString()}
+                      </span>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      speciesProgress.phase === "paused"
+                        ? resumeSpeciesDetection()
+                        : pauseSpeciesDetection()
+                    }
+                    title={speciesProgress.phase === "paused" ? "Resume detection" : "Pause detection"}
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  >
+                    {speciesProgress.phase === "paused" ? (
+                      <Play className="w-3 h-3 text-sky-400" />
+                    ) : (
+                      <Pause className="w-3 h-3 text-amber-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHideSpeciesToastCard(true)}
+                    title="Hide card (detection continues in background)"
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    speciesProgress.phase === "paused"
+                      ? "bg-amber-500"
+                      : "bg-gradient-to-r from-sky-500 to-emerald-400"
+                  }`}
+                  style={{
+                    width: `${
+                      speciesProgress.phase === "downloading" || speciesProgress.phase === "loading"
+                        ? Math.max(4, Math.min(15, Math.round(speciesProgress.downloadPercent * 0.15)))
+                        : speciesProgress.totalBursts > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              15,
+                              Math.round(
+                                15 + (speciesProgress.processedBursts / speciesProgress.totalBursts) * 85
+                              )
+                            )
+                          )
+                        : 15
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {speciesProgress.phase === "downloading" || speciesProgress.phase === "loading"
+                    ? "Analyzing wildlife photos..."
+                    : speciesProgress.phase === "paused"
+                    ? speciesProgress.pausedReason || "Paused"
+                    : speciesProgress.currentFile
+                    ? `${speciesProgress.currentFile}${
+                        speciesProgress.currentLabel ? ` → ${speciesProgress.currentLabel}` : ""
+                      }`
+                    : "Analyzing wildlife photos..."}
+                </span>
+                {speciesProgress.currentGeoUsed && (
+                  <span className="shrink-0 text-emerald-400/90 flex items-center gap-0.5">
+                    <MapPin className="w-2.5 h-2.5" />
+                    {speciesProgress.currentGeoUsed}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
           {isFaceDetecting && !hideFaceToastCard && viewMode !== "subjects" && (
             <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-rose-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2 font-semibold">

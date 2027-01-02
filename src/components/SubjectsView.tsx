@@ -18,11 +18,13 @@ import type {
   Asset,
   FaceDetectionProgress,
   PersonCluster,
+  SpeciesDetectionProgress,
   SubjectCategory,
   SubjectDetectionProgress,
 } from "../types";
 import { SUBJECT_CATEGORIES } from "../lib/subjectBurstSampler";
 import { PeopleFacesPanel } from "./PeopleFacesPanel";
+import { WildlifeSpeciesPanel } from "./WildlifeSpeciesPanel";
 
 export const SUBJECT_CATEGORY_META: Record<
   SubjectCategory,
@@ -77,14 +79,24 @@ export const SUBJECT_CATEGORY_META: Record<
 interface SubjectsViewProps {
   allAssets: Asset[];
   onOpenCategoryInTimeline: (category: SubjectCategory) => void;
+  onOpenSpeciesInTimeline: (speciesLabel: string, category: "birds" | "animals") => void;
   onOpenPersonInTimeline: (person: PersonCluster) => void;
   progress: SubjectDetectionProgress;
   isDetecting: boolean;
   unclassifiedPhotoCount: number;
+  subjectClassificationComplete: boolean;
   onRunDetection: (options?: { forceReanalyze?: boolean }) => void;
   onPauseDetection: () => void;
   onResumeDetection: () => void;
   onStopDetection: () => void;
+  speciesProgress: SpeciesDetectionProgress;
+  isSpeciesDetecting: boolean;
+  wildlifePhotosTotal: number;
+  unscannedWildlifePhotos: number;
+  onRunSpeciesDetection: (options?: { forceRescan?: boolean }) => void;
+  onPauseSpeciesDetection: () => void;
+  onResumeSpeciesDetection: () => void;
+  onStopSpeciesDetection: () => void;
   people: PersonCluster[];
   faceProgress: FaceDetectionProgress;
   isFaceDetecting: boolean;
@@ -101,14 +113,24 @@ interface SubjectsViewProps {
 export const SubjectsView: React.FC<SubjectsViewProps> = ({
   allAssets,
   onOpenCategoryInTimeline,
+  onOpenSpeciesInTimeline,
   onOpenPersonInTimeline,
   progress,
   isDetecting,
   unclassifiedPhotoCount,
+  subjectClassificationComplete,
   onRunDetection,
   onPauseDetection,
   onResumeDetection,
   onStopDetection,
+  speciesProgress,
+  isSpeciesDetecting,
+  wildlifePhotosTotal,
+  unscannedWildlifePhotos,
+  onRunSpeciesDetection,
+  onPauseSpeciesDetection,
+  onResumeSpeciesDetection,
+  onStopSpeciesDetection,
   people,
   faceProgress,
   isFaceDetecting,
@@ -346,6 +368,21 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
           );
         })}
       </div>
+
+      {/* Bird & Animal Species Section (Runs After Subject Detection Completes) */}
+      <WildlifeSpeciesPanel
+        allAssets={allAssets}
+        subjectClassificationComplete={subjectClassificationComplete}
+        speciesProgress={speciesProgress}
+        isSpeciesDetecting={isSpeciesDetecting}
+        wildlifePhotosTotal={wildlifePhotosTotal}
+        unscannedWildlifePhotos={unscannedWildlifePhotos}
+        onRunSpeciesDetection={onRunSpeciesDetection}
+        onPauseSpeciesDetection={onPauseSpeciesDetection}
+        onResumeSpeciesDetection={onResumeSpeciesDetection}
+        onStopSpeciesDetection={onStopSpeciesDetection}
+        onOpenSpeciesInTimeline={onOpenSpeciesInTimeline}
+      />
 
       {/* People Faces Section (Sharp In-Focus Face Avatars & Inline Naming) */}
       <PeopleFacesPanel

@@ -111,6 +111,13 @@ export interface Asset {
   subjectConfidence?: number | null;
   subjectSource?: "ml" | "user" | null;
   faceScanned?: boolean;
+  speciesName?: string | null;
+  speciesFamily?: string | null;
+  speciesLevel?: "species" | "family" | null;
+  speciesConfidence?: number | null;
+  speciesSource?: "ml" | "user" | null;
+  speciesGeoRegion?: string | null;
+  speciesScanned?: boolean;
   exif?: AssetExif;
   edit?: AssetEdit;
   aiSubject?: string;
@@ -482,4 +489,43 @@ export interface SubjectDetectionProgress {
   error?: string | null;
   startedAt?: number | null;
   completedAt?: number | null;
+}
+
+export type SpeciesLevel = "species" | "family";
+
+export interface SpeciesClassificationItem {
+  assetId: string;
+  speciesName: string | null;
+  speciesFamily: string | null;
+  speciesLevel: SpeciesLevel | null;
+  confidence: number | null;
+  source: "ml" | "user";
+  geoRegion: string | null;
+}
+
+export type SpeciesDetectionPhase =
+  | "idle"
+  | "downloading"
+  | "loading"
+  | "running"
+  | "paused"
+  | "completed"
+  | "error";
+
+export interface SpeciesDetectionProgress {
+  phase: SpeciesDetectionPhase;
+  mode: "passive" | "manual";
+  backend: "webgpu" | "wasm" | null;
+  downloadPercent: number;
+  totalWildlifePhotos: number;
+  scannedWildlifePhotos: number;
+  taggedWildlifePhotos: number;
+  totalBursts: number;
+  processedBursts: number;
+  currentFile: string;
+  currentLabel: string | null;
+  currentLevel: SpeciesLevel | null;
+  currentGeoUsed: string | null;
+  pausedReason?: string | null;
+  error?: string | null;
 }

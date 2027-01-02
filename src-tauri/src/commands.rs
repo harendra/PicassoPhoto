@@ -2116,6 +2116,16 @@ pub fn assets_batch_update(
                 params![lat, lon, location_place_name.as_deref(), id],
             )
             .map_err(|e| e.to_string())?;
+            // Allow passive species detection to refine family-level/unscanned bird & animal tags using the new geography
+            let _ = tx.execute(
+                "UPDATE assets
+                 SET species_scanned = 0
+                 WHERE id = ?1
+                   AND subject_category IN ('birds', 'animals')
+                   AND COALESCE(species_source, '') != 'user'
+                   AND COALESCE(species_level, '') != 'species'",
+                params![id],
+            );
         }
         updated += 1;
     }
@@ -3653,6 +3663,68 @@ pub fn people_merge(
 #[tauri::command]
 pub fn faces_reset_scans(state: State<'_, AppState>) -> Result<(), String> {
     state.db.reset_face_scans()
+}
+
+/// Return a crisp upright ~512px JPEG for on-device bird & animal species identification
+/// (falls back to cached 320px thumbnail if the original file or external drive is offline).
+#[tauri::command]
+pub async fn species_get_image_bytes(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let db = Arc::clone(&state.db);
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let row: Result<(String, String, i32), _> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, media_type, orientation FROM assets WHERE id = ?1",
+                params![&asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        };
+
+        if let Ok((fp, media_type, orientation)) = row {
+            if media_type != "video" {
+                let path = Path::new(&fp);
+                if path.exists() {
+                    if let Ok((raw_img, _)) = media::decode_image_with_raw_fallback(path, &media_type) {
+                        let upright = media::apply_orientation(raw_img, orientation);
+                        let resized = media::fast_resize_simd(&upright, 512, false);
+                        if let Ok(jpeg) = media::encode_jpeg_bytes(&resized, 88) {
+                            if !jpeg.is_empty() {
+                                return Ok(jpeg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(blob) = db.get_thumb_blob(&asset_id) {
+            if media::is_valid_jpeg_structure(&blob) {
+                return Ok(blob);
+            }
+        }
+
+        Err(format!("No decodable image available for asset {}", asset_id))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn species_save_batch(
+    state: State<'_, AppState>,
+    items: Vec<SpeciesClassificationItem>,
+) -> Result<usize, String> {
+    state.db.save_species_classifications(&items)
+}
+
+#[tauri::command]
+pub fn species_reset_scans(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.reset_species_scans()
 }
 
 /// Apply OS-native window theme (and Windows DWM immersive dark mode, caption color, and border color)

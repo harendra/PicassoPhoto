@@ -620,6 +620,9 @@ pub fn run() {
             commands::people_rename,
             commands::people_merge,
             commands::faces_reset_scans,
+            commands::species_get_image_bytes,
+            commands::species_save_batch,
+            commands::species_reset_scans,
             commands::window_apply_theme,
         ])
         .run(tauri::generate_context!())

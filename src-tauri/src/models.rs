@@ -109,6 +109,13 @@ pub struct Asset {
     pub subject_confidence: Option<f64>,
     pub subject_source: Option<String>, // ml | user
     pub face_scanned: bool,
+    pub species_name: Option<String>, // Exact species name (high confidence) or fallback family name
+    pub species_family: Option<String>, // Common family / group fallback (e.g. Warbler, Gull, Swan)
+    pub species_level: Option<String>, // species | family
+    pub species_confidence: Option<f64>,
+    pub species_source: Option<String>, // ml | user
+    pub species_geo_region: Option<String>, // Biogeographic region used when available
+    pub species_scanned: bool,
     pub exif: Option<AssetExif>,
     pub edit: Option<AssetEdit>,
     pub ai_subject: Option<String>,
@@ -667,4 +674,16 @@ pub struct SubjectClassificationItem {
     pub category: String, // birds | animals | people | landscape
     pub confidence: f64,
     pub source: String, // ml | user
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeciesClassificationItem {
+    pub asset_id: String,
+    pub species_name: Option<String>,
+    pub species_family: Option<String>,
+    pub species_level: Option<String>, // species | family
+    pub confidence: Option<f64>,
+    pub source: String, // ml | user
+    pub geo_region: Option<String>,
 }

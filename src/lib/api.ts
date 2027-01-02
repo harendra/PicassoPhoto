@@ -18,6 +18,7 @@ import {
   OpenMediaFileResult,
   PersonCluster,
   SetDataDirResult,
+  SpeciesClassificationItem,
   StorageConfigInfo,
   SubjectClassificationItem,
   SystemStorageInfo,
@@ -662,6 +663,32 @@ export const desktopApi = {
   async resetFaceScans(): Promise<void> {
     if (!isTauriRuntime()) return;
     await tauriInvoke("faces_reset_scans");
+  },
+
+  async getSpeciesDetectionImage(assetId: string): Promise<ArrayBuffer | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array | number[]>("species_get_image_bytes", { assetId });
+    if (raw instanceof ArrayBuffer) {
+      return raw.byteLength > 0 ? raw : null;
+    }
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength === 0) return null;
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+      return new Uint8Array(raw).buffer;
+    }
+    return null;
+  },
+
+  async saveSpeciesClassifications(items: SpeciesClassificationItem[]): Promise<number> {
+    if (!isTauriRuntime() || items.length === 0) return items.length;
+    return tauriInvoke<number>("species_save_batch", { items });
+  },
+
+  async resetSpeciesScans(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("species_reset_scans");
   },
 
   async setWindowTheme(theme: ThemeMode): Promise<void> {
