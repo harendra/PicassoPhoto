@@ -537,6 +537,16 @@ pub fn run() {
                 let _ = db_backfill.backfill_missing_thumbnails(cancel, |asset_ids| {
                     let _ = app_backfill.emit("library://thumbs-updated", asset_ids);
                 });
+                if db_backfill.backfill_visual_index(4000) > 0 {
+                    let _ = app_backfill.emit(
+                        "library://fs-delta",
+                        crate::models::FsDeltaEvent {
+                            event_type: "modified".to_string(),
+                            folder_id: String::new(),
+                            paths: Vec::new(),
+                        },
+                    );
+                }
             });
 
             // Detect any JPEG/RAW/media file passed via OS "Open With" or command-line argument
@@ -627,6 +637,20 @@ pub fn run() {
             commands::quality_save_batch,
             commands::quality_reset_scans,
             commands::window_apply_theme,
+            commands::people_set_hidden,
+            commands::people_export_xmp,
+            commands::assets_find_similar,
+            commands::assets_backfill_visual_index,
+            commands::assets_batch_update_metadata,
+            commands::assets_preview_batch_rename,
+            commands::assets_execute_batch_rename,
+            commands::assets_undo_batch_rename,
+            commands::library_takeout_repair,
+            commands::library_resort_folder,
+            commands::library_merge_drives,
+            commands::archive_health_summary,
+            commands::archive_health_scrub,
+            commands::archive_restore_from_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");

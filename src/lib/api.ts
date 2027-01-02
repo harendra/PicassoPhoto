@@ -1,15 +1,22 @@
 import {
+  ArchiveHealthProgressEvent,
+  ArchiveHealthSummary,
   Asset,
   AssetEdit,
   BackupAssetsResult,
   BackupProgressEvent,
   BackupTestResult,
+  BatchMetadataUpdateRequest,
+  BatchRenameExecuteResult,
+  BatchRenamePreviewItem,
   CloudBackupConfig,
   CloudBackupConfigUpdate,
   CloudBackupProvider,
   DetectedCameraCard,
   DetectedFaceInput,
+  DriveMergeResult,
   ExportResizeRequest,
+  FolderResortResult,
   ImportDestinationCheck,
   ImportProgressEvent,
   ImportRequest,
@@ -19,10 +26,12 @@ import {
   PersonCluster,
   QualityClassificationItem,
   SetDataDirResult,
+  SimilarAssetResult,
   SpeciesClassificationItem,
   StorageConfigInfo,
   SubjectClassificationItem,
   SystemStorageInfo,
+  TakeoutRepairResult,
   ThemeMode,
   TrashPreview,
   UserSettings,
@@ -249,6 +258,31 @@ export async function subscribeBackupProgress(
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<BackupProgressEvent>("library://backup-progress", (e) => {
+    onProgress(e.payload);
+  });
+  return unlisten;
+}
+
+export async function pickNativeImageLogo(title = "Select PNG Watermark Logo"): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: "Watermark Logo (PNG / WebP)", extensions: ["png", "webp"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  return window.prompt(title, "logo.png");
+}
+
+export async function subscribeHealthProgress(
+  onProgress: (evt: ArchiveHealthProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ArchiveHealthProgressEvent>("health://progress", (e) => {
     onProgress(e.payload);
   });
   return unlisten;
@@ -730,6 +764,134 @@ export const desktopApi = {
         // Ignore OS theme sync errors
       }
     }
+  },
+
+  async setPersonHidden(personId: string, hidden: boolean): Promise<PersonCluster[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<PersonCluster[]>("people_set_hidden", { personId, hidden });
+  },
+
+  async exportPeopleXmp(assetIds?: string[]): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke<number>("people_export_xmp", { assetIds: assetIds ?? null });
+  },
+
+  async findSimilarAssets(assetId: string, limit = 60): Promise<SimilarAssetResult[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<SimilarAssetResult[]>("assets_find_similar", { assetId, limit });
+  },
+
+  async backfillVisualIndex(maxItems = 5000): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke<number>("assets_backfill_visual_index", { maxItems });
+  },
+
+  async batchUpdateMetadata(req: BatchMetadataUpdateRequest): Promise<number> {
+    if (!isTauriRuntime()) return req.assetIds.length;
+    return tauriInvoke<number>("assets_batch_update_metadata", {
+      req: {
+        assetIds: req.assetIds,
+        title: req.title ?? null,
+        caption: req.caption ?? null,
+        creator: req.creator ?? null,
+        copyright: req.copyright ?? null,
+        addTags: req.addTags ?? [],
+        removeTags: req.removeTags ?? [],
+        writeXmp: Boolean(req.writeXmp),
+      },
+    });
+  },
+
+  async previewBatchRename(
+    assetIds: string[],
+    template: string,
+    startSeq = 1
+  ): Promise<BatchRenamePreviewItem[] | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<BatchRenamePreviewItem[]>("assets_preview_batch_rename", {
+      assetIds,
+      template,
+      startSeq,
+    });
+  },
+
+  async executeBatchRename(
+    assetIds: string[],
+    template: string,
+    startSeq = 1
+  ): Promise<BatchRenameExecuteResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<BatchRenameExecuteResult>("assets_execute_batch_rename", {
+      assetIds,
+      template,
+      startSeq,
+    });
+  },
+
+  async undoBatchRename(batchId: string): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke<number>("assets_undo_batch_rename", { batchId });
+  },
+
+  async repairGoogleTakeout(
+    folderPath: string,
+    dryRun: boolean,
+    writeXmp: boolean
+  ): Promise<TakeoutRepairResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<TakeoutRepairResult>("library_takeout_repair", {
+      folderPath,
+      dryRun,
+      writeXmp,
+    });
+  },
+
+  async resortFolderByDate(
+    sourceFolder: string,
+    targetRoot: string,
+    moveFiles: boolean,
+    dryRun: boolean
+  ): Promise<FolderResortResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<FolderResortResult>("library_resort_folder", {
+      sourceFolder,
+      targetRoot,
+      moveFiles,
+      dryRun,
+    });
+  },
+
+  async mergeDrives(
+    sourceDirs: string[],
+    targetDir: string,
+    dryRun: boolean
+  ): Promise<DriveMergeResult | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<DriveMergeResult>("library_merge_drives", {
+      sourceDirs,
+      targetDir,
+      dryRun,
+    });
+  },
+
+  async getArchiveHealthSummary(): Promise<ArchiveHealthSummary | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ArchiveHealthSummary>("archive_health_summary");
+  },
+
+  async runArchiveHealthScrub(folderId?: string | null): Promise<ArchiveHealthSummary | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<ArchiveHealthSummary>("archive_health_scrub", {
+      folderId: folderId ?? null,
+    });
+  },
+
+  async restoreAssetFromBackup(assetId: string, backupSourceDir: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<string>("archive_restore_from_backup", {
+      assetId,
+      backupSourceDir,
+    });
   },
 };
 

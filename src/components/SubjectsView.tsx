@@ -121,6 +121,8 @@ interface SubjectsViewProps {
   onStopFaceDetection: () => void;
   onRenamePerson: (personId: string, name: string) => void;
   onMergePeople: (sourcePersonId: string, targetPersonId: string) => void;
+  onToggleHidePerson?: (personId: string, hidden: boolean) => void;
+  onExportPeopleXmp?: () => void;
 }
 
 export const SubjectsView: React.FC<SubjectsViewProps> = ({
@@ -165,6 +167,8 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
   onStopFaceDetection,
   onRenamePerson,
   onMergePeople,
+  onToggleHidePerson,
+  onExportPeopleXmp,
 }) => {
   const summary = useMemo(() => {
     const counts: Record<SubjectCategory, number> = {
@@ -427,6 +431,8 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
         onStopFaceDetection={onStopFaceDetection}
         onRenamePerson={onRenamePerson}
         onMergePeople={onMergePeople}
+        onToggleHidePerson={onToggleHidePerson}
+        onExportPeopleXmp={onExportPeopleXmp}
       />
 
       {/* Image Focus Quality Overview (High / Medium / Low — Click to Filter Timeline) */}

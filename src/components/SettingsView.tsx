@@ -15,18 +15,25 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
+  ShieldCheck,
   Upload,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import {
+  ArchiveHealthProgressEvent,
+  ArchiveHealthSummary,
   BackupTestResult,
   CloudBackupConfig,
   CloudBackupConfigUpdate,
   CloudBackupProvider,
+  DriveMergeResult,
+  FolderResortResult,
   GoogleDriveMode,
   ScrollWheelMode,
   SetDataDirResult,
   StorageConfigInfo,
+  TakeoutRepairResult,
 } from "../types";
 import {
   backupProviderLabel,
@@ -34,6 +41,7 @@ import {
   formatBytes,
   pickNativeFolder,
   pickNativeJsonFile,
+  subscribeHealthProgress,
 } from "../lib/api";
 import { CloudBackedUpIcon, GoogleDriveLogo, GooglePhotosLogo } from "./CloudBackupIcons";
 
@@ -55,7 +63,11 @@ interface SettingsViewProps {
   onUpdateDataDir: (newDir: string | null, migrateExisting: boolean) => Promise<SetDataDirResult | null>;
   onRestartApp: () => void;
   onChangeScrollMode: (m: ScrollWheelMode) => void;
+  autoAdvanceCulling?: boolean;
+  onToggleAutoAdvanceCulling?: (enabled: boolean) => void;
   onShiftSelectedDates: (offsetHours: number) => void;
+  onRefreshLibrary?: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -76,10 +88,110 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateDataDir,
   onRestartApp,
   onChangeScrollMode,
+  autoAdvanceCulling = false,
+  onToggleAutoAdvanceCulling,
   onShiftSelectedDates,
+  onRefreshLibrary,
+  onNotify,
 }) => {
   // Library Data Folder state
   const [shiftHours, setShiftHours] = useState(0);
+
+  // F23 Archive Health state
+  const [healthSummary, setHealthSummary] = useState<ArchiveHealthSummary | null>(null);
+  const [healthProgress, setHealthProgress] = useState<ArchiveHealthProgressEvent | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const [healthMessage, setHealthMessage] = useState<string | null>(null);
+
+  // F22 Library Rescue Tools state (collapsed by default for clean minimal Settings)
+  const [openTool, setOpenTool] = useState<null | "takeout" | "resort" | "merge">(null);
+  const [takeoutDir, setTakeoutDir] = useState("");
+  const [takeoutWriteXmp, setTakeoutWriteXmp] = useState(true);
+  const [takeoutResult, setTakeoutResult] = useState<TakeoutRepairResult | null>(null);
+  const [resortSrcDir, setResortSrcDir] = useState("");
+  const [resortDstDir, setResortDstDir] = useState("");
+  const [resortMoveMode, setResortMoveMode] = useState(false);
+  const [resortResult, setResortResult] = useState<FolderResortResult | null>(null);
+  const [mergeSrcDirs, setMergeSrcDirs] = useState<string[]>([]);
+  const [mergeDstDir, setMergeDstDir] = useState("");
+  const [mergeResult, setMergeResult] = useState<DriveMergeResult | null>(null);
+  const [toolBusy, setToolBusy] = useState(false);
+  const [toolError, setToolError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    desktopApi
+      .getArchiveHealthSummary()
+      .then((res) => {
+        if (active && res) setHealthSummary(res);
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | null = null;
+    subscribeHealthProgress((evt) => {
+      if (!active) return;
+      setHealthProgress(evt.done ? null : evt);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleRunHealthCheck = async () => {
+    if (isCheckingHealth) return;
+    setIsCheckingHealth(true);
+    setHealthMessage(null);
+    try {
+      const res = await desktopApi.runArchiveHealthScrub();
+      if (res) {
+        setHealthSummary(res);
+        setHealthMessage(
+          res.corruptedCount === 0 && res.missingCount === 0
+            ? `All ${res.verifiedCount.toLocaleString()} checked files passed integrity verification.`
+            : `Found ${res.corruptedCount} corrupted and ${res.missingCount} missing file(s).`
+        );
+      }
+    } catch (e) {
+      setHealthMessage(String(e));
+    } finally {
+      setIsCheckingHealth(false);
+      setHealthProgress(null);
+    }
+  };
+
+  const handleRestoreFromBackup = async (assetId: string) => {
+    const defaultBackupDir = cloudBackupConfig.driveLocalSyncDir || "";
+    const picked =
+      defaultBackupDir || (await pickNativeFolder("Select Backup Folder to Restore From"));
+    if (!picked) return;
+    setHealthMessage(null);
+    try {
+      const restoredFrom = await desktopApi.restoreAssetFromBackup(assetId, picked);
+      if (restoredFrom) {
+        const refreshed = await desktopApi.getArchiveHealthSummary();
+        if (refreshed) setHealthSummary(refreshed);
+        onNotify?.("File restored from backup.");
+        onRefreshLibrary?.();
+      }
+    } catch (e) {
+      const fallback = await pickNativeFolder("Backup not matched — select another Backup Folder");
+      if (fallback && fallback !== picked) {
+        try {
+          await desktopApi.restoreAssetFromBackup(assetId, fallback);
+          const refreshed = await desktopApi.getArchiveHealthSummary();
+          if (refreshed) setHealthSummary(refreshed);
+          onNotify?.("File restored from backup.");
+          onRefreshLibrary?.();
+        } catch (err2) {
+          setHealthMessage(String(err2));
+        }
+      } else {
+        setHealthMessage(String(e));
+      }
+    }
+  };
   const [targetDataDir, setTargetDataDir] = useState(
     storageConfig?.configuredDataDir || storageConfig?.activeDataDir || ""
   );
@@ -1136,6 +1248,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </select>
           </div>
 
+          {onToggleAutoAdvanceCulling && (
+            <div className="pt-3.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-sm">Auto-Advance When Culling</div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Automatically move to the next photo after rating or flagging in full-screen view.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoAdvanceCulling}
+                onChange={(e) => onToggleAutoAdvanceCulling(e.target.checked)}
+                className="w-4 h-4 accent-blue-500 cursor-pointer"
+              />
+            </div>
+          )}
+
           <div className="pt-3.5 border-t border-[var(--border-subtle)] space-y-2.5">
             <div className="font-semibold text-sm flex items-center gap-1.5">
               <Clock className="w-4 h-4 text-blue-400" /> Shift Photo Dates / Timezone
@@ -1159,6 +1288,537 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Apply Shift
               </button>
             </div>
+          </div>
+        </section>
+
+        {/* ================= SECTION 5: ARCHIVE HEALTH (F23) ================= */}
+        <section className="rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] p-5 space-y-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                Archive Health
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                Verify original files on disk for missing items or silent corruption.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isCheckingHealth}
+              onClick={handleRunHealthCheck}
+              className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingHealth ? "animate-spin" : ""}`} />
+              {isCheckingHealth ? "Checking..." : "Check Integrity"}
+            </button>
+          </div>
+
+          {healthSummary && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <div className="text-[10px] text-[var(--text-muted)]">Verified</div>
+                <div className="text-sm font-bold text-emerald-400 mt-0.5">
+                  {healthSummary.verifiedCount.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <div className="text-[10px] text-[var(--text-muted)]">Corrupted</div>
+                <div
+                  className={`text-sm font-bold mt-0.5 ${
+                    healthSummary.corruptedCount > 0 ? "text-rose-400" : "text-[var(--text-primary)]"
+                  }`}
+                >
+                  {healthSummary.corruptedCount.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <div className="text-[10px] text-[var(--text-muted)]">Missing</div>
+                <div
+                  className={`text-sm font-bold mt-0.5 ${
+                    healthSummary.missingCount > 0 ? "text-amber-400" : "text-[var(--text-primary)]"
+                  }`}
+                >
+                  {healthSummary.missingCount.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <div className="text-[10px] text-[var(--text-muted)]">Not Backed Up</div>
+                <div className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
+                  {healthSummary.unbackedUpCount.toLocaleString()}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {healthProgress && healthProgress.total > 0 && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                <span className="truncate">Checking {healthProgress.currentFile}</span>
+                <span className="font-mono shrink-0">
+                  {healthProgress.checked.toLocaleString()} / {healthProgress.total.toLocaleString()}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-all"
+                  style={{ width: `${Math.round((healthProgress.checked / healthProgress.total) * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {healthMessage && (
+            <div className="text-[11px] text-[var(--text-secondary)]">{healthMessage}</div>
+          )}
+
+          {healthSummary && healthSummary.issues.length > 0 && (
+            <div className="rounded-xl border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] max-h-48 overflow-y-auto">
+              {healthSummary.issues.map((iss) => (
+                <div key={iss.assetId} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">
+                      <span
+                        className={`inline-block w-2 h-2 rounded-full mr-1.5 ${
+                          iss.status === "corrupted" ? "bg-rose-500" : "bg-amber-400"
+                        }`}
+                      />
+                      {iss.fileName}
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] truncate">{iss.filePath}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRestoreFromBackup(iss.assetId)}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium shrink-0"
+                  >
+                    Restore…
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* ================= SECTION 6: LIBRARY RESCUE TOOLS (F22 — COLLAPSIBLE) ================= */}
+        <section className="rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] p-5 space-y-3 text-xs">
+          <div>
+            <h3 className="text-sm font-bold flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-blue-400" />
+              Library Tools
+            </h3>
+            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+              Repair Google Takeout exports, organize folders by date, or merge multiple drives without duplicates.
+            </p>
+          </div>
+
+          {toolError && (
+            <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px]">
+              {toolError}
+            </div>
+          )}
+
+          {/* Tool 1: Google Takeout Repair */}
+          <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                setToolError(null);
+                setOpenTool((cur) => (cur === "takeout" ? null : "takeout"));
+              }}
+              className="w-full px-4 py-2.5 flex items-center justify-between hover:bg-[var(--bg-hover)]/50 text-left font-medium"
+            >
+              <span className="flex items-center gap-2">
+                {openTool === "takeout" ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                Google Takeout Repair
+              </span>
+              <span className="text-[10px] text-[var(--text-muted)]">Restore dates &amp; GPS from JSON</span>
+            </button>
+            {openTool === "takeout" && (
+              <div className="px-4 pb-4 pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+                <div className="flex gap-2">
+                  <input
+                    value={takeoutDir}
+                    onChange={(e) => {
+                      setTakeoutDir(e.target.value);
+                      setTakeoutResult(null);
+                    }}
+                    placeholder="Select extracted Google Takeout folder..."
+                    className="flex-1 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const p = await pickNativeFolder("Select Google Takeout Folder");
+                      if (p) {
+                        setTakeoutDir(p);
+                        setTakeoutResult(null);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
+                  >
+                    Browse…
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={takeoutWriteXmp}
+                      onChange={(e) => setTakeoutWriteXmp(e.target.checked)}
+                      className="accent-blue-500"
+                    />
+                    <span>Write .xmp sidecars</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={toolBusy || !takeoutDir.trim()}
+                      onClick={async () => {
+                        setToolBusy(true);
+                        setToolError(null);
+                        try {
+                          const res = await desktopApi.repairGoogleTakeout(takeoutDir.trim(), true, takeoutWriteXmp);
+                          setTakeoutResult(res);
+                        } catch (e) {
+                          setToolError(String(e));
+                        } finally {
+                          setToolBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] disabled:opacity-40 font-medium"
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={toolBusy || !takeoutDir.trim()}
+                      onClick={async () => {
+                        setToolBusy(true);
+                        setToolError(null);
+                        try {
+                          const res = await desktopApi.repairGoogleTakeout(takeoutDir.trim(), false, takeoutWriteXmp);
+                          setTakeoutResult(res);
+                          onRefreshLibrary?.();
+                          if (res) onNotify?.(`Repaired metadata for ${res.matchedFiles.toLocaleString()} photo(s).`);
+                        } catch (e) {
+                          setToolError(String(e));
+                        } finally {
+                          setToolBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold"
+                    >
+                      Repair
+                    </button>
+                  </div>
+                </div>
+                {takeoutResult && (
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[11px] space-y-1">
+                    <div className="font-medium">
+                      {takeoutResult.dryRun ? "Preview: " : "Done: "}
+                      {takeoutResult.matchedFiles.toLocaleString()} matched ·{" "}
+                      {takeoutResult.datesRestored.toLocaleString()} dates ·{" "}
+                      {takeoutResult.gpsRestored.toLocaleString()} GPS ·{" "}
+                      {takeoutResult.descriptionsRestored.toLocaleString()} captions
+                    </div>
+                    {takeoutResult.sampleChanges.slice(0, 4).map((line, i) => (
+                      <div key={i} className="text-[10px] font-mono text-[var(--text-muted)] truncate">
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Tool 2: Sort Existing Folder by Date */}
+          <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                setToolError(null);
+                setOpenTool((cur) => (cur === "resort" ? null : "resort"));
+              }}
+              className="w-full px-4 py-2.5 flex items-center justify-between hover:bg-[var(--bg-hover)]/50 text-left font-medium"
+            >
+              <span className="flex items-center gap-2">
+                {openTool === "resort" ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                Sort Folder by Date
+              </span>
+              <span className="text-[10px] text-[var(--text-muted)]">Organize into YYYY/MM/DD</span>
+            </button>
+            {openTool === "resort" && (
+              <div className="px-4 pb-4 pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="flex gap-1.5">
+                    <input
+                      value={resortSrcDir}
+                      onChange={(e) => {
+                        setResortSrcDir(e.target.value);
+                        setResortResult(null);
+                      }}
+                      placeholder="Source folder..."
+                      className="flex-1 min-w-0 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const p = await pickNativeFolder("Select Source Folder to Sort");
+                        if (p) setResortSrcDir(p);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] shrink-0"
+                    >
+                      Source…
+                    </button>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={resortDstDir}
+                      onChange={(e) => {
+                        setResortDstDir(e.target.value);
+                        setResortResult(null);
+                      }}
+                      placeholder="Destination root..."
+                      className="flex-1 min-w-0 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const p = await pickNativeFolder("Select Destination Root Folder");
+                        if (p) setResortDstDir(p);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] shrink-0"
+                    >
+                      Target…
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={resortMoveMode}
+                      onChange={(e) => setResortMoveMode(e.target.checked)}
+                      className="accent-blue-500"
+                    />
+                    <span>Move files instead of copying</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={toolBusy || !resortSrcDir.trim() || !resortDstDir.trim()}
+                      onClick={async () => {
+                        setToolBusy(true);
+                        setToolError(null);
+                        try {
+                          const res = await desktopApi.resortFolderByDate(
+                            resortSrcDir.trim(),
+                            resortDstDir.trim(),
+                            resortMoveMode,
+                            true
+                          );
+                          setResortResult(res);
+                        } catch (e) {
+                          setToolError(String(e));
+                        } finally {
+                          setToolBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] disabled:opacity-40 font-medium"
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={toolBusy || !resortSrcDir.trim() || !resortDstDir.trim()}
+                      onClick={async () => {
+                        setToolBusy(true);
+                        setToolError(null);
+                        try {
+                          const res = await desktopApi.resortFolderByDate(
+                            resortSrcDir.trim(),
+                            resortDstDir.trim(),
+                            resortMoveMode,
+                            false
+                          );
+                          setResortResult(res);
+                          onRefreshLibrary?.();
+                          if (res) onNotify?.(`Organized ${res.plannedOrMoved.toLocaleString()} file(s).`);
+                        } catch (e) {
+                          setToolError(String(e));
+                        } finally {
+                          setToolBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold"
+                    >
+                      {resortMoveMode ? "Move & Sort" : "Copy & Sort"}
+                    </button>
+                  </div>
+                </div>
+                {resortResult && (
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[11px] space-y-1">
+                    <div className="font-medium">
+                      {resortResult.dryRun ? "Preview: " : "Done: "}
+                      {resortResult.plannedOrMoved.toLocaleString()} of {resortResult.totalFiles.toLocaleString()} files
+                      {resortResult.skippedExisting > 0 ? ` · ${resortResult.skippedExisting} skipped` : ""}
+                    </div>
+                    {resortResult.sampleMoves.slice(0, 4).map((line, i) => (
+                      <div key={i} className="text-[10px] font-mono text-[var(--text-muted)] truncate">
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Tool 3: Merge Multiple Drives (Deduplicated) */}
+          <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                setToolError(null);
+                setOpenTool((cur) => (cur === "merge" ? null : "merge"));
+              }}
+              className="w-full px-4 py-2.5 flex items-center justify-between hover:bg-[var(--bg-hover)]/50 text-left font-medium"
+            >
+              <span className="flex items-center gap-2">
+                {openTool === "merge" ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                Merge Drives
+              </span>
+              <span className="text-[10px] text-[var(--text-muted)]">Deduplicated consolidation</span>
+            </button>
+            {openTool === "merge" && (
+              <div className="px-4 pb-4 pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      Source Drives / Folders ({mergeSrcDirs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const p = await pickNativeFolder("Add Source Drive or Folder to Merge");
+                        if (p && !mergeSrcDirs.includes(p)) {
+                          setMergeSrcDirs((prev) => [...prev, p]);
+                          setMergeResult(null);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px]"
+                    >
+                      + Add Source
+                    </button>
+                  </div>
+                  {mergeSrcDirs.length > 0 && (
+                    <div className="space-y-1">
+                      {mergeSrcDirs.map((dir) => (
+                        <div
+                          key={dir}
+                          className="px-2.5 py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 font-mono text-[10px]"
+                        >
+                          <span className="truncate">{dir}</span>
+                          <button
+                            type="button"
+                            onClick={() => setMergeSrcDirs((prev) => prev.filter((x) => x !== dir))}
+                            className="text-[var(--text-muted)] hover:text-rose-400"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    value={mergeDstDir}
+                    onChange={(e) => {
+                      setMergeDstDir(e.target.value);
+                      setMergeResult(null);
+                    }}
+                    placeholder="Consolidated target folder..."
+                    className="flex-1 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const p = await pickNativeFolder("Select Consolidated Target Folder");
+                      if (p) setMergeDstDir(p);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)]"
+                  >
+                    Target…
+                  </button>
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={toolBusy || mergeSrcDirs.length === 0 || !mergeDstDir.trim()}
+                    onClick={async () => {
+                      setToolBusy(true);
+                      setToolError(null);
+                      try {
+                        const res = await desktopApi.mergeDrives(mergeSrcDirs, mergeDstDir.trim(), true);
+                        setMergeResult(res);
+                      } catch (e) {
+                        setToolError(String(e));
+                      } finally {
+                        setToolBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] disabled:opacity-40 font-medium"
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    disabled={toolBusy || mergeSrcDirs.length === 0 || !mergeDstDir.trim()}
+                    onClick={async () => {
+                      setToolBusy(true);
+                      setToolError(null);
+                      try {
+                        const res = await desktopApi.mergeDrives(mergeSrcDirs, mergeDstDir.trim(), false);
+                        setMergeResult(res);
+                        if (res) {
+                          onNotify?.(
+                            `Merged ${res.copiedCount.toLocaleString()} unique file(s), skipped ${res.duplicatesSkipped.toLocaleString()} duplicate(s).`
+                          );
+                        }
+                      } catch (e) {
+                        setToolError(String(e));
+                      } finally {
+                        setToolBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-semibold"
+                  >
+                    Merge Unique Copies
+                  </button>
+                </div>
+
+                {mergeResult && (
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[11px] space-y-1">
+                    <div className="font-medium">
+                      {mergeResult.dryRun ? "Preview: " : "Done: "}
+                      {mergeResult.uniqueToCopy.toLocaleString()} unique ·{" "}
+                      {mergeResult.duplicatesSkipped.toLocaleString()} duplicates skipped (
+                      {formatBytes(mergeResult.bytesSavedDedup)} saved)
+                    </div>
+                    {mergeResult.sampleActions.slice(0, 4).map((line, i) => (
+                      <div key={i} className="text-[10px] font-mono text-[var(--text-muted)] truncate">
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </section>
       </div>

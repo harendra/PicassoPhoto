@@ -4,10 +4,10 @@ use crate::media;
 use crate::models::*;
 use crate::watcher::LibraryWatcher;
 use crate::write_bootstrap_data_dir;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use image::ImageFormat;
 use rusqlite::params;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1948,6 +1948,12 @@ pub async fn assets_export_resize(
                     img = media::apply_text_watermark(img, wm, wm_pos, wm_opacity);
                 }
             }
+            if let Some(ref logo_path) = req.watermark_image_path {
+                let trimmed_logo = logo_path.trim();
+                if !trimmed_logo.is_empty() {
+                    img = media::apply_image_watermark(img, Path::new(trimmed_logo), wm_pos, wm_opacity);
+                }
+            }
 
             let stem = Path::new(&fname)
                 .file_stem()
@@ -3856,4 +3862,1349 @@ pub fn window_apply_theme(app: AppHandle, theme: String) -> Result<(), String> {
         apply_native_window_theme(&win, &theme);
     }
     Ok(())
+}
+
+/* ================= F16: HIDE PEOPLE & EXPORT XMP FACE REGIONS ================= */
+
+#[tauri::command]
+pub fn people_set_hidden(
+    state: State<'_, AppState>,
+    person_id: String,
+    hidden: bool,
+) -> Result<Vec<PersonCluster>, String> {
+    state.db.set_person_hidden(&person_id, hidden)
+}
+
+#[tauri::command]
+pub async fn people_export_xmp(
+    state: State<'_, AppState>,
+    asset_ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_ids: Vec<String> = match asset_ids {
+            Some(ids) if !ids.is_empty() => ids,
+            _ => {
+                let conn = db.conn.lock().map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT fd.asset_id
+                         FROM face_detections fd
+                         INNER JOIN people p ON p.id = fd.person_id
+                         INNER JOIN assets a ON a.id = fd.asset_id
+                         WHERE a.is_trashed = 0 AND p.is_hidden = 0 AND p.name != ''",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            }
+        };
+
+        let mut exported = 0usize;
+        for id in target_ids {
+            if let Ok(Some(asset)) = db.get_asset_by_id(&id) {
+                let regions = db.get_face_regions_for_asset(&id);
+                if regions.is_empty() {
+                    continue;
+                }
+                if media::write_xmp_sidecar(
+                    Path::new(&asset.file_path),
+                    asset.title.as_deref(),
+                    asset.ai_caption.as_deref(),
+                    asset.creator.as_deref(),
+                    asset.copyright.as_deref(),
+                    &asset.tags,
+                    if asset.rating > 0 { Some(asset.rating) } else { None },
+                    &regions,
+                )
+                .is_ok()
+                {
+                    exported += 1;
+                }
+            }
+        }
+        Ok(exported)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ================= F17: VISUAL SIMILARITY & COLOR BACKFILL ================= */
+
+#[tauri::command]
+pub async fn assets_find_similar(
+    state: State<'_, AppState>,
+    asset_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<SimilarAssetResult>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.find_similar_assets(&asset_id, limit.unwrap_or(60))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn assets_backfill_visual_index(
+    state: State<'_, AppState>,
+    max_items: Option<usize>,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(db.backfill_visual_index(max_items.unwrap_or(5000)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ================= F19 & F21: BATCH METADATA (XMP/IPTC) & SMART RENAMER ================= */
+
+#[tauri::command]
+pub async fn assets_batch_update_metadata(
+    state: State<'_, AppState>,
+    req: BatchMetadataUpdateRequest,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.batch_update_metadata(&req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if matches!(
+            ch,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+        ) {
+            out.push('_');
+        } else if ch.is_whitespace() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let collapsed = out.trim_matches(|c| c == '_' || c == '.' || c == '-');
+    collapsed.chars().take(64).collect()
+}
+
+fn render_rename_template(template: &str, asset: &Asset, seq: usize) -> String {
+    let dt = DateTime::parse_from_rfc3339(&asset.effective_date)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let orig_stem = Path::new(&asset.file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let camera = asset
+        .exif
+        .as_ref()
+        .and_then(|e| e.camera_model.as_deref())
+        .map(sanitize_filename_part)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Camera".to_string());
+    let lens = asset
+        .exif
+        .as_ref()
+        .and_then(|e| e.lens_model.as_deref())
+        .map(sanitize_filename_part)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Lens".to_string());
+    let species = asset
+        .species_name
+        .as_deref()
+        .or(asset.species_family.as_deref())
+        .map(sanitize_filename_part)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Photo".to_string());
+    let subject = asset
+        .subject_category
+        .as_deref()
+        .map(sanitize_filename_part)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "General".to_string());
+
+    let mut rendered = template
+        .replace("{YYYY}", &format!("{:04}", dt.year()))
+        .replace("{MM}", &format!("{:02}", dt.month()))
+        .replace("{DD}", &format!("{:02}", dt.day()))
+        .replace("{HH}", &format!("{:02}", dt.hour()))
+        .replace("{mm}", &format!("{:02}", dt.minute()))
+        .replace("{ss}", &format!("{:02}", dt.second()))
+        .replace("{Camera}", &camera)
+        .replace("{Lens}", &lens)
+        .replace("{Species}", &species)
+        .replace("{Subject}", &subject)
+        .replace("{Original}", &sanitize_filename_part(orig_stem));
+
+    // Handle `{Seq}` and `{Seq:0001}` style padded sequence tokens
+    while let Some(start) = rendered.find("{Seq") {
+        let rest = &rendered[start..];
+        let Some(end_rel) = rest.find('}') else {
+            break;
+        };
+        let token = &rest[..=end_rel];
+        let width = token
+            .strip_prefix("{Seq:")
+            .and_then(|s| s.strip_suffix('}'))
+            .map(|pad| pad.len().clamp(1, 8))
+            .unwrap_or(4);
+        let replacement = format!("{:0width$}", seq, width = width);
+        rendered.replace_range(start..start + end_rel + 1, &replacement);
+    }
+
+    let safe = sanitize_filename_part(&rendered);
+    if safe.is_empty() {
+        format!("{}_{:04}", sanitize_filename_part(orig_stem), seq)
+    } else {
+        safe
+    }
+}
+
+fn find_paired_sibling(asset: &Asset) -> Option<PathBuf> {
+    if let Some(ref pr) = asset.paired_raw_path {
+        let p = PathBuf::from(pr);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let src = Path::new(&asset.file_path);
+    let parent = src.parent()?;
+    let stem = src.file_stem()?.to_str()?;
+    let cur_ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let candidates: &[&str] = if asset.media_type == "raw" {
+        &["jpg", "JPG", "jpeg", "JPEG"]
+    } else if asset.media_type == "jpeg" {
+        media::RAW_EXTENSIONS
+    } else {
+        return None;
+    };
+    for ext in candidates {
+        if ext.to_ascii_lowercase() == cur_ext {
+            continue;
+        }
+        let p_lower = parent.join(format!("{}.{}", stem, ext));
+        if p_lower.exists() {
+            return Some(p_lower);
+        }
+        let p_upper = parent.join(format!("{}.{}", stem, ext.to_ascii_uppercase()));
+        if p_upper.exists() {
+            return Some(p_upper);
+        }
+    }
+    None
+}
+
+fn build_rename_preview(
+    db: &Database,
+    asset_ids: &[String],
+    template: &str,
+    start_seq: usize,
+) -> Result<Vec<BatchRenamePreviewItem>, String> {
+    let mut assets_list = Vec::with_capacity(asset_ids.len());
+    for id in asset_ids {
+        if let Ok(Some(a)) = db.get_asset_by_id(id) {
+            assets_list.push(a);
+        }
+    }
+
+    let source_keys: HashSet<String> = assets_list
+        .iter()
+        .map(|a| db::normalize_path_key(&a.file_path))
+        .collect();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(assets_list.len());
+
+    for (idx, asset) in assets_list.iter().enumerate() {
+        let src = Path::new(&asset.file_path);
+        let parent = src.parent().unwrap_or_else(|| Path::new(""));
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let new_stem = render_rename_template(template, asset, start_seq + idx);
+        let new_name = if ext.is_empty() {
+            new_stem.clone()
+        } else {
+            format!("{}.{}", new_stem, ext)
+        };
+        let new_path_buf = parent.join(&new_name);
+        let new_path = new_path_buf.to_string_lossy().to_string();
+        let new_key = db::normalize_path_key(&new_path);
+        let old_key = db::normalize_path_key(&asset.file_path);
+
+        let paired = find_paired_sibling(asset);
+        let (paired_old_path, paired_new_path) = match paired {
+            Some(p) => {
+                let p_ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let p_new = if p_ext.is_empty() {
+                    parent.join(&new_stem)
+                } else {
+                    parent.join(format!("{}.{}", new_stem, p_ext))
+                };
+                (
+                    Some(p.to_string_lossy().to_string()),
+                    Some(p_new.to_string_lossy().to_string()),
+                )
+            }
+            None => (None, None),
+        };
+
+        let mut conflict = false;
+        let mut reason = None;
+        if !src.exists() {
+            conflict = true;
+            reason = Some("Source file missing".to_string());
+        } else if !seen_targets.insert(new_key.clone()) {
+            conflict = true;
+            reason = Some("Duplicate target name in batch".to_string());
+        } else if new_key != old_key && new_path_buf.exists() && !source_keys.contains(&new_key) {
+            conflict = true;
+            reason = Some("File already exists".to_string());
+        }
+
+        out.push(BatchRenamePreviewItem {
+            asset_id: asset.id.clone(),
+            old_path: asset.file_path.clone(),
+            old_name: asset.file_name.clone(),
+            new_name,
+            new_path,
+            paired_old_path,
+            paired_new_path,
+            conflict,
+            reason,
+        });
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn assets_preview_batch_rename(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    template: String,
+    start_seq: Option<usize>,
+) -> Result<Vec<BatchRenamePreviewItem>, String> {
+    build_rename_preview(&state.db, &asset_ids, &template, start_seq.unwrap_or(1))
+}
+
+#[tauri::command]
+pub async fn assets_execute_batch_rename(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    template: String,
+    start_seq: Option<usize>,
+) -> Result<BatchRenameExecuteResult, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = build_rename_preview(&db, &asset_ids, &template, start_seq.unwrap_or(1))?;
+        let batch_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let mut renamed_count = 0usize;
+        let mut paired_renamed_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut errors = Vec::new();
+
+        // Phase 1: Rename non-conflicting changed files via unique temp paths to avoid intra-batch collisions
+        let mut staged: Vec<(BatchRenamePreviewItem, PathBuf, Option<PathBuf>)> = Vec::new();
+        for item in items {
+            if item.conflict || db::normalize_path_key(&item.old_path) == db::normalize_path_key(&item.new_path) {
+                skipped_count += 1;
+                continue;
+            }
+            let src = PathBuf::from(&item.old_path);
+            let tmp = src.with_file_name(format!(".picasso_ren_{}", Uuid::new_v4()));
+            if let Err(e) = fs::rename(&src, &tmp) {
+                errors.push(format!("{}: {}", item.old_name, e));
+                continue;
+            }
+            let mut paired_tmp = None;
+            if let Some(ref p_old) = item.paired_old_path {
+                let p_src = PathBuf::from(p_old);
+                if p_src.exists() {
+                    let pt = p_src.with_file_name(format!(".picasso_ren_p_{}", Uuid::new_v4()));
+                    if fs::rename(&p_src, &pt).is_ok() {
+                        paired_tmp = Some(pt);
+                    }
+                }
+            }
+            staged.push((item, tmp, paired_tmp));
+        }
+
+        // Phase 2: Move temp paths to final targets, sync `.xmp` sidecars, update SQLite & record undo history
+        let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (item, tmp, paired_tmp) in staged {
+            let dst = PathBuf::from(&item.new_path);
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::rename(&tmp, &item.old_path);
+                if let (Some(pt), Some(ref po)) = (paired_tmp, &item.paired_old_path) {
+                    let _ = fs::rename(&pt, po);
+                }
+                errors.push(format!("{}: {}", item.old_name, e));
+                continue;
+            }
+
+            // Sync sibling .xmp sidecar if present
+            let old_xmp = Path::new(&item.old_path).with_extension("xmp");
+            if old_xmp.exists() {
+                let new_xmp = dst.with_extension("xmp");
+                let _ = fs::rename(&old_xmp, &new_xmp);
+            }
+
+            let mut actual_paired_new: Option<String> = None;
+            if let (Some(pt), Some(ref pn)) = (paired_tmp, &item.paired_new_path) {
+                if fs::rename(&pt, pn).is_ok() {
+                    actual_paired_new = Some(pn.clone());
+                    paired_renamed_count += 1;
+                    // Update paired asset row if also indexed in catalog
+                    if let Some(ref po) = item.paired_old_path {
+                        let p_new_name = Path::new(pn)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&item.new_name);
+                        let _ = tx.execute(
+                            "UPDATE assets SET file_path = ?1, file_name = ?2 WHERE file_path = ?3",
+                            params![pn, p_new_name, po],
+                        );
+                    }
+                } else if let Some(ref po) = item.paired_old_path {
+                    let _ = fs::rename(&pt, po);
+                }
+            }
+
+            let _ = tx.execute(
+                "UPDATE assets SET file_path = ?1, file_name = ?2, paired_raw_path = COALESCE(?3, paired_raw_path) WHERE id = ?4",
+                params![item.new_path, item.new_name, actual_paired_new, item.asset_id],
+            );
+            let _ = tx.execute(
+                "INSERT INTO rename_history (batch_id, asset_id, old_path, new_path, paired_old_path, paired_new_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    batch_id,
+                    item.asset_id,
+                    item.old_path,
+                    item.new_path,
+                    item.paired_old_path,
+                    actual_paired_new,
+                    now
+                ],
+            );
+            renamed_count += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(BatchRenameExecuteResult {
+            batch_id,
+            renamed_count,
+            paired_renamed_count,
+            skipped_count,
+            errors,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn assets_undo_batch_rename(
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let rows: Vec<(String, String, String, Option<String>, Option<String>)> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT asset_id, old_path, new_path, paired_old_path, paired_new_path
+                     FROM rename_history
+                     WHERE batch_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![&batch_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut reverted = 0usize;
+        let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (asset_id, old_path, new_path, p_old, p_new) in rows {
+            let cur = Path::new(&new_path);
+            let orig = Path::new(&old_path);
+            if cur.exists() && fs::rename(cur, orig).is_ok() {
+                let new_xmp = cur.with_extension("xmp");
+                if new_xmp.exists() {
+                    let _ = fs::rename(&new_xmp, orig.with_extension("xmp"));
+                }
+                let orig_name = orig
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo");
+                let _ = tx.execute(
+                    "UPDATE assets SET file_path = ?1, file_name = ?2, paired_raw_path = COALESCE(?3, paired_raw_path) WHERE id = ?4",
+                    params![old_path, orig_name, p_old, asset_id],
+                );
+                if let (Some(ref po), Some(ref pn)) = (&p_old, &p_new) {
+                    if Path::new(pn).exists() && fs::rename(pn, po).is_ok() {
+                        let po_name = Path::new(po)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(orig_name);
+                        let _ = tx.execute(
+                            "UPDATE assets SET file_path = ?1, file_name = ?2 WHERE file_path = ?3",
+                            params![po, po_name, pn],
+                        );
+                    }
+                }
+                reverted += 1;
+            }
+        }
+        let _ = tx.execute(
+            "DELETE FROM rename_history WHERE batch_id = ?1",
+            params![&batch_id],
+        );
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(reverted)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ================= F22: GOOGLE TAKEOUT REPAIR, FOLDER RE-SORT & DRIVE CONSOLIDATION ================= */
+
+fn resolve_takeout_media_for_json(json_path: &Path) -> Option<PathBuf> {
+    let parent = json_path.parent()?;
+    let fname = json_path.file_name()?.to_str()?;
+    let stem_without_json = fname
+        .strip_suffix(".supplemental-metadata.json")
+        .or_else(|| fname.strip_suffix(".supplemental-metada.json"))
+        .or_else(|| fname.strip_suffix(".json"))?;
+
+    let direct = parent.join(stem_without_json);
+    if direct.is_file() && media::classify_media(&direct).is_some() {
+        return Some(direct);
+    }
+
+    // Handle Google Takeout numbered suffixes e.g. `IMG_001.JPG(1).json` -> `IMG_001(1).JPG`
+    if let Some(paren_idx) = stem_without_json.rfind('(') {
+        if stem_without_json.ends_with(')') {
+            let suffix_num = &stem_without_json[paren_idx..];
+            let base = &stem_without_json[..paren_idx];
+            if let Some(dot_idx) = base.rfind('.') {
+                let candidate = parent.join(format!("{}{}{}", &base[..dot_idx], suffix_num, &base[dot_idx..]));
+                if candidate.is_file() && media::classify_media(&candidate).is_some() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    // Handle truncated 46-character Takeout stems by prefix match inside same directory
+    if stem_without_json.len() >= 20 {
+        let prefix = stem_without_json.to_ascii_lowercase();
+        if let Ok(rd) = fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() || media::classify_media(&p).is_none() {
+                    continue;
+                }
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if n.to_ascii_lowercase().starts_with(&prefix) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn library_takeout_repair(
+    state: State<'_, AppState>,
+    folder_path: String,
+    dry_run: bool,
+    write_xmp: bool,
+) -> Result<TakeoutRepairResult, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&folder_path);
+        if !root.exists() {
+            return Err(format!("Folder does not exist: {}", folder_path));
+        }
+
+        let mut matched_files = 0usize;
+        let mut dates_restored = 0usize;
+        let mut gps_restored = 0usize;
+        let mut descriptions_restored = 0usize;
+        let mut xmp_written = 0usize;
+        let mut sample_changes = Vec::new();
+        let mut errors = Vec::new();
+
+        // Build fast normalized-path -> asset_id lookup once
+        let path_to_id: HashMap<String, String> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT id, file_path FROM assets WHERE is_trashed = 0")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok())
+                .map(|(id, fp)| (db::normalize_path_key(&fp), id))
+                .collect()
+        };
+
+        let mut pending_updates: Vec<(
+            Option<String>,
+            PathBuf,
+            Option<String>,
+            Option<(f64, f64)>,
+            Option<String>,
+        )> = Vec::new();
+
+        for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| !s.eq_ignore_ascii_case("json"))
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(p) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            // Verify this is a Google Photos Takeout media JSON
+            let taken_ts = val
+                .pointer("/photoTakenTime/timestamp")
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or_else(|| v.as_i64())
+                })
+                .and_then(|secs| DateTime::from_timestamp(secs, 0))
+                .map(|dt| dt.to_rfc3339());
+
+            let gps = ["/geoData", "/geoDataExif"].iter().find_map(|ptr| {
+                let lat = val.pointer(&format!("{}/latitude", ptr))?.as_f64()?;
+                let lon = val.pointer(&format!("{}/longitude", ptr))?.as_f64()?;
+                if (lat.abs() > 0.0001 || lon.abs() > 0.0001)
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                {
+                    Some((lat, lon))
+                } else {
+                    None
+                }
+            });
+
+            let description = val
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            if taken_ts.is_none() && gps.is_none() && description.is_none() {
+                continue;
+            }
+
+            let Some(media_path) = resolve_takeout_media_for_json(p) else {
+                continue;
+            };
+            matched_files += 1;
+            if taken_ts.is_some() {
+                dates_restored += 1;
+            }
+            if gps.is_some() {
+                gps_restored += 1;
+            }
+            if description.is_some() {
+                descriptions_restored += 1;
+            }
+            if sample_changes.len() < 12 {
+                let fname = media_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo");
+                let mut parts = Vec::new();
+                if let Some(ref ts) = taken_ts {
+                    parts.push(format!("date {}", &ts[..10.min(ts.len())]));
+                }
+                if let Some((lat, lon)) = gps {
+                    parts.push(format!("GPS {:.3}, {:.3}", lat, lon));
+                }
+                if description.is_some() {
+                    parts.push("caption".to_string());
+                }
+                sample_changes.push(format!("{} -> {}", fname, parts.join(" · ")));
+            }
+
+            let key = db::normalize_path_key(&media_path.to_string_lossy());
+            let asset_id = path_to_id.get(&key).cloned();
+            pending_updates.push((asset_id, media_path, taken_ts, gps, description));
+        }
+
+        if !dry_run && !pending_updates.is_empty() {
+            let now = Utc::now().to_rfc3339();
+            {
+                let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                for (asset_id, _, taken_ts, gps, description) in &pending_updates {
+                    if let Some(id) = asset_id {
+                        if let Some(ts) = taken_ts {
+                            let _ = tx.execute(
+                                "UPDATE assets
+                                 SET captured_at = ?1, effective_date = ?1, effective_date_override = ?1, effective_date_source = 'exif'
+                                 WHERE id = ?2",
+                                params![ts, id],
+                            );
+                        }
+                        if let Some((lat, lon)) = gps {
+                            let _ = tx.execute(
+                                "UPDATE assets
+                                 SET location_lat = COALESCE(location_lat, ?1),
+                                     location_lon = COALESCE(location_lon, ?2),
+                                     location_source = COALESCE(location_source, 'user')
+                                 WHERE id = ?3",
+                                params![lat, lon, id],
+                            );
+                        }
+                        if let Some(desc) = description {
+                            let _ = tx.execute(
+                                "INSERT INTO asset_ai_analysis (asset_id, caption, analyzed_at)
+                                 VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(asset_id) DO UPDATE SET caption = COALESCE(asset_ai_analysis.caption, excluded.caption)",
+                                params![id, desc, now],
+                            );
+                        }
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+
+            if write_xmp {
+                for (_, media_path, _, _, description) in &pending_updates {
+                    match media::write_xmp_sidecar(
+                        media_path,
+                        None,
+                        description.as_deref(),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        &[],
+                    ) {
+                        Ok(_) => xmp_written += 1,
+                        Err(e) => errors.push(e),
+                    }
+                }
+            }
+        }
+
+        Ok(TakeoutRepairResult {
+            dry_run,
+            matched_files,
+            dates_restored,
+            gps_restored,
+            descriptions_restored,
+            xmp_written,
+            sample_changes,
+            errors,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn resolve_media_date_ymd(path: &Path, media_type: &str, file_size: u64) -> (String, String, String) {
+    let hdr = media::scan_header_single_open(path, media_type, file_size);
+    let ts_opt = hdr.captured_at.or_else(|| {
+        fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+    });
+    let dt = ts_opt
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+    (
+        format!("{:04}", dt.year()),
+        format!("{:02}", dt.month()),
+        format!("{:02}", dt.day()),
+    )
+}
+
+#[tauri::command]
+pub async fn library_resort_folder(
+    state: State<'_, AppState>,
+    source_folder: String,
+    target_root: String,
+    move_files: bool,
+    dry_run: bool,
+) -> Result<FolderResortResult, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let src_root = PathBuf::from(&source_folder);
+        let dst_root = PathBuf::from(&target_root);
+        if !src_root.exists() {
+            return Err(format!("Source folder does not exist: {}", source_folder));
+        }
+
+        let mut total_files = 0usize;
+        let mut planned_or_moved = 0usize;
+        let mut skipped_existing = 0usize;
+        let mut sample_moves = Vec::new();
+        let mut errors = Vec::new();
+        let mut db_path_updates: Vec<(String, String, String)> = Vec::new();
+
+        for entry in WalkDir::new(&src_root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let Some((mtype, _)) = media::classify_media(p) else {
+                continue;
+            };
+            total_files += 1;
+            let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo")
+                .to_string();
+            let (y, m, d) = resolve_media_date_ymd(p, mtype, file_size);
+            let day_dir = dst_root.join(&y).join(&m).join(&d);
+            let dest_path = day_dir.join(&fname);
+
+            if db::normalize_path_key(&p.to_string_lossy())
+                == db::normalize_path_key(&dest_path.to_string_lossy())
+            {
+                skipped_existing += 1;
+                continue;
+            }
+            if dest_path.exists() {
+                skipped_existing += 1;
+                continue;
+            }
+
+            if sample_moves.len() < 12 {
+                sample_moves.push(format!("{} -> {}/{}/{}/{}", fname, y, m, d, fname));
+            }
+
+            if !dry_run {
+                if let Err(e) = fs::create_dir_all(&day_dir) {
+                    errors.push(format!("{}: {}", fname, e));
+                    continue;
+                }
+                let op_res = if move_files {
+                    fs::rename(p, &dest_path).or_else(|_| {
+                        fs::copy(p, &dest_path)?;
+                        fs::remove_file(p)
+                    })
+                } else {
+                    fs::copy(p, &dest_path).map(|_| ())
+                };
+                match op_res {
+                    Ok(()) => {
+                        // Also carry over sibling .xmp if present
+                        let xmp_src = p.with_extension("xmp");
+                        if xmp_src.exists() {
+                            let xmp_dst = dest_path.with_extension("xmp");
+                            if move_files {
+                                let _ = fs::rename(&xmp_src, &xmp_dst).or_else(|_| {
+                                    fs::copy(&xmp_src, &xmp_dst).and_then(|_| fs::remove_file(&xmp_src))
+                                });
+                            } else {
+                                let _ = fs::copy(&xmp_src, &xmp_dst);
+                            }
+                        }
+                        if move_files {
+                            db_path_updates.push((
+                                p.to_string_lossy().to_string(),
+                                dest_path.to_string_lossy().to_string(),
+                                fname,
+                            ));
+                        }
+                        planned_or_moved += 1;
+                    }
+                    Err(e) => errors.push(format!("{}: {}", fname, e)),
+                }
+            } else {
+                planned_or_moved += 1;
+            }
+        }
+
+        if !dry_run && !db_path_updates.is_empty() {
+            let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+            if let Ok(tx) = conn.transaction() {
+                for (old_p, new_p, new_name) in db_path_updates {
+                    let _ = tx.execute(
+                        "UPDATE assets SET file_path = ?1, file_name = ?2 WHERE file_path = ?3",
+                        params![new_p, new_name, old_p],
+                    );
+                }
+                let _ = tx.commit();
+            }
+        }
+
+        Ok(FolderResortResult {
+            dry_run,
+            total_files,
+            planned_or_moved,
+            skipped_existing,
+            target_root,
+            sample_moves,
+            errors,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn library_merge_drives(
+    source_dirs: Vec<String>,
+    target_dir: String,
+    dry_run: bool,
+) -> Result<DriveMergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if source_dirs.is_empty() {
+            return Err("Select at least one source folder to merge.".to_string());
+        }
+        let target_root = PathBuf::from(&target_dir);
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+
+        // Pre-seed seen hashes from any files already in target_dir so merging is idempotent
+        if target_root.exists() {
+            for entry in WalkDir::new(&target_root).into_iter().filter_map(|e| e.ok()) {
+                if entry.file_type().is_file() && media::classify_media(entry.path()).is_some() {
+                    if let Ok(h) = media::compute_full_sha256(entry.path()) {
+                        seen_hashes.insert(h);
+                    }
+                }
+            }
+        }
+
+        let mut scanned_files = 0usize;
+        let mut unique_to_copy = 0usize;
+        let mut duplicates_skipped = 0usize;
+        let mut bytes_saved_dedup = 0i64;
+        let mut copied_count = 0usize;
+        let mut sample_actions = Vec::new();
+        let mut errors = Vec::new();
+
+        for src_str in &source_dirs {
+            let src_root = PathBuf::from(src_str);
+            if !src_root.exists() {
+                errors.push(format!("Folder not found: {}", src_str));
+                continue;
+            }
+            for entry in WalkDir::new(&src_root).into_iter().filter_map(|e| e.ok()) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let Some((mtype, _)) = media::classify_media(p) else {
+                    continue;
+                };
+                scanned_files += 1;
+                let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let Ok(hash) = media::compute_full_sha256(p) else {
+                    errors.push(format!("Unreadable: {}", p.display()));
+                    continue;
+                };
+                if !seen_hashes.insert(hash) {
+                    duplicates_skipped += 1;
+                    bytes_saved_dedup += file_size as i64;
+                    continue;
+                }
+
+                unique_to_copy += 1;
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo")
+                    .to_string();
+                let (y, m, d) = resolve_media_date_ymd(p, mtype, file_size);
+                let day_dir = target_root.join(&y).join(&m).join(&d);
+                let mut dest_path = day_dir.join(&fname);
+                if dest_path.exists() {
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    let mut n = 1usize;
+                    while dest_path.exists() && n < 10_000 {
+                        dest_path = if ext.is_empty() {
+                            day_dir.join(format!("{}_{}", stem, n))
+                        } else {
+                            day_dir.join(format!("{}_{}.{}", stem, n, ext))
+                        };
+                        n += 1;
+                    }
+                }
+
+                if sample_actions.len() < 12 {
+                    sample_actions.push(format!(
+                        "{} -> {}/{}/{}/{}",
+                        fname,
+                        y,
+                        m,
+                        d,
+                        dest_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&fname)
+                    ));
+                }
+
+                if !dry_run {
+                    if let Err(e) = fs::create_dir_all(&day_dir) {
+                        errors.push(format!("{}: {}", fname, e));
+                        continue;
+                    }
+                    match fs::copy(p, &dest_path) {
+                        Ok(_) => {
+                            let xmp_src = p.with_extension("xmp");
+                            if xmp_src.exists() {
+                                let _ = fs::copy(&xmp_src, dest_path.with_extension("xmp"));
+                            }
+                            copied_count += 1;
+                        }
+                        Err(e) => errors.push(format!("{}: {}", fname, e)),
+                    }
+                }
+            }
+        }
+
+        Ok(DriveMergeResult {
+            dry_run,
+            scanned_files,
+            unique_to_copy,
+            duplicates_skipped,
+            bytes_saved_dedup,
+            copied_count,
+            target_dir,
+            sample_actions,
+            errors,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ================= F23: ARCHIVE HEALTH & BIT-ROT VERIFICATION ================= */
+
+#[tauri::command]
+pub fn archive_health_summary(state: State<'_, AppState>) -> Result<ArchiveHealthSummary, String> {
+    state.db.get_archive_health_summary()
+}
+
+#[tauri::command]
+pub async fn archive_health_scrub(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: Option<String>,
+) -> Result<ArchiveHealthSummary, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let rows: Vec<(String, String, String, String, Option<String>, i64)> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            if let Some(ref fid) = folder_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, file_name, file_path, sha256_hash, verified_sha256, file_size_bytes
+                         FROM assets
+                         WHERE is_trashed = 0 AND folder_id = ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map(params![fid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, file_name, file_path, sha256_hash, verified_sha256, file_size_bytes
+                         FROM assets
+                         WHERE is_trashed = 0",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            }
+        };
+
+        let total = rows.len();
+        let mut verified = 0usize;
+        let mut corrupted = 0usize;
+        let mut missing = 0usize;
+        let mut log_batch: Vec<(String, Option<String>, Option<String>, String, Option<String>, bool)> =
+            Vec::with_capacity(64);
+
+        let flush_batch = |batch: &mut Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            bool,
+        )>| {
+            if batch.is_empty() {
+                return;
+            }
+            let now = Utc::now().to_rfc3339();
+            if let Ok(mut conn) = db.conn.lock() {
+                if let Ok(tx) = conn.transaction() {
+                    for (id, expected, actual, status, details, set_baseline) in batch.drain(..) {
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO integrity_check_logs
+                             (asset_id, expected_sha256, actual_sha256, status, details, checked_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![id, expected, actual, status, details, now],
+                        );
+                        if set_baseline {
+                            if let Some(ref h) = actual {
+                                let _ = tx.execute(
+                                    "UPDATE assets SET verified_sha256 = ?1 WHERE id = ?2",
+                                    params![h, id],
+                                );
+                            }
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        };
+
+        for (idx, (id, fname, fpath, fast_fp, verified_sha, expected_size)) in
+            rows.into_iter().enumerate()
+        {
+            let p = Path::new(&fpath);
+            if !p.exists() {
+                missing += 1;
+                log_batch.push((
+                    id,
+                    verified_sha.or(Some(fast_fp)),
+                    None,
+                    "missing".to_string(),
+                    Some("File not found on disk".to_string()),
+                    false,
+                ));
+            } else {
+                let meta_size = fs::metadata(p).map(|m| m.len() as i64).unwrap_or(-1);
+                match media::compute_full_sha256(p) {
+                    Ok(actual_sha) => {
+                        if let Some(ref expected) = verified_sha {
+                            if &actual_sha == expected {
+                                verified += 1;
+                                log_batch.push((
+                                    id,
+                                    Some(expected.clone()),
+                                    Some(actual_sha),
+                                    "ok".to_string(),
+                                    None,
+                                    false,
+                                ));
+                            } else {
+                                corrupted += 1;
+                                log_batch.push((
+                                    id,
+                                    Some(expected.clone()),
+                                    Some(actual_sha),
+                                    "corrupted".to_string(),
+                                    Some("Checksum mismatch (file modified or bit-rot detected)".to_string()),
+                                    false,
+                                ));
+                            }
+                        } else {
+                            // First full verification: verify fast 64 KB header fingerprint hasn't drifted first!
+                            let hdr = media::scan_header_single_open(p, "image", meta_size.max(0) as u64);
+                            if !fast_fp.is_empty() && meta_size == expected_size && hdr.fingerprint != fast_fp {
+                                corrupted += 1;
+                                log_batch.push((
+                                    id,
+                                    Some(fast_fp),
+                                    Some(actual_sha),
+                                    "corrupted".to_string(),
+                                    Some("Header fingerprint mismatch (bit-rot detected)".to_string()),
+                                    false,
+                                ));
+                            } else {
+                                verified += 1;
+                                log_batch.push((
+                                    id,
+                                    Some(actual_sha.clone()),
+                                    Some(actual_sha),
+                                    "ok".to_string(),
+                                    None,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        corrupted += 1;
+                        log_batch.push((
+                            id,
+                            verified_sha.or(Some(fast_fp)),
+                            None,
+                            "corrupted".to_string(),
+                            Some(format!("Read error: {}", e)),
+                            false,
+                        ));
+                    }
+                }
+            }
+
+            if log_batch.len() >= 40 {
+                flush_batch(&mut log_batch);
+            }
+            if idx % 10 == 0 || idx + 1 == total {
+                let _ = app.emit(
+                    "health://progress",
+                    ArchiveHealthProgressEvent {
+                        checked: idx + 1,
+                        total,
+                        verified,
+                        corrupted,
+                        missing,
+                        current_file: fname,
+                        done: false,
+                    },
+                );
+            }
+        }
+
+        flush_batch(&mut log_batch);
+        let _ = app.emit(
+            "health://progress",
+            ArchiveHealthProgressEvent {
+                checked: total,
+                total,
+                verified,
+                corrupted,
+                missing,
+                current_file: String::new(),
+                done: true,
+            },
+        );
+
+        db.get_archive_health_summary()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn archive_restore_from_backup(
+    state: State<'_, AppState>,
+    asset_id: String,
+    backup_source_dir: String,
+) -> Result<String, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (file_name, file_path, expected_sha, fast_fp): (String, String, Option<String>, String) = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_name, file_path, verified_sha256, sha256_hash FROM assets WHERE id = ?1",
+                params![&asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let backup_root = PathBuf::from(&backup_source_dir);
+        if !backup_root.exists() {
+            return Err("Backup folder does not exist.".to_string());
+        }
+
+        let mut matched_backup: Option<PathBuf> = None;
+        for entry in WalkDir::new(&backup_root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let same_name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case(&file_name))
+                .unwrap_or(false);
+            if !same_name {
+                continue;
+            }
+            if let Some(ref exp) = expected_sha {
+                if let Ok(actual) = media::compute_full_sha256(p) {
+                    if &actual == exp {
+                        matched_backup = Some(p.to_path_buf());
+                        break;
+                    }
+                }
+            } else {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let hdr = media::scan_header_single_open(p, "image", sz);
+                if hdr.fingerprint == fast_fp {
+                    matched_backup = Some(p.to_path_buf());
+                    break;
+                }
+            }
+        }
+
+        let Some(clean_src) = matched_backup else {
+            return Err(format!(
+                "No verified backup copy of {} found in {}",
+                file_name, backup_source_dir
+            ));
+        };
+
+        let dst = PathBuf::from(&file_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = dst.with_file_name(format!(".picasso_restore_{}", Uuid::new_v4()));
+        fs::copy(&clean_src, &tmp).map_err(|e| e.to_string())?;
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+
+        if let Ok(new_sha) = media::compute_full_sha256(&dst) {
+            let now = Utc::now().to_rfc3339();
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE assets SET verified_sha256 = ?1 WHERE id = ?2",
+                params![&new_sha, &asset_id],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO integrity_check_logs
+                 (asset_id, expected_sha256, actual_sha256, status, details, checked_at)
+                 VALUES (?1, ?2, ?3, 'ok', 'Restored from backup', ?4)",
+                params![&asset_id, &new_sha, &new_sha, now],
+            );
+        }
+
+        Ok(clean_src.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

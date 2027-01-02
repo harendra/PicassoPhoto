@@ -5,7 +5,10 @@ import {
   CloudUpload,
   CornerLeftUp,
   FileImage,
+  FilePenLine,
+  FileText,
   Film,
+  Flag,
   Folder,
   FolderMinus,
   FolderOpen,
@@ -44,9 +47,14 @@ import {
   AssetEdit,
   BackupProgressEvent,
   BackupTestResult,
+  BatchMetadataUpdateRequest,
+  BatchRenameExecuteResult,
   CloudBackupConfig,
   CloudBackupConfigUpdate,
   CloudBackupProvider,
+  ColorLabel,
+  CullingFlag,
+  DominantColorSwatch,
   ExportResizeRequest,
   GridLayout,
   ImportProgressEvent,
@@ -124,11 +132,20 @@ import {
   RemoveFolderModal,
 } from "./components/ActionModals";
 import { SettingsView } from "./components/SettingsView";
+import { BatchMetadataModal, BatchRenameModal } from "./components/LibraryToolsModals";
 import { TitleBar } from "./components/TitleBar";
 import {
   SUBJECT_CATEGORY_META,
   SubjectsView,
 } from "./components/SubjectsView";
+import {
+  COLOR_LABELS,
+  DOMINANT_COLOR_SWATCHES,
+  matchesAlbum,
+  matchesUnifiedSearchQuery,
+  normalizeTagPath,
+  summarizeSmartRules,
+} from "./lib/smartAlbums";
 import { subjectCategoryLabel } from "./lib/subjectBurstSampler";
 import { useSubjectDetection } from "./lib/useSubjectDetection";
 import { useSpeciesDetection } from "./lib/useSpeciesDetection";
@@ -263,6 +280,20 @@ export default function App() {
   const [hideQualityToastCard, setHideQualityToastCard] = useState<boolean>(false);
   const [hideFaceToastCard, setHideFaceToastCard] = useState<boolean>(false);
   const [searchFocused, setSearchFocused] = useState<boolean>(false);
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState<boolean>(false);
+  const [flagFilter, setFlagFilter] = useState<CullingFlag | "all">("all");
+  const [colorLabelFilter, setColorLabelFilter] = useState<ColorLabel | "all">("all");
+  const [dominantColorFilter, setDominantColorFilter] = useState<DominantColorSwatch | "all">("all");
+  const [hideScreenshots, setHideScreenshots] = useState<boolean>(false);
+  const [similarFilter, setSimilarFilter] = useState<{
+    sourceId: string;
+    sourceName: string;
+    scores: Map<string, number>;
+  } | null>(null);
+  const [autoAdvanceCulling, setAutoAdvanceCulling] = useState<boolean>(false);
+  const [metadataEditTargetIds, setMetadataEditTargetIds] = useState<string[] | null>(null);
+  const [renameTargetIds, setRenameTargetIds] = useState<string[] | null>(null);
+  const [lastRenameBatchId, setLastRenameBatchId] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<string>("all");
   const [pendingTimelineJumpDay, setPendingTimelineJumpDay] = useState<string | null>(null);
   const [highlightedDayKey, setHighlightedDayKey] = useState<string | null>(null);
@@ -439,6 +470,9 @@ export default function App() {
           if (typeof saved.lastImportDestDir === "string" && saved.lastImportDestDir.trim()) {
             setLastImportDestDir(saved.lastImportDestDir.trim());
           }
+          if (typeof saved.autoAdvanceCulling === "boolean") {
+            setAutoAdvanceCulling(saved.autoAdvanceCulling);
+          }
           resolvedOnboardingDone = Boolean(saved.onboardingCompleted);
           pendingFolder = saved.pendingAddFolder || null;
           pendingFile = saved.pendingOpenFile || null;
@@ -505,11 +539,12 @@ export default function App() {
           onboardingCompleted,
           externalPrograms,
           lastImportDestDir: lastImportDestDir || null,
+          autoAdvanceCulling,
         })
         .catch(() => {});
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted, externalPrograms, lastImportDestDir]);
+  }, [theme, scrollWheelMode, gridLayout, thumbSize, cacheLimitGb, groupBursts, onboardingCompleted, externalPrograms, lastImportDestDir, autoAdvanceCulling]);
 
   // Mirror saved external programs in localStorage (ensures persistence in browser mode too)
   useEffect(() => {
@@ -673,6 +708,7 @@ export default function App() {
     stopFaceDetection,
     renamePerson,
     mergePeople,
+    toggleHidePerson,
   } = useFaceDetection({
     assets,
     // Strictly avoid competing with Subject ML, scanning, copying, or full-screen viewing
@@ -1505,34 +1541,37 @@ export default function App() {
       list = list.filter((a) => matchesMediaFilter(a, mediaFilter));
     }
     if (activeAlbum) {
-      if (!activeAlbum.isSmart) {
-        list = list.filter((a) => activeAlbum.assetIds.includes(a.id));
-      } else if (activeAlbum.smartRule?.includes("rating >= 5")) {
-        list = list.filter((a) => a.rating >= 5 || a.isFavorite);
-      } else {
-        list = list.filter((a) => a.qualityTier === "low" || a.qualityTier === "mid");
-      }
+      list = list.filter((a) => matchesAlbum(a, activeAlbum));
+    }
+    if (similarFilter) {
+      list = list.filter((a) => a.id === similarFilter.sourceId || similarFilter.scores.has(a.id));
+    }
+    if (flagFilter !== "all") {
+      list = list.filter((a) => a.flag === flagFilter);
+    }
+    if (colorLabelFilter !== "all") {
+      list = list.filter((a) => a.colorLabel === colorLabelFilter);
+    }
+    if (dominantColorFilter !== "all") {
+      list = list.filter((a) => (a.dominantColor || "").toLowerCase() === dominantColorFilter);
+    }
+    if (hideScreenshots) {
+      list = list.filter((a) => !a.isScreenshot);
     }
     // Quality filtering is active on Timeline and Folder View whenever Quality mode is enabled
     if ((viewMode === "chronological" || viewMode === "folders") && showQualityBadges && qualityFilter !== "all") {
       list = list.filter((a) => a.qualityTier === qualityFilter);
     }
     if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      list = list.filter(
-        (a) =>
-          a.fileName.toLowerCase().includes(q) ||
-          (a.locationPlaceName || "").toLowerCase().includes(q) ||
-          (a.subjectCategory || "").toLowerCase().includes(q) ||
-          (a.speciesName || "").toLowerCase().includes(q) ||
-          (a.speciesFamily || "").toLowerCase().includes(q) ||
-          (a.aiSubject || "").toLowerCase().includes(q) ||
-          (a.aiCaption || "").toLowerCase().includes(q) ||
-          a.aiKeywords.some((k) => k.toLowerCase().includes(q)) ||
-          a.peopleNames.some((p) => p.toLowerCase().includes(q)) ||
-          (a.exif?.cameraModel || "").toLowerCase().includes(q) ||
-          (a.exif?.lensModel || "").toLowerCase().includes(q)
-      );
+      list = list.filter((a) => matchesUnifiedSearchQuery(a, searchQuery));
+    }
+
+    if (similarFilter) {
+      return [...list].sort((a, b) => {
+        if (a.id === similarFilter.sourceId) return -1;
+        if (b.id === similarFilter.sourceId) return 1;
+        return (similarFilter.scores.get(b.id) ?? 0) - (similarFilter.scores.get(a.id) ?? 0);
+      });
     }
 
     // Folder View: strictly chronological ASCENDING order (oldest -> newest)
@@ -1564,6 +1603,11 @@ export default function App() {
     selectedYear,
     mediaFilter,
     activeAlbum,
+    similarFilter,
+    flagFilter,
+    colorLabelFilter,
+    dominantColorFilter,
+    hideScreenshots,
     showQualityBadges,
     qualityFilter,
     searchQuery,
@@ -1585,22 +1629,179 @@ export default function App() {
   const visibleAssetsRef = useRef<Asset[]>(visibleAssets);
   visibleAssetsRef.current = visibleAssets;
 
-  // Global keyboard shortcuts (I for Info Panel, Ctrl+A to select all in view, Esc to deselect, Delete for Trash)
+  const allKnownTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of assets) {
+      if (a.isTrashed || !a.tags) continue;
+      for (const t of a.tags) {
+        if (t.trim()) set.add(t.trim());
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [assets]);
+
+  const rejectedInView = useMemo(
+    () => visibleAssets.filter((a) => !a.isTrashed && a.flag === "reject"),
+    [visibleAssets]
+  );
+
+  const hasExtraFilters =
+    flagFilter !== "all" ||
+    colorLabelFilter !== "all" ||
+    dominantColorFilter !== "all" ||
+    hideScreenshots;
+
+  const handleBatchCullSelected = useCallback(
+    async (ids: string[], patch: Partial<Asset>) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setAssets((prev) => prev.map((a) => (idSet.has(a.id) ? { ...a, ...patch } : a)));
+      try {
+        await desktopApi.batchUpdate({
+          assetIds: ids,
+          isFavorite: patch.isFavorite,
+          rating: patch.rating,
+          flag: patch.flag,
+          colorLabel: patch.colorLabel,
+          qualityTier: patch.qualityTier,
+        });
+      } catch (e) {
+        notify(`Failed to save changes: ${String(e)}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleFindSimilar = useCallback(
+    async (asset: Asset) => {
+      try {
+        const results = await desktopApi.findSimilarAssets(asset.id, 60);
+        if (results && results.length > 0) {
+          const map = new Map(results.map((r) => [r.assetId, r.score]));
+          setSimilarFilter({ sourceId: asset.id, sourceName: asset.fileName, scores: map });
+          setViewMode("chronological");
+          setActiveAlbum(null);
+          timelineRef.current?.scrollToTop();
+          notify(`Found ${results.length} visually similar photo${results.length === 1 ? "" : "s"}.`);
+        } else if (!isTauriRuntime()) {
+          // Browser preview fallback: match same subject/camera/dominantColor
+          const matches = assetsRef.current
+            .filter(
+              (a) =>
+                !a.isTrashed &&
+                a.id !== asset.id &&
+                ((asset.subjectCategory && a.subjectCategory === asset.subjectCategory) ||
+                  (asset.dominantColor && a.dominantColor === asset.dominantColor))
+            )
+            .slice(0, 24);
+          const map = new Map(matches.map((m, i) => [m.id, 0.9 - i * 0.02]));
+          setSimilarFilter({ sourceId: asset.id, sourceName: asset.fileName, scores: map });
+          setViewMode("chronological");
+          setActiveAlbum(null);
+        } else {
+          notify("No closely matching visual photos found.");
+        }
+      } catch (e) {
+        notify(`Visual similarity search failed: ${String(e)}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleBatchMetadataUpdate = useCallback(
+    async (req: BatchMetadataUpdateRequest) => {
+      await desktopApi.batchUpdateMetadata(req);
+      const idSet = new Set(req.assetIds);
+      const addNorm = (req.addTags || []).map(normalizeTagPath).filter(Boolean);
+      const remLower = new Set((req.removeTags || []).map((t) => normalizeTagPath(t).toLowerCase()));
+      setAssets((prev) =>
+        prev.map((a) => {
+          if (!idSet.has(a.id)) return a;
+          const nextTags = [...(a.tags || [])].filter((t) => !remLower.has(normalizeTagPath(t).toLowerCase()));
+          for (const t of addNorm) {
+            if (!nextTags.some((e) => e.toLowerCase() === t.toLowerCase())) nextTags.push(t);
+          }
+          nextTags.sort((x, y) => x.localeCompare(y));
+          return {
+            ...a,
+            ...(req.title !== undefined ? { title: req.title || null } : {}),
+            ...(req.caption !== undefined ? { aiCaption: req.caption || undefined } : {}),
+            ...(req.creator !== undefined ? { creator: req.creator || null } : {}),
+            ...(req.copyright !== undefined ? { copyright: req.copyright || null } : {}),
+            tags: nextTags,
+          };
+        })
+      );
+      notify(
+        `Updated metadata on ${req.assetIds.length.toLocaleString()} photo${req.assetIds.length === 1 ? "" : "s"}${
+          req.writeXmp ? " (+ .xmp)" : ""
+        }.`
+      );
+    },
+    [notify]
+  );
+
+  const handleBatchRenamed = useCallback(
+    (res: BatchRenameExecuteResult) => {
+      setLastRenameBatchId(res.batchId);
+      if (isTauriRuntime()) {
+        refreshFromNative(false, false);
+      }
+      notify(
+        `Renamed ${res.renamedCount.toLocaleString()} photo${res.renamedCount === 1 ? "" : "s"}${
+          res.pairedRenamedCount > 0 ? ` (+${res.pairedRenamedCount} paired)` : ""
+        }.`
+      );
+    },
+    [notify, refreshFromNative]
+  );
+
+  const handleUndoLastRename = useCallback(async () => {
+    if (!lastRenameBatchId) return;
+    const batchId = lastRenameBatchId;
+    setLastRenameBatchId(null);
+    try {
+      const n = await desktopApi.undoBatchRename(batchId);
+      refreshFromNative(false, false);
+      notify(`Restored ${n.toLocaleString()} original filename${n === 1 ? "" : "s"}.`);
+    } catch (e) {
+      notify(`Undo rename failed: ${String(e)}`);
+    }
+  }, [lastRenameBatchId, notify, refreshFromNative]);
+
+  const handleExportPeopleXmp = useCallback(async () => {
+    try {
+      const count = await desktopApi.exportPeopleXmp();
+      notify(
+        count > 0
+          ? `Wrote face region .xmp sidecars for ${count.toLocaleString()} photo${count === 1 ? "" : "s"}.`
+          : "No detected face regions to export yet."
+      );
+    } catch (e) {
+      notify(`XMP export failed: ${String(e)}`);
+    }
+  }, [notify]);
+
+  // Global keyboard shortcuts (I for Info Panel, 0-5/P/X/U/6-9 Culling, Ctrl+A, Esc, Delete)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
         lightboxState ||
         showImportModal ||
         showExportModal ||
+        showCompareModal ||
         viewMode === "settings" ||
         showOnboardingModal ||
         locationTargetIds ||
+        metadataEditTargetIds ||
+        renameTargetIds ||
         pendingDelete ||
         pendingRemoveFolder
       ) {
         return;
       }
-      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
         e.preventDefault();
         handleOpenDirectFileRef.current();
@@ -1609,8 +1810,9 @@ export default function App() {
           e.preventDefault();
           setSelectedIds(visibleAssets.map((a) => a.id));
         }
-      } else if (e.key.toLowerCase() === "i") setMetadataPanelOpen((v) => !v);
-      else if (
+      } else if (e.key.toLowerCase() === "i" && !e.ctrlKey && !e.metaKey) {
+        setMetadataPanelOpen((v) => !v);
+      } else if (
         e.key === "Escape" &&
         !contextMenu &&
         !folderContextMenu &&
@@ -1622,6 +1824,35 @@ export default function App() {
       } else if (e.key === "Delete" && selectedIds.length > 0) {
         const targets = assets.filter((a) => selectedIds.includes(a.id) && !a.isTrashed);
         if (targets.length > 0) setPendingDelete({ assets: targets });
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        selectedIds.length > 0 &&
+        (viewMode === "chronological" || viewMode === "folders")
+      ) {
+        const firstSel = assets.find((a) => a.id === selectedIds[0]);
+        if (["0", "1", "2", "3", "4", "5"].includes(e.key)) {
+          e.preventDefault();
+          handleBatchCullSelected(selectedIds, { rating: Number(e.key) });
+        } else if (e.key.toLowerCase() === "p") {
+          e.preventDefault();
+          handleBatchCullSelected(selectedIds, { flag: firstSel?.flag === "pick" ? "none" : "pick" });
+        } else if (e.key.toLowerCase() === "x") {
+          e.preventDefault();
+          handleBatchCullSelected(selectedIds, { flag: firstSel?.flag === "reject" ? "none" : "reject" });
+        } else if (e.key.toLowerCase() === "u") {
+          e.preventDefault();
+          handleBatchCullSelected(selectedIds, { flag: "none" });
+        } else if (["6", "7", "8", "9"].includes(e.key)) {
+          e.preventDefault();
+          const label = COLOR_LABELS.find((c) => c.key === e.key);
+          if (label) {
+            handleBatchCullSelected(selectedIds, {
+              colorLabel: firstSel?.colorLabel === label.id ? "" : label.id,
+            });
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1630,8 +1861,11 @@ export default function App() {
     lightboxState,
     showImportModal,
     showExportModal,
+    showCompareModal,
     showOnboardingModal,
     locationTargetIds,
+    metadataEditTargetIds,
+    renameTargetIds,
     pendingDelete,
     pendingRemoveFolder,
     contextMenu,
@@ -1640,6 +1874,7 @@ export default function App() {
     assets,
     viewMode,
     visibleAssets,
+    handleBatchCullSelected,
   ]);
 
   // Group by Year -> Month -> Day (F5)
@@ -2486,7 +2721,7 @@ export default function App() {
                   }
                 }
               }}
-              placeholder="Search photos by person name, subject, file, place, camera..."
+              placeholder="Search photos (e.g. Alice + Bob, Wildlife, Nikon)..."
               className="flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--text-muted)]"
             />
             {searchQuery && (
@@ -2494,7 +2729,180 @@ export default function App() {
                 Clear
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setFilterPopoverOpen((v) => !v)}
+              title="Filters & Color Swatches"
+              className={`relative p-1 rounded-md transition ${
+                filterPopoverOpen || hasExtraFilters
+                  ? "text-blue-400 bg-blue-500/15"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              {hasExtraFilters && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-blue-400" />
+              )}
+            </button>
           </div>
+
+          {/* Minimalistic Floating Filter & Color Swatch Popover */}
+          {filterPopoverOpen && (
+            <div className="absolute right-0 top-full mt-1.5 z-[95] w-72 rounded-xl bg-[var(--bg-panel)]/98 backdrop-blur-md border border-[var(--border-subtle)] shadow-2xl p-3.5 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Filters
+                </span>
+                <div className="flex items-center gap-2">
+                  {(hasExtraFilters || searchQuery.trim()) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFlagFilter("all");
+                        setColorLabelFilter("all");
+                        setDominantColorFilter("all");
+                        setHideScreenshots(false);
+                      }}
+                      className="text-[10px] text-blue-400 hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setFilterPopoverOpen(false)}
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] text-[var(--text-muted)]">Flag</div>
+                <div className="flex gap-1.5">
+                  {(
+                    [
+                      { id: "all", label: "All" },
+                      { id: "pick", label: "Picked" },
+                      { id: "reject", label: "Rejected" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setFlagFilter(opt.id);
+                        if (viewMode !== "chronological" && viewMode !== "folders") setViewMode("chronological");
+                      }}
+                      className={`flex-1 py-1 rounded-lg border text-[11px] transition ${
+                        flagFilter === opt.id
+                          ? "bg-blue-600/20 border-blue-500/60 text-blue-300 font-medium"
+                          : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-[var(--text-muted)]">Color Label</span>
+                <div className="flex items-center gap-1.5">
+                  {COLOR_LABELS.map((c) => {
+                    const active = colorLabelFilter === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        title={c.label}
+                        onClick={() => {
+                          setColorLabelFilter(active ? "all" : c.id);
+                          if (viewMode !== "chronological" && viewMode !== "folders") setViewMode("chronological");
+                        }}
+                        className={`w-4 h-4 rounded-full transition ${c.dotClass} ${
+                          active ? "ring-2 ring-white scale-110" : "opacity-55 hover:opacity-100"
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] text-[var(--text-muted)]">Dominant Color</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {DOMINANT_COLOR_SWATCHES.map((s) => {
+                    const active = dominantColorFilter === s.id;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        title={s.label}
+                        onClick={() => {
+                          setDominantColorFilter(active ? "all" : s.id);
+                          if (viewMode !== "chronological" && viewMode !== "folders") setViewMode("chronological");
+                        }}
+                        style={{ backgroundColor: s.hex }}
+                        className={`w-5 h-5 rounded-full transition ${
+                          active ? "ring-2 ring-white scale-110" : "opacity-75 hover:opacity-100"
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 pt-1 border-t border-[var(--border-subtle)] cursor-pointer text-[11px] text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={hideScreenshots}
+                  onChange={(e) => setHideScreenshots(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>Hide screenshots</span>
+              </label>
+
+              {(hasExtraFilters || searchQuery.trim() || subjectFilter || mediaFilter !== "all" || selectedYear !== "all") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rules = {
+                      ...(subjectFilter ? { subject: subjectFilter } : {}),
+                      ...(flagFilter !== "all" ? { flag: flagFilter } : {}),
+                      ...(colorLabelFilter !== "all" ? { colorLabel: colorLabelFilter } : {}),
+                      ...(dominantColorFilter !== "all" ? { dominantColor: dominantColorFilter } : {}),
+                      ...(mediaFilter !== "all" ? { mediaType: mediaFilter } : {}),
+                      ...(selectedYear !== "all" ? { year: selectedYear } : {}),
+                      ...(hideScreenshots ? { excludeScreenshots: true } : {}),
+                      ...(searchQuery.trim() ? { query: searchQuery.trim() } : {}),
+                    };
+                    const defaultName = summarizeSmartRules(rules);
+                    const name = window.prompt("Smart Album name:", defaultName);
+                    if (name && name.trim()) {
+                      setAlbums((prev) => [
+                        ...prev,
+                        {
+                          id: `smart-${Date.now()}`,
+                          name: name.trim(),
+                          description: defaultName,
+                          isSmart: true,
+                          smartRules: rules,
+                          assetIds: [],
+                        },
+                      ]);
+                      setFilterPopoverOpen(false);
+                      notify(`Saved Smart Album "${name.trim()}".`);
+                    }
+                  }}
+                  className="w-full py-1.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/40 text-purple-300 text-[11px] font-medium flex items-center justify-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" /> Save as Smart Album
+                </button>
+              )}
+            </div>
+          )}
 
           {searchFocused && searchMatchingPeople.length > 0 && (
             <div className="absolute left-0 right-0 top-full mt-1.5 z-[90] rounded-xl bg-[var(--bg-panel)]/98 backdrop-blur-md border border-[var(--border-subtle)] shadow-2xl p-2 space-y-1">
@@ -2906,6 +3314,10 @@ export default function App() {
                 desktopApi.restartApp();
               }}
               onChangeScrollMode={setScrollWheelMode}
+              autoAdvanceCulling={autoAdvanceCulling}
+              onToggleAutoAdvanceCulling={setAutoAdvanceCulling}
+              onRefreshLibrary={() => refreshFromNative(false, false)}
+              onNotify={notify}
               onShiftSelectedDates={async (hours) => {
                 await desktopApi.shiftDate(selectedIds, hours * 3600);
                 setAssets((prev) =>
@@ -2982,6 +3394,8 @@ export default function App() {
               onStopFaceDetection={stopFaceDetection}
               onRenamePerson={renamePerson}
               onMergePeople={mergePeople}
+              onToggleHidePerson={toggleHidePerson}
+              onExportPeopleXmp={handleExportPeopleXmp}
             />
           ) : viewMode === "stats" ? (
             <StatsDashboard
@@ -3002,17 +3416,31 @@ export default function App() {
             <AlbumsView
               albums={albums}
               assets={assets}
+              allYears={allLibraryYears}
+              allKnownTags={allKnownTags}
               onCreateAlbum={(name) =>
                 setAlbums((prev) => [
                   ...prev,
                   { id: `alb-${Date.now()}`, name, isSmart: false, assetIds: [...selectedIds] },
                 ])
               }
+              onSaveSmartAlbum={(alb) => {
+                setAlbums((prev) => {
+                  const exists = prev.some((x) => x.id === alb.id);
+                  return exists ? prev.map((x) => (x.id === alb.id ? alb : x)) : [...prev, alb];
+                });
+                notify(`Saved Smart Album "${alb.name}".`);
+              }}
+              onDeleteAlbum={(id) => {
+                setAlbums((prev) => prev.filter((x) => x.id !== id));
+                setActiveAlbum((cur) => (cur?.id === id ? null : cur));
+              }}
               onSelectAlbum={(alb) => {
                 setActiveAlbum(alb);
                 setSubjectFilter(null);
                 setSpeciesFilter(null);
                 setSelectedPersonId(null);
+                setSimilarFilter(null);
                 setViewMode("chronological");
               }}
             />
@@ -3055,6 +3483,46 @@ export default function App() {
                           <span className="px-2.5 py-1 rounded-full bg-pink-500/20 text-pink-300 font-medium flex items-center gap-1.5">
                             Album: {activeAlbum.name}
                             <button onClick={() => setActiveAlbum(null)} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {similarFilter && (
+                          <span className="px-2.5 py-1 rounded-full bg-blue-600/20 border border-blue-500/45 text-blue-300 font-medium flex items-center gap-1.5">
+                            Similar to {similarFilter.sourceName}
+                            <button onClick={() => setSimilarFilter(null)} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {flagFilter !== "all" && (
+                          <span className="px-2.5 py-1 rounded-full bg-emerald-600/20 border border-emerald-500/45 text-emerald-300 font-medium flex items-center gap-1.5">
+                            <Flag className="w-3 h-3" /> {flagFilter === "pick" ? "Picked" : "Rejected"}
+                            <button onClick={() => setFlagFilter("all")} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {colorLabelFilter !== "all" && (
+                          <span className="px-2.5 py-1 rounded-full bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-medium flex items-center gap-1.5 capitalize">
+                            Label: {colorLabelFilter}
+                            <button onClick={() => setColorLabelFilter("all")} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {dominantColorFilter !== "all" && (
+                          <span className="px-2.5 py-1 rounded-full bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-medium flex items-center gap-1.5 capitalize">
+                            Color: {dominantColorFilter}
+                            <button onClick={() => setDominantColorFilter("all")} className="hover:text-white">
+                              ×
+                            </button>
+                          </span>
+                        )}
+                        {hideScreenshots && (
+                          <span className="px-2.5 py-1 rounded-full bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1.5">
+                            Screenshots hidden
+                            <button onClick={() => setHideScreenshots(false)} className="hover:text-white">
                               ×
                             </button>
                           </span>
@@ -3528,6 +3996,44 @@ export default function App() {
             }}
             onSearchBySpecies={handleOpenSpeciesInTimeline}
             onSearchByPerson={handleSearchByPersonName}
+            allKnownTags={allKnownTags}
+            onAddTag={(tagPath) => {
+              const targetIds = expandTargetIdsWithBursts(
+                selectedIdsRef.current.length > 0
+                  ? selectedIdsRef.current
+                  : primarySelected
+                  ? [primarySelected.id]
+                  : []
+              );
+              if (targetIds.length === 0) return;
+              handleBatchMetadataUpdate({ assetIds: targetIds, addTags: [tagPath], writeXmp: false });
+            }}
+            onRemoveTag={(tagPath) => {
+              const targetIds = expandTargetIdsWithBursts(
+                selectedIdsRef.current.length > 0
+                  ? selectedIdsRef.current
+                  : primarySelected
+                  ? [primarySelected.id]
+                  : []
+              );
+              if (targetIds.length === 0) return;
+              handleBatchMetadataUpdate({ assetIds: targetIds, removeTags: [tagPath], writeXmp: false });
+            }}
+            onSearchByTag={(tagPath) => {
+              setSearchQuery(`tag:"${tagPath}"`);
+              setViewMode("chronological");
+              setActiveAlbum(null);
+            }}
+            onOpenBatchMetadata={() => {
+              const ids = expandTargetIdsWithBursts(
+                selectedIdsRef.current.length > 0
+                  ? selectedIdsRef.current
+                  : primarySelected
+                  ? [primarySelected.id]
+                  : []
+              );
+              if (ids.length > 0) setMetadataEditTargetIds(ids);
+            }}
           />
         )}
       </div>
@@ -3576,6 +4082,15 @@ export default function App() {
               </button>
             </>
           )}
+          {(viewMode === "chronological" || viewMode === "folders") && rejectedInView.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setPendingDelete({ assets: rejectedInView })}
+              className="px-2.5 py-1 rounded-lg bg-rose-600/15 hover:bg-rose-600/25 text-rose-300 flex items-center gap-1"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete Rejected ({rejectedInView.length})
+            </button>
+          )}
           {(viewMode === "chronological" || viewMode === "folders") && showQualityBadges && (
             <button
               onClick={() => {
@@ -3611,6 +4126,8 @@ export default function App() {
           initialIndex={lightboxState.index}
           scrollWheelMode={scrollWheelMode}
           autoStartSlideshow={lightboxState.slideshow}
+          autoAdvanceCulling={autoAdvanceCulling}
+          onToggleAutoAdvance={() => setAutoAdvanceCulling((v) => !v)}
           externalPrograms={externalPrograms}
           presetBackupProvider={presetBackupProvider}
           backingUpIdSet={backingUpIds}
@@ -3688,6 +4205,23 @@ export default function App() {
           assets={assets.filter((a) => selectedIds.includes(a.id))}
           onClose={() => setShowCompareModal(false)}
           onUpdateAsset={handleUpdateAsset}
+        />
+      )}
+
+      {metadataEditTargetIds && metadataEditTargetIds.length > 0 && (
+        <BatchMetadataModal
+          assets={assets.filter((a) => !a.isTrashed && metadataEditTargetIds.includes(a.id))}
+          allKnownTags={allKnownTags}
+          onClose={() => setMetadataEditTargetIds(null)}
+          onApply={handleBatchMetadataUpdate}
+        />
+      )}
+
+      {renameTargetIds && renameTargetIds.length > 0 && (
+        <BatchRenameModal
+          assets={assets.filter((a) => !a.isTrashed && renameTargetIds.includes(a.id))}
+          onClose={() => setRenameTargetIds(null)}
+          onRenamed={handleBatchRenamed}
         />
       )}
 
@@ -3858,7 +4392,45 @@ export default function App() {
               <Columns2 className="w-3.5 h-3.5 text-blue-400" /> Compare {contextMenu.targetIds.length} Photos
             </button>
           )}
+          {contextMenu.asset.mediaType !== "video" && (
+            <button
+              onClick={() => {
+                const target = contextMenu.asset;
+                setContextMenu(null);
+                handleFindSimilar(target);
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+            >
+              <ScanSearch className="w-3.5 h-3.5 text-blue-400" /> Find Visually Similar
+            </button>
+          )}
           <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <button
+            onClick={() => {
+              const ids = expandTargetIdsWithBursts(contextMenu.targetIds);
+              setContextMenu(null);
+              setMetadataEditTargetIds(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FileText className="w-3.5 h-3.5 text-blue-400" />
+            {contextMenu.targetIds.length > 1
+              ? `Edit Metadata (${contextMenu.targetIds.length})...`
+              : "Edit Metadata..."}
+          </button>
+          <button
+            onClick={() => {
+              const ids = contextMenu.targetIds;
+              setContextMenu(null);
+              setRenameTargetIds(ids);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2"
+          >
+            <FilePenLine className="w-3.5 h-3.5 text-amber-400" />
+            {contextMenu.targetIds.length > 1
+              ? `Batch Rename (${contextMenu.targetIds.length})...`
+              : "Rename..."}
+          </button>
           <button
             onClick={() => {
               const targetId = contextMenu.asset.id;
@@ -4477,7 +5049,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast Notification (with one-click Open Destination Folder after F7 Resize/Export) */}
+      {/* Toast Notification (with one-click Open Folder or Undo Rename) */}
       {toast && (
         <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[140] px-4 py-2 rounded-xl bg-zinc-900 text-white text-xs font-medium border border-zinc-700 shadow-2xl flex items-center gap-3">
           <span>{toast}</span>
@@ -4487,6 +5059,14 @@ export default function App() {
               className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold shrink-0"
             >
               Open Folder
+            </button>
+          )}
+          {lastRenameBatchId && toast.startsWith("Renamed ") && (
+            <button
+              onClick={handleUndoLastRename}
+              className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[11px] font-semibold shrink-0"
+            >
+              Undo
             </button>
           )}
         </div>

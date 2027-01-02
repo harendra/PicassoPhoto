@@ -16,6 +16,29 @@ export type GoogleDriveMode = "oauth_api" | "desktop_folder";
 export type GridLayout = "justified" | "square";
 export type QualityTier = "hi" | "mid" | "low" | "unrated";
 export type SubjectCategory = "birds" | "animals" | "people" | "landscape";
+export type ColorLabel = "red" | "yellow" | "green" | "blue";
+export type DominantColorSwatch =
+  | "red"
+  | "orange"
+  | "yellow"
+  | "green"
+  | "teal"
+  | "blue"
+  | "purple"
+  | "pink"
+  | "brown"
+  | "monochrome";
+export type WatermarkPosition =
+  | "top_left"
+  | "top_center"
+  | "top_right"
+  | "middle_left"
+  | "center"
+  | "middle_right"
+  | "bottom_left"
+  | "bottom_center"
+  | "bottom_right"
+  | "tiled";
 export type CullingFlag = "none" | "pick" | "reject";
 export type ScrollWheelMode = "navigate" | "zoom";
 
@@ -129,8 +152,34 @@ export interface Asset {
   aiKeywords: string[];
   aiFocusReason?: string;
   peopleNames: string[];
+  dominantColor?: DominantColorSwatch | string | null;
+  isScreenshot?: boolean;
+  title?: string | null;
+  creator?: string | null;
+  copyright?: string | null;
+  ocrText?: string | null;
+  tags?: string[];
   /** Browser-preview data URL (unused in native Tauri mode where media:// is used) */
   previewUrl?: string;
+}
+
+export interface SmartAlbumRules {
+  subject?: SubjectCategory | "any";
+  species?: string;
+  minRating?: number;
+  favoriteOnly?: boolean;
+  flag?: CullingFlag | "any";
+  colorLabel?: ColorLabel | "any";
+  qualityTier?: QualityTier | "any";
+  mediaType?: "all" | "raw" | "processed" | "video";
+  year?: string;
+  cameraContains?: string;
+  tagPrefix?: string;
+  personName?: string;
+  dominantColor?: DominantColorSwatch | "any";
+  unbackedUpOnly?: boolean;
+  excludeScreenshots?: boolean;
+  query?: string;
 }
 
 export interface Album {
@@ -139,6 +188,7 @@ export interface Album {
   description?: string;
   isSmart: boolean;
   smartRule?: string;
+  smartRules?: SmartAlbumRules;
   assetIds: string[];
 }
 
@@ -304,7 +354,8 @@ export interface ExportResizeRequest {
   quality: number;
   targetMaxKb?: number;
   watermarkText?: string;
-  watermarkPosition?: "bottom_right" | "bottom_left" | "top_right" | "center";
+  watermarkImagePath?: string;
+  watermarkPosition?: WatermarkPosition;
   watermarkOpacity?: number;
   filenameSuffix?: string;
   conflictPolicy?: "rename" | "skip" | "overwrite";
@@ -340,6 +391,7 @@ export interface UserSettings {
   pendingOpenFile?: string | null;
   externalPrograms?: SavedExternalProgram[];
   lastImportDestDir?: string | null;
+  autoAdvanceCulling?: boolean;
 }
 
 export interface OpenMediaFileResult {
@@ -566,4 +618,103 @@ export interface QualityDetectionProgress {
   currentTier: "hi" | "mid" | "low" | null;
   pausedReason?: string | null;
   error?: string | null;
+}
+
+export interface SimilarAssetResult {
+  assetId: string;
+  score: number;
+}
+
+export interface BatchMetadataUpdateRequest {
+  assetIds: string[];
+  title?: string;
+  caption?: string;
+  creator?: string;
+  copyright?: string;
+  addTags?: string[];
+  removeTags?: string[];
+  writeXmp?: boolean;
+}
+
+export interface BatchRenamePreviewItem {
+  assetId: string;
+  oldPath: string;
+  oldName: string;
+  newName: string;
+  newPath: string;
+  pairedOldPath?: string | null;
+  pairedNewPath?: string | null;
+  conflict: boolean;
+  reason?: string | null;
+}
+
+export interface BatchRenameExecuteResult {
+  batchId: string;
+  renamedCount: number;
+  pairedRenamedCount: number;
+  skippedCount: number;
+  errors: string[];
+}
+
+export interface TakeoutRepairResult {
+  dryRun: boolean;
+  matchedFiles: number;
+  datesRestored: number;
+  gpsRestored: number;
+  descriptionsRestored: number;
+  xmpWritten: number;
+  sampleChanges: string[];
+  errors: string[];
+}
+
+export interface FolderResortResult {
+  dryRun: boolean;
+  totalFiles: number;
+  plannedOrMoved: number;
+  skippedExisting: number;
+  targetRoot: string;
+  sampleMoves: string[];
+  errors: string[];
+}
+
+export interface DriveMergeResult {
+  dryRun: boolean;
+  scannedFiles: number;
+  uniqueToCopy: number;
+  duplicatesSkipped: number;
+  bytesSavedDedup: number;
+  copiedCount: number;
+  targetDir: string;
+  sampleActions: string[];
+  errors: string[];
+}
+
+export interface ArchiveHealthIssue {
+  assetId: string;
+  fileName: string;
+  filePath: string;
+  status: "missing" | "corrupted" | string;
+  checkedAt: string;
+  details?: string | null;
+}
+
+export interface ArchiveHealthSummary {
+  totalAssets: number;
+  verifiedCount: number;
+  missingCount: number;
+  corruptedCount: number;
+  unbackedUpCount: number;
+  missingExifDateCount: number;
+  lastCheckedAt?: string | null;
+  issues: ArchiveHealthIssue[];
+}
+
+export interface ArchiveHealthProgressEvent {
+  checked: number;
+  total: number;
+  verified: number;
+  corrupted: number;
+  missing: number;
+  currentFile: string;
+  done: boolean;
 }

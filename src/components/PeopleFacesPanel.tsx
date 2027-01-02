@@ -3,6 +3,9 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Eye,
+  EyeOff,
+  FileOutput,
   GitMerge,
   Pause,
   Pencil,
@@ -32,6 +35,8 @@ interface PeopleFacesPanelProps {
   onStopFaceDetection: () => void;
   onRenamePerson: (personId: string, name: string) => void;
   onMergePeople: (sourcePersonId: string, targetPersonId: string) => void;
+  onToggleHidePerson?: (personId: string, hidden: boolean) => void;
+  onExportPeopleXmp?: () => void;
 }
 
 const PersonFaceCard: React.FC<{
@@ -42,7 +47,8 @@ const PersonFaceCard: React.FC<{
   onSelect: () => void;
   onRename: (name: string) => void;
   onMergeInto: (targetPersonId: string) => void;
-}> = ({ person, allPeople, coverAsset, selected, onSelect, onRename, onMergeInto }) => {
+  onToggleHide?: () => void;
+}> = ({ person, allPeople, coverAsset, selected, onSelect, onRename, onMergeInto, onToggleHide }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(person.isNamed ? person.name : "");
   const [merging, setMerging] = useState(false);
@@ -80,6 +86,21 @@ const PersonFaceCard: React.FC<{
           : "border-[var(--border-subtle)] hover:border-blue-400/55"
       }`}
     >
+      {/* Hide / Restore Person Button (hover-revealed) */}
+      {onToggleHide && !editing && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleHide();
+          }}
+          title={person.isHidden ? "Restore this person" : "Hide person"}
+          className="absolute top-2 left-2 opacity-0 group-hover:opacity-100 p-1 rounded-md bg-[var(--bg-panel)]/90 hover:bg-rose-600 hover:text-white border border-[var(--border-subtle)] text-[var(--text-muted)] transition"
+        >
+          {person.isHidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+        </button>
+      )}
+
       {/* Merge Duplicate Person Button (hover-revealed when >= 2 people exist) */}
       {mergeTargets.length > 0 && !editing && (
         <button
@@ -229,7 +250,19 @@ export const PeopleFacesPanel: React.FC<PeopleFacesPanelProps> = ({
   onStopFaceDetection,
   onRenamePerson,
   onMergePeople,
+  onToggleHidePerson,
+  onExportPeopleXmp,
 }) => {
+  const [showHidden, setShowHidden] = useState(false);
+  const visiblePeople = React.useMemo(
+    () => people.filter((p) => !p.isHidden),
+    [people]
+  );
+  const hiddenPeople = React.useMemo(
+    () => people.filter((p) => Boolean(p.isHidden)),
+    [people]
+  );
+  const displayedPeople = showHidden ? people : visiblePeople;
   const assetMap = React.useMemo(() => {
     const m = new Map<string, Asset>();
     for (const a of allAssets) {
@@ -263,18 +296,39 @@ export const PeopleFacesPanel: React.FC<PeopleFacesPanelProps> = ({
           <h3 className="text-sm font-bold flex items-center gap-2">
             <ScanFace className="w-4 h-4 text-rose-400" />
             People &amp; Detected Faces
-            {people.length > 0 && (
+            {visiblePeople.length > 0 && (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300">
-                {people.length} {people.length === 1 ? "person" : "people"}
+                {visiblePeople.length}
               </span>
             )}
           </h3>
-          <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Click a person to view their photos in the Timeline, or add their name so you can search by name.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {hiddenPeople.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowHidden((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border font-medium flex items-center gap-1 ${
+                showHidden
+                  ? "bg-blue-600/20 border-blue-500/50 text-blue-300"
+                  : "bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+              }`}
+            >
+              {showHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              Hidden ({hiddenPeople.length})
+            </button>
+          )}
+          {onExportPeopleXmp && visiblePeople.length > 0 && !isFaceDetecting && (
+            <button
+              type="button"
+              onClick={onExportPeopleXmp}
+              title="Write non-destructive .xmp face region sidecar files"
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1"
+            >
+              <FileOutput className="w-3.5 h-3.5" /> Export XMP
+            </button>
+          )}
           {isFaceDetecting ? (
             <>
               {isPaused ? (
@@ -387,32 +441,38 @@ export const PeopleFacesPanel: React.FC<PeopleFacesPanelProps> = ({
       )}
 
       {/* Detected People Face Avatars Grid */}
-      {people.length === 0 ? (
+      {displayedPeople.length === 0 ? (
         <div className="p-6 rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-xs text-[var(--text-secondary)]">
           {peoplePhotosTotal === 0
-            ? "No People photos detected yet. Run Subject Detection above first."
+            ? "No People photos detected yet."
             : isFaceDetecting
             ? "Face detection in progress..."
-            : 'Click "Detect Faces" above to find faces in your People photos.'}
+            : 'Click "Detect Faces" above to find faces.'}
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
-          {people.map((person) => {
+          {displayedPeople.map((person) => {
             const coverAsset =
               (person.coverAssetId && assetMap.get(person.coverAssetId)) ||
               (person.assetIds[0] ? assetMap.get(person.assetIds[0]) : undefined) ||
               null;
             return (
-              <PersonFaceCard
-                key={person.id}
-                person={person}
-                allPeople={people}
-                coverAsset={coverAsset}
-                selected={selectedPersonId === person.id}
-                onSelect={() => onSelectPerson(selectedPersonId === person.id ? null : person.id)}
-                onRename={(name) => onRenamePerson(person.id, name)}
-                onMergeInto={(targetId) => onMergePeople(person.id, targetId)}
-              />
+              <div key={person.id} className={person.isHidden ? "opacity-55" : ""}>
+                <PersonFaceCard
+                  person={person}
+                  allPeople={visiblePeople}
+                  coverAsset={coverAsset}
+                  selected={selectedPersonId === person.id}
+                  onSelect={() => onSelectPerson(selectedPersonId === person.id ? null : person.id)}
+                  onRename={(name) => onRenamePerson(person.id, name)}
+                  onMergeInto={(targetId) => onMergePeople(person.id, targetId)}
+                  onToggleHide={
+                    onToggleHidePerson
+                      ? () => onToggleHidePerson(person.id, !person.isHidden)
+                      : undefined
+                  }
+                />
+              </div>
             );
           })}
         </div>

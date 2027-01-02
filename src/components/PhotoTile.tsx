@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CloudUpload, Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
+import { CloudUpload, Film, Flag, Heart, Image as ImageIcon, Layers, Play, Star, X } from "lucide-react";
 import { Asset } from "../types";
 import { backupProviderLabel, formatBytes, formatDuration, formatExifText, getAssetMediaUrl, onThumbReady } from "../lib/api";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
@@ -109,7 +109,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         style={{ width: `${width}px`, height: `${height}px` }}
         className={`photo-tile group relative shrink-0 rounded-lg overflow-hidden bg-[var(--bg-elevated)] cursor-pointer border-2 ${
           selected ? "border-blue-500 ring-2 ring-blue-500/30" : "border-transparent hover:border-white/30"
-        }`}
+        } ${a.flag === "reject" ? "opacity-50" : ""}`}
       >
         {/* Subtle shimmer skeleton underneath while thumbnail loads (never covers a decoded image) */}
         {status === "loading" && (
@@ -227,8 +227,34 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
           </span>
         ) : null}
 
-        {/* Favorite & Rating indicators */}
+        {/* Subtle Culling Indicators (only shown when explicitly set) */}
         <div className="absolute bottom-1.5 right-1.5 z-[2] flex items-center gap-1">
+          {a.colorLabel && (
+            <span
+              title={`${a.colorLabel} label`}
+              className={`w-2.5 h-2.5 rounded-full ring-1 ring-black/70 shadow ${
+                a.colorLabel === "red"
+                  ? "bg-rose-500"
+                  : a.colorLabel === "yellow"
+                  ? "bg-amber-400"
+                  : a.colorLabel === "green"
+                  ? "bg-emerald-500"
+                  : a.colorLabel === "blue"
+                  ? "bg-sky-500"
+                  : "bg-zinc-400"
+              }`}
+            />
+          )}
+          {a.flag === "pick" && (
+            <span title="Picked" className="p-0.5 rounded bg-black/65 text-emerald-400 flex items-center justify-center">
+              <Flag className="w-2.5 h-2.5 fill-current" />
+            </span>
+          )}
+          {a.flag === "reject" && (
+            <span title="Rejected" className="p-0.5 rounded bg-rose-600/85 text-white flex items-center justify-center">
+              <X className="w-2.5 h-2.5" />
+            </span>
+          )}
           {a.isFavorite && <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 drop-shadow" />}
           {a.rating > 0 && (
             <span className="px-1 rounded bg-black/65 text-amber-300 text-[9px] font-bold flex items-center gap-0.5">

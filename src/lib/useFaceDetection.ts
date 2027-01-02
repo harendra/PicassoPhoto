@@ -657,6 +657,24 @@ export function useFaceDetection(opts: {
     [commitPeople]
   );
 
+  const toggleHidePerson = useCallback(
+    async (personId: string, hidden: boolean) => {
+      if (isTauriRuntime()) {
+        const updated = await desktopApi.setPersonHidden(personId, hidden);
+        if (updated) {
+          commitPeople(updated);
+        }
+      } else {
+        const next = peopleRef.current.map((p) =>
+          p.id === personId ? { ...p, isHidden: hidden } : p
+        );
+        commitPeople(next);
+      }
+      onNotifyRef.current?.(hidden ? "Person hidden." : "Person restored.");
+    },
+    [commitPeople]
+  );
+
   const isFaceDetecting =
     progress.phase === "loading" || progress.phase === "running" || progress.phase === "paused";
 
@@ -672,5 +690,6 @@ export function useFaceDetection(opts: {
     stopFaceDetection,
     renamePerson,
     mergePeople,
+    toggleHidePerson,
   };
 }

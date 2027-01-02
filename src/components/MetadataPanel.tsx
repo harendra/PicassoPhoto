@@ -16,9 +16,13 @@ import {
   ScanSearch,
   Pencil,
   Check,
+  Flag,
+  Tag,
+  Plus,
 } from "lucide-react";
-import { Asset, CloudBackupProvider, QualityTier, SubjectCategory } from "../types";
+import { Asset, CloudBackupProvider, ColorLabel, QualityTier, SubjectCategory } from "../types";
 import { backupProviderLabel, desktopApi, formatBytes, formatExifText, getAssetMediaUrl } from "../lib/api";
+import { COLOR_LABELS, normalizeTagPath } from "../lib/smartAlbums";
 import { SUBJECT_CATEGORIES, subjectCategoryLabel } from "../lib/subjectBurstSampler";
 import { OsmLocationPicker } from "./MapView";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
@@ -38,6 +42,11 @@ interface MetadataPanelProps {
   onSetSpeciesTag?: (speciesName: string) => void;
   onSearchBySpecies?: (speciesName: string, category: "birds" | "animals") => void;
   onSearchByPerson?: (personName: string) => void;
+  allKnownTags?: string[];
+  onAddTag?: (tagPath: string) => void;
+  onRemoveTag?: (tagPath: string) => void;
+  onSearchByTag?: (tagPath: string) => void;
+  onOpenBatchMetadata?: () => void;
 }
 
 export const MetadataPanel: React.FC<MetadataPanelProps> = ({
@@ -55,10 +64,16 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onSetSpeciesTag,
   onSearchBySpecies,
   onSearchByPerson,
+  allKnownTags = [],
+  onAddTag,
+  onRemoveTag,
+  onSearchByTag,
+  onOpenBatchMetadata,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [editingSpecies, setEditingSpecies] = useState(false);
   const [speciesDraft, setSpeciesDraft] = useState("");
+  const [tagDraft, setTagDraft] = useState("");
   const [previewErr, setPreviewErr] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
@@ -185,6 +200,53 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
                   />
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="Pick (P)"
+                onClick={() => onUpdateAsset(asset.id, { flag: asset.flag === "pick" ? "none" : "pick" })}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium flex items-center gap-1 ${
+                  asset.flag === "pick"
+                    ? "bg-emerald-600/25 text-emerald-300"
+                    : "bg-[var(--bg-panel)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Flag className="w-3 h-3" /> Pick
+              </button>
+              <button
+                type="button"
+                title="Reject (X)"
+                onClick={() => onUpdateAsset(asset.id, { flag: asset.flag === "reject" ? "none" : "reject" })}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium flex items-center gap-1 ${
+                  asset.flag === "reject"
+                    ? "bg-rose-600/25 text-rose-300"
+                    : "bg-[var(--bg-panel)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <X className="w-3 h-3" /> Reject
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {COLOR_LABELS.map((c) => {
+                const active = asset.colorLabel === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    title={`${c.label} (${c.key})`}
+                    onClick={() =>
+                      onUpdateAsset(asset.id, { colorLabel: active ? "" : (c.id as ColorLabel) })
+                    }
+                    className={`w-3.5 h-3.5 rounded-full transition ${c.dotClass} ${
+                      active ? "ring-2 ring-white scale-110" : "opacity-45 hover:opacity-100"
+                    }`}
+                  />
+                );
+              })}
             </div>
           </div>
 
@@ -554,6 +616,94 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             </div>
           </div>
         )}
+
+        {/* Hierarchical Tags & Metadata (F19, F21) */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
+              <Tag className="w-3.5 h-3.5 text-blue-400" /> Tags
+            </span>
+            {onOpenBatchMetadata && (
+              <button
+                type="button"
+                onClick={onOpenBatchMetadata}
+                className="text-[11px] text-blue-400 hover:underline"
+              >
+                {selectedCount > 1 ? `Edit ${selectedCount}…` : "Metadata…"}
+              </button>
+            )}
+          </div>
+          <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] space-y-2 text-[11px]">
+            {(asset.title || asset.creator || asset.copyright) && (
+              <div className="space-y-0.5 pb-1.5 border-b border-[var(--border-subtle)] text-[11px]">
+                {asset.title && <div className="font-semibold">{asset.title}</div>}
+                {asset.creator && <div className="text-[var(--text-secondary)]">By {asset.creator}</div>}
+                {asset.copyright && <div className="text-[var(--text-muted)] text-[10px]">{asset.copyright}</div>}
+              </div>
+            )}
+
+            {(asset.tags || []).length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {(asset.tags || []).map((t) => (
+                  <span
+                    key={t}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSearchByTag?.(t)}
+                      className="hover:text-blue-400 transition"
+                    >
+                      {t}
+                    </button>
+                    {onRemoveTag && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveTag(t)}
+                        className="text-[var(--text-muted)] hover:text-rose-400"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {onAddTag && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = normalizeTagPath(tagDraft);
+                  if (!clean) return;
+                  onAddTag(clean);
+                  setTagDraft("");
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  list="picasso-known-tags"
+                  value={tagDraft}
+                  onChange={(e) => setTagDraft(e.target.value)}
+                  placeholder="Add tag (e.g. Wildlife > Birds)"
+                  className="flex-1 min-w-0 bg-[var(--bg-panel)] border border-[var(--border-subtle)] rounded-md px-2 py-1 text-[11px] outline-none focus:border-blue-500"
+                />
+                <datalist id="picasso-known-tags">
+                  {allKnownTags.map((t) => (
+                    <option key={t} value={t} />
+                  ))}
+                </datalist>
+                <button
+                  type="submit"
+                  title="Add tag"
+                  className="p-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
 
         {(asset.aiSubject || asset.aiKeywords.length > 0) && (
           <div className="space-y-1.5">

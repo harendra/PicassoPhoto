@@ -33,6 +33,7 @@ import {
   ImportSourcePreview,
   LibraryFolder,
   StorageConfigInfo,
+  WatermarkPosition,
 } from "../types";
 import {
   desktopApi,
@@ -41,6 +42,7 @@ import {
   getAssetMediaUrl,
   isTauriRuntime,
   pickNativeFolder,
+  pickNativeImageLogo,
   pickNativeMediaFile,
 } from "../lib/api";
 import { normalizePath, pathCompareKey } from "../lib/folderTree";
@@ -981,9 +983,8 @@ export const ExportResizeModal: React.FC<{
   const [quality, setQuality] = useState(92);
   const [targetMaxKb, setTargetMaxKb] = useState<string>("");
   const [watermarkText, setWatermarkText] = useState("");
-  const [watermarkPosition, setWatermarkPosition] = useState<"bottom_right" | "bottom_left" | "top_right" | "center">(
-    "bottom_right"
-  );
+  const [watermarkImagePath, setWatermarkImagePath] = useState("");
+  const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>("bottom_right");
   const [watermarkOpacity, setWatermarkOpacity] = useState(45);
   const [filenameSuffix, setFilenameSuffix] = useState("_resized");
   const [conflictPolicy, setConflictPolicy] = useState<"rename" | "skip" | "overwrite">("rename");
@@ -1309,42 +1310,76 @@ export const ExportResizeModal: React.FC<{
             </div>
           </div>
 
-          {/* Optional Text Watermark */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Watermark Text (Optional)</label>
-              <input
-                value={watermarkText}
-                onChange={(e) => setWatermarkText(e.target.value)}
-                placeholder="e.g. © Picasso Photo"
-                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
-              />
+          {/* Optional Text or PNG Logo Watermark (F20: 9-point & Tiled) */}
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-[var(--text-secondary)]">Watermark Text</label>
+                <input
+                  value={watermarkText}
+                  onChange={(e) => setWatermarkText(e.target.value)}
+                  placeholder="Optional text"
+                  className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[var(--text-secondary)]">Position</label>
+                <select
+                  value={watermarkPosition}
+                  disabled={!watermarkText.trim() && !watermarkImagePath.trim()}
+                  onChange={(e) => setWatermarkPosition(e.target.value as WatermarkPosition)}
+                  className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-40"
+                >
+                  <option value="top_left">Top Left</option>
+                  <option value="top_center">Top Center</option>
+                  <option value="top_right">Top Right</option>
+                  <option value="middle_left">Middle Left</option>
+                  <option value="center">Center</option>
+                  <option value="middle_right">Middle Right</option>
+                  <option value="bottom_left">Bottom Left</option>
+                  <option value="bottom_center">Bottom Center</option>
+                  <option value="bottom_right">Bottom Right</option>
+                  <option value="tiled">Tiled Pattern</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[var(--text-secondary)]">Opacity ({watermarkOpacity}%)</label>
+                <input
+                  type="range"
+                  min={15}
+                  max={85}
+                  value={watermarkOpacity}
+                  disabled={!watermarkText.trim() && !watermarkImagePath.trim()}
+                  onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
+                  className="w-full accent-blue-500 mt-2 disabled:opacity-40"
+                />
+              </div>
             </div>
-            <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Position</label>
-              <select
-                value={watermarkPosition}
-                disabled={!watermarkText.trim()}
-                onChange={(e) => setWatermarkPosition(e.target.value as typeof watermarkPosition)}
-                className="w-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 outline-none disabled:opacity-40"
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const picked = await pickNativeImageLogo("Select PNG Logo Watermark");
+                  if (picked) setWatermarkImagePath(picked);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px]"
               >
-                <option value="bottom_right">Bottom Right</option>
-                <option value="bottom_left">Bottom Left</option>
-                <option value="top_right">Top Right</option>
-                <option value="center">Center</option>
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">Opacity ({watermarkOpacity}%)</label>
-              <input
-                type="range"
-                min={15}
-                max={85}
-                value={watermarkOpacity}
-                disabled={!watermarkText.trim()}
-                onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
-                className="w-full accent-blue-500 mt-2 disabled:opacity-40"
-              />
+                {watermarkImagePath ? "Change PNG Logo…" : "Add PNG Logo…"}
+              </button>
+              {watermarkImagePath && (
+                <>
+                  <span className="text-[11px] text-[var(--text-secondary)] truncate flex-1 font-mono">
+                    {watermarkImagePath}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setWatermarkImagePath("")}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-rose-400"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -1437,6 +1472,7 @@ export const ExportResizeModal: React.FC<{
                   quality,
                   targetMaxKb: format === "jpeg" && targetMaxKb ? Number(targetMaxKb) : undefined,
                   watermarkText: watermarkText.trim() || undefined,
+                  watermarkImagePath: watermarkImagePath.trim() || undefined,
                   watermarkPosition,
                   watermarkOpacity: watermarkOpacity / 100,
                   filenameSuffix,
@@ -1815,33 +1851,63 @@ export const FirstRunOnboardingModal: React.FC<{
   );
 };
 
-/* ================= F19: SIDE-BY-SIDE COMPARE MODAL ================= */
+/* ================= F18: SIDE-BY-SIDE COMPARE MODAL (SYNCED PAN & ZOOM) ================= */
 export const CompareModal: React.FC<{
   assets: Asset[];
   onClose: () => void;
   onUpdateAsset: (id: string, patch: Partial<Asset>) => void;
 }> = ({ assets, onClose, onUpdateAsset }) => {
   const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const dragRef = React.useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const applyZoom = (next: number) => {
+    const clamped = Math.min(4, Math.max(1, Number(next.toFixed(2))));
+    setZoom(clamped);
+    if (clamped <= 1) setPan({ x: 0, y: 0 });
+  };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/95 flex flex-col text-zinc-100">
-      <div className="h-12 px-4 border-b border-zinc-800 flex items-center justify-between">
+    <div className="fixed inset-0 z-50 bg-black/95 flex flex-col text-zinc-100 select-none">
+      <div className="h-12 px-4 border-b border-zinc-800 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Columns2 className="w-4 h-4 text-blue-400" />
-          Compare Photos ({assets.length})
+          Compare ({Math.min(assets.length, 4)})
         </div>
-        <div className="flex items-center gap-3 text-xs">
-          <span>Zoom: {Math.round(zoom * 100)}%</span>
+        <div className="flex items-center gap-2 text-xs">
+          {[1, 2, 3].map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => applyZoom(preset)}
+              className={`px-2 py-1 rounded-md border transition ${
+                Math.abs(zoom - preset) < 0.05
+                  ? "bg-blue-600 border-blue-500 text-white"
+                  : "bg-zinc-900 border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              {preset === 1 ? "Fit" : `${preset * 100}%`}
+            </button>
+          ))}
           <input
             type="range"
             min={1}
-            max={3}
+            max={4}
             step={0.1}
             value={zoom}
-            onChange={(e) => setZoom(parseFloat(e.target.value))}
-            className="w-32 accent-blue-500"
+            onChange={(e) => applyZoom(parseFloat(e.target.value))}
+            className="w-28 accent-blue-500"
           />
-          <button onClick={onClose} className="p-1.5 rounded hover:bg-zinc-800">
+          <span className="w-10 text-right font-mono text-zinc-400">{Math.round(zoom * 100)}%</span>
+          <button onClick={onClose} title="Close (Esc)" className="p-1.5 rounded hover:bg-zinc-800 ml-1">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -1853,21 +1919,67 @@ export const CompareModal: React.FC<{
         }`}
       >
         {assets.slice(0, 4).map((a) => (
-          <div key={a.id} className="rounded-xl border border-zinc-800 bg-zinc-950 flex flex-col overflow-hidden">
-            <div className="flex-1 overflow-hidden flex items-center justify-center bg-black">
+          <div
+            key={a.id}
+            className={`rounded-xl border bg-zinc-950 flex flex-col overflow-hidden ${
+              a.flag === "pick"
+                ? "border-emerald-500/70"
+                : a.flag === "reject"
+                ? "border-rose-500/50 opacity-65"
+                : "border-zinc-800"
+            }`}
+          >
+            <div
+              onWheel={(e) => {
+                e.preventDefault();
+                applyZoom(zoom + (e.deltaY < 0 ? 0.35 : -0.35));
+              }}
+              onDoubleClick={() => applyZoom(zoom > 1.05 ? 1 : 2)}
+              onMouseDown={(e) => {
+                if (zoom <= 1) return;
+                e.preventDefault();
+                dragRef.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+              }}
+              onMouseMove={(e) => {
+                if (!dragRef.current) return;
+                setPan({
+                  x: dragRef.current.px + (e.clientX - dragRef.current.x),
+                  y: dragRef.current.py + (e.clientY - dragRef.current.y),
+                });
+              }}
+              onMouseUp={() => {
+                dragRef.current = null;
+              }}
+              onMouseLeave={() => {
+                dragRef.current = null;
+              }}
+              className={`flex-1 overflow-hidden flex items-center justify-center bg-black ${
+                zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
+              }`}
+            >
               <img
                 src={getAssetMediaUrl(a, "preview")}
                 alt={a.fileName}
-                style={{ transform: `scale(${zoom})`, transition: "transform 150ms ease-out" }}
+                draggable={false}
+                style={{
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transition: dragRef.current ? "none" : "transform 100ms ease-out",
+                }}
                 className="max-h-full max-w-full object-contain"
               />
             </div>
-            <div className="px-3 py-2 border-t border-zinc-800 flex items-center justify-between text-xs">
+            <div className="px-3 py-2 border-t border-zinc-800 flex items-center justify-between gap-2 text-xs">
               <div className="truncate">
                 <span className="font-semibold">{a.fileName}</span>
                 <span className="text-zinc-400 ml-2">
                   {[
-                    a.qualityTier !== "unrated" ? a.qualityTier.toUpperCase() : null,
+                    a.qualityTier !== "unrated"
+                      ? a.qualityTier === "hi"
+                        ? "High"
+                        : a.qualityTier === "mid"
+                        ? "Medium"
+                        : "Low"
+                      : null,
                     a.exif?.shutterSpeed || null,
                     a.exif?.iso ? `ISO ${a.exif.iso}` : null,
                   ]
@@ -1875,25 +1987,47 @@ export const CompareModal: React.FC<{
                     .join(" · ")}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
-                  onClick={() => onUpdateAsset(a.id, { isFavorite: !a.isFavorite })}
-                  className={`p-1 rounded ${a.isFavorite ? "text-rose-400" : "text-zinc-500"}`}
-                >
-                  <Heart className={`w-4 h-4 ${a.isFavorite ? "fill-current" : ""}`} />
-                </button>
-                <button
+                  type="button"
+                  title="Pick"
                   onClick={() => onUpdateAsset(a.id, { flag: a.flag === "pick" ? "none" : "pick" })}
-                  className={`p-1 rounded ${a.flag === "pick" ? "text-emerald-400" : "text-zinc-500"}`}
+                  className={`p-1 rounded ${a.flag === "pick" ? "text-emerald-400 bg-emerald-500/15" : "text-zinc-500 hover:text-zinc-200"}`}
                 >
-                  <Flag className="w-4 h-4" />
+                  <Flag className="w-3.5 h-3.5" />
                 </button>
                 <button
-                  onClick={() => onUpdateAsset(a.id, { rating: a.rating === 5 ? 0 : 5 })}
-                  className={`p-1 rounded ${a.rating === 5 ? "text-amber-400" : "text-zinc-500"}`}
+                  type="button"
+                  title="Reject"
+                  onClick={() => onUpdateAsset(a.id, { flag: a.flag === "reject" ? "none" : "reject" })}
+                  className={`p-1 rounded ${a.flag === "reject" ? "text-rose-400 bg-rose-500/15" : "text-zinc-500 hover:text-zinc-200"}`}
                 >
-                  <Star className={`w-4 h-4 ${a.rating === 5 ? "fill-current" : ""}`} />
+                  <X className="w-3.5 h-3.5" />
                 </button>
+                <button
+                  type="button"
+                  title="Favorite"
+                  onClick={() => onUpdateAsset(a.id, { isFavorite: !a.isFavorite })}
+                  className={`p-1 rounded ${a.isFavorite ? "text-rose-400" : "text-zinc-500 hover:text-zinc-200"}`}
+                >
+                  <Heart className={`w-3.5 h-3.5 ${a.isFavorite ? "fill-current" : ""}`} />
+                </button>
+                <div className="flex items-center gap-0.5 pl-1">
+                  {[1, 2, 3, 4, 5].map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => onUpdateAsset(a.id, { rating: a.rating === st ? 0 : st })}
+                      className="p-0.5"
+                    >
+                      <Star
+                        className={`w-3 h-3 ${
+                          st <= a.rating ? "text-amber-400 fill-amber-400" : "text-zinc-600 hover:text-zinc-400"
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>

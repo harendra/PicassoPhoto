@@ -127,6 +127,13 @@ pub struct Asset {
     pub ai_keywords: Vec<String>,
     pub ai_focus_reason: Option<String>,
     pub people_names: Vec<String>,
+    pub dominant_color: Option<String>,
+    pub is_screenshot: bool,
+    pub title: Option<String>,
+    pub creator: Option<String>,
+    pub copyright: Option<String>,
+    pub ocr_text: Option<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,7 +288,9 @@ pub struct ExportResizeRequest {
     #[serde(default)]
     pub watermark_text: Option<String>,
     #[serde(default)]
-    pub watermark_position: Option<String>, // bottom_right | bottom_left | top_right | center
+    pub watermark_image_path: Option<String>,
+    #[serde(default)]
+    pub watermark_position: Option<String>, // 9-point anchor or tiled
     #[serde(default)]
     pub watermark_opacity: Option<f32>,
     #[serde(default)]
@@ -526,6 +535,8 @@ pub struct UserSettings {
     pub external_programs: Option<Vec<SavedExternalProgram>>,
     #[serde(default)]
     pub last_import_dest_dir: Option<String>,
+    #[serde(default)]
+    pub auto_advance_culling: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,4 +712,130 @@ pub struct QualityClassificationItem {
     pub eye_focus_score: Option<f64>,
     pub reason: String,
     pub source: String, // ai | user
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarAssetResult {
+    pub asset_id: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMetadataUpdateRequest {
+    pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub copyright: Option<String>,
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+    #[serde(default)]
+    pub write_xmp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenamePreviewItem {
+    pub asset_id: String,
+    pub old_path: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub new_path: String,
+    pub paired_old_path: Option<String>,
+    pub paired_new_path: Option<String>,
+    pub conflict: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenameExecuteResult {
+    pub batch_id: String,
+    pub renamed_count: usize,
+    pub paired_renamed_count: usize,
+    pub skipped_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoutRepairResult {
+    pub dry_run: bool,
+    pub matched_files: usize,
+    pub dates_restored: usize,
+    pub gps_restored: usize,
+    pub descriptions_restored: usize,
+    pub xmp_written: usize,
+    pub sample_changes: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderResortResult {
+    pub dry_run: bool,
+    pub total_files: usize,
+    pub planned_or_moved: usize,
+    pub skipped_existing: usize,
+    pub target_root: String,
+    pub sample_moves: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMergeResult {
+    pub dry_run: bool,
+    pub scanned_files: usize,
+    pub unique_to_copy: usize,
+    pub duplicates_skipped: usize,
+    pub bytes_saved_dedup: i64,
+    pub copied_count: usize,
+    pub target_dir: String,
+    pub sample_actions: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveHealthIssue {
+    pub asset_id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub status: String, // missing | corrupted
+    pub checked_at: String,
+    pub details: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveHealthSummary {
+    pub total_assets: usize,
+    pub verified_count: usize,
+    pub missing_count: usize,
+    pub corrupted_count: usize,
+    pub unbacked_up_count: usize,
+    pub missing_exif_date_count: usize,
+    pub last_checked_at: Option<String>,
+    pub issues: Vec<ArchiveHealthIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveHealthProgressEvent {
+    pub checked: usize,
+    pub total: usize,
+    pub verified: usize,
+    pub corrupted: usize,
+    pub missing: usize,
+    pub current_file: String,
+    pub done: bool,
 }

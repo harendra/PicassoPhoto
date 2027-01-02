@@ -7,6 +7,8 @@ import {
   ZoomOut,
   RotateCw,
   FlipHorizontal,
+  FlipVertical,
+  Crop,
   Sliders,
   Play,
   Pause,
@@ -18,9 +20,11 @@ import {
   FolderOpen,
   Sparkles,
   CloudUpload,
+  SkipForward,
 } from "lucide-react";
-import { Asset, AssetEdit, CloudBackupProvider, QualityTier, SavedExternalProgram, ScrollWheelMode } from "../types";
+import { Asset, AssetEdit, CloudBackupProvider, ColorLabel, QualityTier, SavedExternalProgram, ScrollWheelMode } from "../types";
 import { backupProviderLabel, formatBytes, getAssetMediaUrl, isTauriRuntime } from "../lib/api";
+import { COLOR_LABELS } from "../lib/smartAlbums";
 import { OpenWithMenuItem } from "./OpenWithMenuItem";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
@@ -29,6 +33,8 @@ interface LightboxViewerProps {
   initialIndex: number;
   scrollWheelMode: ScrollWheelMode;
   autoStartSlideshow?: boolean;
+  autoAdvanceCulling?: boolean;
+  onToggleAutoAdvance?: () => void;
   externalPrograms: SavedExternalProgram[];
   presetBackupProvider?: CloudBackupProvider | null;
   backingUpIdSet?: Set<string>;
@@ -157,6 +163,8 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
   initialIndex,
   scrollWheelMode,
   autoStartSlideshow = false,
+  autoAdvanceCulling = false,
+  onToggleAutoAdvance,
   externalPrograms,
   presetBackupProvider = null,
   backingUpIdSet,
@@ -429,6 +437,17 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     [assets.length, cancelPreload]
   );
 
+  const applyCull = useCallback(
+    (patch: Partial<Asset>) => {
+      if (!current) return;
+      onUpdateAsset(current.id, patch);
+      if (autoAdvanceCulling && index < assets.length - 1) {
+        step(1);
+      }
+    },
+    [current, onUpdateAsset, autoAdvanceCulling, index, assets.length, step]
+  );
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -467,11 +486,18 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
       } else if (e.key.toLowerCase() === "h") {
         onUpdateAsset(current.id, { isFavorite: !current.isFavorite });
       } else if (e.key.toLowerCase() === "p") {
-        onUpdateAsset(current.id, { flag: current.flag === "pick" ? "none" : "pick" });
+        applyCull({ flag: current.flag === "pick" ? "none" : "pick" });
       } else if (e.key.toLowerCase() === "x") {
-        onUpdateAsset(current.id, { flag: current.flag === "reject" ? "none" : "reject" });
+        applyCull({ flag: current.flag === "reject" ? "none" : "reject" });
+      } else if (e.key.toLowerCase() === "u") {
+        applyCull({ flag: "none" });
       } else if (["0", "1", "2", "3", "4", "5"].includes(e.key)) {
-        onUpdateAsset(current.id, { rating: Number(e.key) });
+        applyCull({ rating: Number(e.key) });
+      } else if (["6", "7", "8", "9"].includes(e.key)) {
+        const match = COLOR_LABELS.find((c) => c.key === e.key);
+        if (match) {
+          applyCull({ colorLabel: current.colorLabel === match.id ? "" : match.id });
+        }
       } else if (e.key.toLowerCase() === "r") {
         onSaveEdit(current.id, { ...edit, rotateDeg: (edit.rotateDeg + (e.shiftKey ? 270 : 90)) % 360 });
       } else if (e.key === "\\") {
@@ -482,7 +508,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, edit, viewerContextMenu, step, handleClose, onUpdateAsset, onSaveEdit, onRequestDelete]);
+  }, [current, edit, viewerContextMenu, step, handleClose, onUpdateAsset, applyCull, onSaveEdit, onRequestDelete]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -549,9 +575,50 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
 
   const cssFilter = showBefore
     ? "none"
-    : `brightness(${1 + edit.exposure * 0.4 + (edit.autoTone ? 0.06 : 0)}) contrast(${
+    : `brightness(${1 + edit.exposure * 0.4 + edit.shadows * 0.14 + edit.highlights * 0.1 + (edit.autoTone ? 0.06 : 0)}) contrast(${
         1 + edit.contrast * 0.4 + (edit.autoTone ? 0.1 : 0)
-      }) saturate(${edit.autoTone ? 1.12 : 1})`;
+      }) saturate(${edit.autoTone ? 1.12 : 1}) sepia(${edit.temperature > 0 ? (edit.temperature * 0.25).toFixed(2) : 0}) hue-rotate(${
+        edit.temperature < 0 ? Math.round(edit.temperature * 16) : 0
+      }deg)`;
+
+  const cropClipPath =
+    !showBefore &&
+    edit.cropX != null &&
+    edit.cropY != null &&
+    edit.cropW != null &&
+    edit.cropH != null
+      ? `inset(${(edit.cropY * 100).toFixed(2)}% ${((1 - edit.cropX - edit.cropW) * 100).toFixed(2)}% ${(
+          (1 - edit.cropY - edit.cropH) *
+          100
+        ).toFixed(2)}% ${(edit.cropX * 100).toFixed(2)}%)`
+      : undefined;
+
+  const applyCropPreset = (targetRatio: number | null) => {
+    if (!targetRatio) {
+      onSaveEdit(current.id, {
+        ...edit,
+        cropX: undefined,
+        cropY: undefined,
+        cropW: undefined,
+        cropH: undefined,
+      });
+      return;
+    }
+    const swapped = Math.abs(edit.rotateDeg % 180) === 90;
+    const iw = swapped ? current.height || 2 : current.width || 3;
+    const ih = swapped ? current.width || 3 : current.height || 2;
+    const curRatio = iw / Math.max(1, ih);
+    let cropW = 1;
+    let cropH = 1;
+    if (curRatio > targetRatio) {
+      cropW = targetRatio / curRatio;
+    } else {
+      cropH = curRatio / targetRatio;
+    }
+    const cropX = (1 - cropW) / 2;
+    const cropY = (1 - cropH) / 2;
+    onSaveEdit(current.id, { ...edit, cropX, cropY, cropW, cropH });
+  };
 
   const cssTransform = showBefore
     ? `scale(${zoom}) translate(${pan.x / zoom}px, ${pan.y / zoom}px)`
@@ -658,6 +725,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
                 style={{
                   filter: cssFilter,
                   transform: cssTransform,
+                  clipPath: cropClipPath,
                   transformOrigin: loupeActive ? `${loupePos.x}% ${loupePos.y}%` : "center center",
                   transition: loupeActive ? "none" : "transform 160ms ease-out",
                 }}
@@ -815,32 +883,78 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
               Reset
             </button>
           </div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => onSaveEdit(current.id, { ...edit, rotateDeg: (edit.rotateDeg + 90) % 360 })}
-              className="px-2 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex flex-col items-center gap-1"
+              className="px-2 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center justify-center gap-1.5"
             >
-              <RotateCw className="w-4 h-4" /> Rotate 90°
-            </button>
-            <button
-              onClick={() => onSaveEdit(current.id, { ...edit, flipH: !edit.flipH })}
-              className="px-2 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex flex-col items-center gap-1"
-            >
-              <FlipHorizontal className="w-4 h-4" /> Flip H
+              <RotateCw className="w-3.5 h-3.5" /> Rotate 90°
             </button>
             <button
               onClick={() => onSaveEdit(current.id, { ...edit, autoTone: !edit.autoTone })}
-              className={`px-2 py-2 rounded-lg border text-xs flex flex-col items-center gap-1 ${
+              className={`px-2 py-2 rounded-lg border text-xs flex items-center justify-center gap-1.5 ${
                 edit.autoTone ? "bg-blue-600/20 border-blue-500 text-blue-300" : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800"
               }`}
             >
-              <Sparkles className="w-4 h-4" /> Auto-Tone
+              <Sparkles className="w-3.5 h-3.5" /> Auto-Tone
+            </button>
+            <button
+              onClick={() => onSaveEdit(current.id, { ...edit, flipH: !edit.flipH })}
+              className={`px-2 py-2 rounded-lg border text-xs flex items-center justify-center gap-1.5 ${
+                edit.flipH ? "bg-blue-600/20 border-blue-500 text-blue-300" : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800"
+              }`}
+            >
+              <FlipHorizontal className="w-3.5 h-3.5" /> Flip H
+            </button>
+            <button
+              onClick={() => onSaveEdit(current.id, { ...edit, flipV: !edit.flipV })}
+              className={`px-2 py-2 rounded-lg border text-xs flex items-center justify-center gap-1.5 ${
+                edit.flipV ? "bg-blue-600/20 border-blue-500 text-blue-300" : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800"
+              }`}
+            >
+              <FlipVertical className="w-3.5 h-3.5" /> Flip V
             </button>
           </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1 text-xs text-zinc-400">
+              <Crop className="w-3.5 h-3.5" /> Crop Aspect
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+              {[
+                { label: "Original", ratio: null },
+                { label: "1:1", ratio: 1 },
+                { label: "4:3", ratio: 4 / 3 },
+                { label: "3:2", ratio: 3 / 2 },
+                { label: "16:9", ratio: 16 / 9 },
+                { label: "4:5", ratio: 4 / 5 },
+              ].map((p) => {
+                const isOrig = p.ratio === null && edit.cropW == null;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => applyCropPreset(p.ratio)}
+                    className={`py-1 rounded-md border transition ${
+                      isOrig
+                        ? "bg-blue-600/20 border-blue-500 text-blue-300"
+                        : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {[
             { label: "Straighten (°)", key: "straightenDeg" as const, min: -15, max: 15, step: 0.5 },
             { label: "Exposure", key: "exposure" as const, min: -1, max: 1, step: 0.05 },
             { label: "Contrast", key: "contrast" as const, min: -1, max: 1, step: 0.05 },
+            { label: "Highlights", key: "highlights" as const, min: -1, max: 1, step: 0.05 },
+            { label: "Shadows", key: "shadows" as const, min: -1, max: 1, step: 0.05 },
+            { label: "Warmth", key: "temperature" as const, min: -1, max: 1, step: 0.05 },
           ].map((s) => (
             <div key={s.key} className="space-y-1">
               <div className="flex justify-between text-xs text-zinc-400">
@@ -891,7 +1005,7 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
               {[1, 2, 3, 4, 5].map((st) => (
                 <button
                   key={st}
-                  onClick={() => onUpdateAsset(current.id, { rating: current.rating === st ? 0 : st })}
+                  onClick={() => applyCull({ rating: current.rating === st ? 0 : st })}
                   className="p-0.5"
                 >
                   <Star className={`w-3.5 h-3.5 ${st <= current.rating ? "text-amber-400 fill-amber-400" : "text-zinc-600"}`} />
@@ -899,18 +1013,42 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
               ))}
             </div>
             <button
-              onClick={() => onUpdateAsset(current.id, { flag: current.flag === "pick" ? "none" : "pick" })}
+              onClick={() => applyCull({ flag: current.flag === "pick" ? "none" : "pick" })}
               className={`px-2 py-0.5 rounded flex items-center gap-1 ${
                 current.flag === "pick" ? "bg-emerald-500/20 text-emerald-300" : "text-zinc-300 hover:text-white"
               }`}
             >
               <Flag className="w-3 h-3" /> Pick (P)
             </button>
+            <button
+              onClick={() => applyCull({ flag: current.flag === "reject" ? "none" : "reject" })}
+              className={`px-2 py-0.5 rounded flex items-center gap-1 ${
+                current.flag === "reject" ? "bg-rose-500/25 text-rose-300" : "text-zinc-300 hover:text-white"
+              }`}
+            >
+              <X className="w-3 h-3" /> Reject (X)
+            </button>
+            <div className="flex items-center gap-1.5 border-l border-zinc-700 pl-3">
+              {COLOR_LABELS.map((c) => {
+                const active = current.colorLabel === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    title={`${c.label} (${c.key})`}
+                    onClick={() => applyCull({ colorLabel: active ? "" : (c.id as ColorLabel) })}
+                    className={`w-3.5 h-3.5 rounded-full transition ${c.dotClass} ${
+                      active ? "ring-2 ring-white scale-110" : "opacity-50 hover:opacity-100"
+                    }`}
+                  />
+                );
+              })}
+            </div>
             <div className="flex items-center gap-1 border-l border-zinc-700 pl-3">
               {(["hi", "mid", "low"] as QualityTier[]).map((tier) => (
                 <button
                   key={tier}
-                  onClick={() => onUpdateAsset(current.id, { qualityTier: tier, qualitySource: "user" })}
+                  onClick={() => applyCull({ qualityTier: tier, qualitySource: "user" })}
                   className={`px-1.5 py-0.5 rounded uppercase text-[10px] font-bold ${
                     current.qualityTier === tier ? "bg-blue-600 text-white" : "bg-zinc-900 text-zinc-400"
                   }`}
@@ -919,6 +1057,20 @@ export const LightboxViewer: React.FC<LightboxViewerProps> = ({
                 </button>
               ))}
             </div>
+            {onToggleAutoAdvance && (
+              <button
+                type="button"
+                onClick={onToggleAutoAdvance}
+                title="Automatically advance to the next photo after rating or flagging"
+                className={`px-2 py-0.5 rounded flex items-center gap-1 border text-[11px] ${
+                  autoAdvanceCulling
+                    ? "bg-blue-600/25 border-blue-500/60 text-blue-300"
+                    : "border-zinc-700 text-zinc-400 hover:text-white"
+                }`}
+              >
+                <SkipForward className="w-3 h-3" /> Auto-Next
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 text-zinc-300">

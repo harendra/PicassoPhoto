@@ -409,7 +409,60 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// F7: Apply a subtle, configurable-opacity text watermark to an exported image.
+fn resolve_anchor_positions(
+    w: u32,
+    h: u32,
+    box_w: u32,
+    box_h: u32,
+    margin: u32,
+    position: &str,
+) -> Vec<(u32, u32)> {
+    let max_x = w.saturating_sub(box_w);
+    let max_y = h.saturating_sub(box_h);
+    let left_x = margin.min(max_x);
+    let center_x = max_x / 2;
+    let right_x = w.saturating_sub(box_w + margin);
+    let top_y = margin.min(max_y);
+    let mid_y = max_y / 2;
+    let bot_y = h.saturating_sub(box_h + margin);
+
+    if position == "tiled" {
+        let mut pts = Vec::new();
+        let step_x = (box_w + (w / 5).max(80)).max(box_w + 32);
+        let step_y = (box_h + (h / 4).max(70)).max(box_h + 32);
+        let mut row = 0u32;
+        let mut y = margin;
+        while y + box_h <= h {
+            let offset_x = if row % 2 == 1 { step_x / 2 } else { 0 };
+            let mut x = margin.saturating_add(offset_x);
+            while x + box_w <= w {
+                pts.push((x, y));
+                x = x.saturating_add(step_x);
+            }
+            y = y.saturating_add(step_y);
+            row += 1;
+        }
+        if pts.is_empty() {
+            pts.push((center_x, mid_y));
+        }
+        return pts;
+    }
+
+    let pt = match position {
+        "top_left" => (left_x, top_y),
+        "top_center" => (center_x, top_y),
+        "top_right" => (right_x, top_y),
+        "middle_left" => (left_x, mid_y),
+        "center" => (center_x, mid_y),
+        "middle_right" => (right_x, mid_y),
+        "bottom_left" => (left_x, bot_y),
+        "bottom_center" => (center_x, bot_y),
+        _ => (right_x, bot_y),
+    };
+    vec![pt]
+}
+
+/// F7 / F20: Apply a subtle, configurable-opacity text watermark (9-point anchor or tiled).
 pub fn apply_text_watermark(
     img: DynamicImage,
     text: &str,
@@ -427,7 +480,12 @@ pub fn apply_text_watermark(
     }
 
     let chars: Vec<char> = trimmed.chars().take(48).collect();
-    let scale = ((w.min(h) / 360).max(2)).min(8);
+    let base_scale = ((w.min(h) / 360).max(2)).min(8);
+    let scale = if position == "tiled" {
+        (base_scale.saturating_sub(1)).max(2)
+    } else {
+        base_scale
+    };
     let char_w = 6 * scale;
     let text_w = (chars.len() as u32) * char_w;
     let text_h = 7 * scale;
@@ -437,44 +495,44 @@ pub fn apply_text_watermark(
     let box_h = (text_h + pad_y * 2).min(h);
     let margin = (w.min(h) / 36).max(12);
 
-    let (bx, by) = match position {
-        "bottom_left" => (margin.min(w - box_w), h.saturating_sub(box_h + margin)),
-        "top_right" => (w.saturating_sub(box_w + margin), margin.min(h - box_h)),
-        "center" => ((w - box_w) / 2, (h - box_h) / 2),
-        _ => (w.saturating_sub(box_w + margin), h.saturating_sub(box_h + margin)),
+    let anchors = resolve_anchor_positions(w, h, box_w, box_h, margin, position);
+    let alpha = opacity.clamp(0.1, 0.95);
+    let bg_alpha = if position == "tiled" {
+        (alpha * 0.28).clamp(0.04, 0.35)
+    } else {
+        (alpha * 0.55).clamp(0.08, 0.65)
     };
 
-    let alpha = opacity.clamp(0.1, 0.95);
-    let bg_alpha = (alpha * 0.55).clamp(0.08, 0.65);
-
-    // Translucent dark backdrop pill for legibility on bright skies/snow
-    for py in by..(by + box_h).min(h) {
-        for px in bx..(bx + box_w).min(w) {
-            let p = rgb.get_pixel_mut(px, py);
-            p[0] = ((p[0] as f32) * (1.0 - bg_alpha)) as u8;
-            p[1] = ((p[1] as f32) * (1.0 - bg_alpha)) as u8;
-            p[2] = ((p[2] as f32) * (1.0 - bg_alpha)) as u8;
+    for (bx, by) in anchors {
+        // Translucent dark backdrop pill for legibility on bright skies/snow
+        for py in by..(by + box_h).min(h) {
+            for px in bx..(bx + box_w).min(w) {
+                let p = rgb.get_pixel_mut(px, py);
+                p[0] = ((p[0] as f32) * (1.0 - bg_alpha)) as u8;
+                p[1] = ((p[1] as f32) * (1.0 - bg_alpha)) as u8;
+                p[2] = ((p[2] as f32) * (1.0 - bg_alpha)) as u8;
+            }
         }
-    }
 
-    // Crisp blended white watermark glyphs
-    let start_x = bx + pad_x;
-    let start_y = by + pad_y;
-    for (ci, ch) in chars.iter().enumerate() {
-        let rows = glyph_5x7(*ch);
-        let gx = start_x + (ci as u32) * char_w;
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..5u32 {
-                if (bits >> (4 - rx)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = gx + rx * scale + sx;
-                            let py = start_y + (ry as u32) * scale + sy;
-                            if px < w && py < h {
-                                let p = rgb.get_pixel_mut(px, py);
-                                p[0] = ((p[0] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
-                                p[1] = ((p[1] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
-                                p[2] = ((p[2] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+        // Crisp blended white watermark glyphs
+        let start_x = bx + pad_x;
+        let start_y = by + pad_y;
+        for (ci, ch) in chars.iter().enumerate() {
+            let rows = glyph_5x7(*ch);
+            let gx = start_x + (ci as u32) * char_w;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = gx + rx * scale + sx;
+                                let py = start_y + (ry as u32) * scale + sy;
+                                if px < w && py < h {
+                                    let p = rgb.get_pixel_mut(px, py);
+                                    p[0] = ((p[0] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                    p[1] = ((p[1] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                    p[2] = ((p[2] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                }
                             }
                         }
                     }
@@ -484,6 +542,368 @@ pub fn apply_text_watermark(
     }
 
     DynamicImage::ImageRgb8(rgb)
+}
+
+/// F20: Composite an optional PNG/WebP logo watermark onto an exported image (9-point or tiled).
+pub fn apply_image_watermark(
+    img: DynamicImage,
+    logo_path: &Path,
+    position: &str,
+    opacity: f32,
+) -> DynamicImage {
+    let Ok(logo_img) = image::open(logo_path) else {
+        return img;
+    };
+    let mut rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 64 || h < 64 {
+        return DynamicImage::ImageRgb8(rgb);
+    }
+
+    let target_edge = if position == "tiled" {
+        ((w.min(h) as f32) * 0.12).round().max(32.0).min(240.0) as u32
+    } else {
+        ((w.min(h) as f32) * 0.18).round().max(48.0).min(480.0) as u32
+    };
+    let resized_logo = logo_img.resize(target_edge, target_edge, FilterType::Lanczos3).to_rgba8();
+    let (lw, lh) = resized_logo.dimensions();
+    if lw == 0 || lh == 0 || lw > w || lh > h {
+        return DynamicImage::ImageRgb8(rgb);
+    }
+
+    let margin = (w.min(h) / 32).max(12);
+    let anchors = resolve_anchor_positions(w, h, lw, lh, margin, position);
+    let master_alpha = opacity.clamp(0.1, 1.0);
+
+    for (bx, by) in anchors {
+        for ly in 0..lh {
+            let py = by + ly;
+            if py >= h {
+                break;
+            }
+            for lx in 0..lw {
+                let px = bx + lx;
+                if px >= w {
+                    break;
+                }
+                let src = resized_logo.get_pixel(lx, ly);
+                let a = (src[3] as f32 / 255.0) * master_alpha;
+                if a <= 0.005 {
+                    continue;
+                }
+                let dst = rgb.get_pixel_mut(px, py);
+                dst[0] = ((dst[0] as f32) * (1.0 - a) + (src[0] as f32) * a).clamp(0.0, 255.0) as u8;
+                dst[1] = ((dst[1] as f32) * (1.0 - a) + (src[1] as f32) * a).clamp(0.0, 255.0) as u8;
+                dst[2] = ((dst[2] as f32) * (1.0 - a) + (src[2] as f32) * a).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(rgb)
+}
+
+/// F17: Compute a 64-bit perceptual difference hash (16-char hex) and dominant color swatch
+/// from a small thumbnail JPEG in <1ms.
+pub fn compute_dhash_and_color_from_jpeg(jpeg_bytes: &[u8]) -> Option<(String, String)> {
+    let img = image::load_from_memory(jpeg_bytes).ok()?;
+
+    // 1. 64-bit dHash (9x8 grayscale horizontal gradient comparisons)
+    let gray = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
+    let mut bits: u64 = 0;
+    let mut bit_idx = 0u32;
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let left = gray.get_pixel(x, y)[0];
+            let right = gray.get_pixel(x + 1, y)[0];
+            if left > right {
+                bits |= 1u64 << bit_idx;
+            }
+            bit_idx += 1;
+        }
+    }
+    let dhash = format!("{:016x}", bits);
+
+    // 2. Dominant color swatch (24x24 RGB -> HSV buckets)
+    let small = img.resize_exact(24, 24, FilterType::Triangle).to_rgb8();
+    let mut counts = [0.0f32; 10]; // red, orange, yellow, green, teal, blue, purple, pink, brown, monochrome
+    let mut chromatic_total = 0.0f32;
+    let mut mono_total = 0.0f32;
+
+    for p in small.pixels() {
+        let r = p[0] as f32 / 255.0;
+        let g = p[1] as f32 / 255.0;
+        let b = p[2] as f32 / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let delta = max_c - min_c;
+        let sat = if max_c > 0.001 { delta / max_c } else { 0.0 };
+        let val = max_c;
+
+        if sat < 0.16 || val < 0.11 || (val > 0.94 && sat < 0.18) {
+            mono_total += 1.0;
+            counts[9] += 1.0;
+            continue;
+        }
+
+        let mut hue = if delta <= 0.0001 {
+            0.0
+        } else if (max_c - r).abs() < 0.0001 {
+            60.0 * (((g - b) / delta).rem_euclid(6.0))
+        } else if (max_c - g).abs() < 0.0001 {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        if hue < 0.0 {
+            hue += 360.0;
+        }
+
+        let weight = 0.5 + sat * 1.2;
+        chromatic_total += weight;
+
+        let bucket = if (12.0..48.0).contains(&hue) && val < 0.52 && sat < 0.78 {
+            8 // brown
+        } else if hue < 15.0 || hue >= 342.0 {
+            0 // red
+        } else if hue < 42.0 {
+            1 // orange
+        } else if hue < 68.0 {
+            2 // yellow
+        } else if hue < 158.0 {
+            3 // green
+        } else if hue < 198.0 {
+            4 // teal
+        } else if hue < 252.0 {
+            5 // blue
+        } else if hue < 298.0 {
+            6 // purple
+        } else {
+            7 // pink
+        };
+        counts[bucket] += weight;
+    }
+
+    const NAMES: [&str; 10] = [
+        "red",
+        "orange",
+        "yellow",
+        "green",
+        "teal",
+        "blue",
+        "purple",
+        "pink",
+        "brown",
+        "monochrome",
+    ];
+
+    let dominant = if chromatic_total < mono_total * 0.22 {
+        "monochrome".to_string()
+    } else {
+        let mut best_idx = 9usize;
+        let mut best_val = -1.0f32;
+        for i in 0..9 {
+            if counts[i] > best_val {
+                best_val = counts[i];
+                best_idx = i;
+            }
+        }
+        NAMES[best_idx].to_string()
+    };
+
+    Some((dhash, dominant))
+}
+
+pub fn dhash_hamming_distance(hex_a: &str, hex_b: &str) -> Option<u32> {
+    let a = u64::from_str_radix(hex_a.trim(), 16).ok()?;
+    let b = u64::from_str_radix(hex_b.trim(), 16).ok()?;
+    Some((a ^ b).count_ones())
+}
+
+/// F22: Lightweight heuristic to flag desktop/mobile screenshots so users can hide or bulk-clean clutter.
+pub fn detect_is_screenshot(
+    file_name: &str,
+    media_type: &str,
+    has_camera_exif: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    if media_type == "raw" || media_type == "video" {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("screenshot")
+        || lower.contains("screen shot")
+        || lower.contains("screen_shot")
+        || lower.starts_with("snip_")
+        || lower.starts_with("snipping")
+        || lower.contains("bildschirmfoto")
+        || lower.contains("captura de pantalla")
+    {
+        return true;
+    }
+    if has_camera_exif {
+        return false;
+    }
+    if lower.ends_with(".png") && width > 0 && height > 0 {
+        let (a, b) = if width >= height { (width, height) } else { (height, width) };
+        let known_screens = [
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1280, 720),
+            (1366, 768),
+            (1440, 900),
+            (2560, 1600),
+            (2880, 1800),
+            (3024, 1964),
+            (3456, 2234),
+            (2532, 1170),
+            (2556, 1179),
+            (2796, 1290),
+            (2400, 1080),
+            (2340, 1080),
+            (2688, 1242),
+        ];
+        if known_screens.iter().any(|&(sw, sh)| a == sw && b == sh) {
+            return true;
+        }
+    }
+    false
+}
+
+/// F23: Full-file streaming SHA-256 verification (256 KB buffer — zero memory bloat).
+pub fn compute_full_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn escape_xml(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// F16 & F21: Write a standards-compliant, non-destructive `.xmp` sidecar adjacent to `media_path`.
+/// Never modifies the original media binary.
+pub fn write_xmp_sidecar(
+    media_path: &Path,
+    title: Option<&str>,
+    description: Option<&str>,
+    creator: Option<&str>,
+    copyright: Option<&str>,
+    tags: &[String],
+    rating: Option<i32>,
+    face_regions: &[(String, f64, f64, f64, f64)], // (name, x_norm, y_norm, w_norm, h_norm)
+) -> Result<PathBuf, String> {
+    let sidecar_path = media_path.with_extension("xmp");
+    let mut xml = String::with_capacity(2048);
+    xml.push_str("<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
+    xml.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+    xml.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
+    xml.push_str("  <rdf:Description rdf:about=\"\"\n");
+    xml.push_str("    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n");
+    xml.push_str("    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n");
+    xml.push_str("    xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"\n");
+    xml.push_str("    xmlns:mwg-rs=\"http://www.metadataworkinggroup.com/schemas/regions/\"\n");
+    xml.push_str("    xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\"");
+    if let Some(r) = rating.filter(|&v| v > 0) {
+        xml.push_str(&format!("\n    xmp:Rating=\"{}\"", r.clamp(0, 5)));
+    }
+    xml.push_str(">\n");
+
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        xml.push_str("   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">");
+        xml.push_str(&escape_xml(t));
+        xml.push_str("</rdf:li></rdf:Alt></dc:title>\n");
+    }
+    if let Some(d) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        xml.push_str("   <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">");
+        xml.push_str(&escape_xml(d));
+        xml.push_str("</rdf:li></rdf:Alt></dc:description>\n");
+    }
+    if let Some(c) = creator.map(str::trim).filter(|s| !s.is_empty()) {
+        xml.push_str("   <dc:creator><rdf:Seq><rdf:li>");
+        xml.push_str(&escape_xml(c));
+        xml.push_str("</rdf:li></rdf:Seq></dc:creator>\n");
+    }
+    if let Some(r) = copyright.map(str::trim).filter(|s| !s.is_empty()) {
+        xml.push_str("   <dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">");
+        xml.push_str(&escape_xml(r));
+        xml.push_str("</rdf:li></rdf:Alt></dc:rights>\n");
+    }
+
+    if !tags.is_empty() {
+        let mut flat_keywords: Vec<String> = Vec::new();
+        let mut hierarchical: Vec<String> = Vec::new();
+        for raw_tag in tags {
+            let parts: Vec<&str> = raw_tag
+                .split('>')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            hierarchical.push(parts.join("|"));
+            for part in parts {
+                if !flat_keywords.iter().any(|k| k.eq_ignore_ascii_case(part)) {
+                    flat_keywords.push(part.to_string());
+                }
+            }
+        }
+        if !flat_keywords.is_empty() {
+            xml.push_str("   <dc:subject><rdf:Bag>\n");
+            for kw in &flat_keywords {
+                xml.push_str(&format!("    <rdf:li>{}</rdf:li>\n", escape_xml(kw)));
+            }
+            xml.push_str("   </rdf:Bag></dc:subject>\n");
+        }
+        if !hierarchical.is_empty() {
+            xml.push_str("   <lr:hierarchicalSubject><rdf:Bag>\n");
+            for h in &hierarchical {
+                xml.push_str(&format!("    <rdf:li>{}</rdf:li>\n", escape_xml(h)));
+            }
+            xml.push_str("   </rdf:Bag></lr:hierarchicalSubject>\n");
+        }
+    }
+
+    if !face_regions.is_empty() {
+        xml.push_str("   <mwg-rs:Regions rdf:parseType=\"Resource\">\n");
+        xml.push_str("    <mwg-rs:RegionList><rdf:Bag>\n");
+        for (name, x, y, w, h) in face_regions {
+            let cx = (x + w * 0.5).clamp(0.0, 1.0);
+            let cy = (y + h * 0.5).clamp(0.0, 1.0);
+            let cw = w.clamp(0.01, 1.0);
+            let ch = h.clamp(0.01, 1.0);
+            xml.push_str("     <rdf:li rdf:parseType=\"Resource\">\n");
+            xml.push_str(&format!(
+                "      <mwg-rs:Name>{}</mwg-rs:Name>\n      <mwg-rs:Type>Face</mwg-rs:Type>\n",
+                escape_xml(name)
+            ));
+            xml.push_str(&format!(
+                "      <mwg-rs:Area stArea:x=\"{:.4}\" stArea:y=\"{:.4}\" stArea:w=\"{:.4}\" stArea:h=\"{:.4}\" stArea:unit=\"normalized\"/>\n",
+                cx, cy, cw, ch
+            ));
+            xml.push_str("     </rdf:li>\n");
+        }
+        xml.push_str("    </rdf:Bag></mwg-rs:RegionList>\n");
+        xml.push_str("   </mwg-rs:Regions>\n");
+    }
+
+    xml.push_str("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n");
+    fs::write(&sidecar_path, xml.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(sidecar_path)
 }
 
 /// Single-open Phase 1 header inspector: opens the file ONCE (instead of 4 times!), reads only the header
@@ -2917,6 +3337,50 @@ pub fn apply_non_destructive_edits(mut img: DynamicImage, edit: &AssetEdit) -> D
     }
     if edit.contrast.abs() > 0.01 {
         img = img.adjust_contrast((edit.contrast * 30.0) as f32);
+    }
+    if edit.auto_tone
+        || edit.highlights.abs() > 0.01
+        || edit.shadows.abs() > 0.01
+        || edit.temperature.abs() > 0.01
+    {
+        let mut rgb = img.to_rgb8();
+        let hi = edit.highlights as f32;
+        let sh = edit.shadows as f32;
+        let temp = edit.temperature as f32;
+        let auto_boost = if edit.auto_tone { 1.06f32 } else { 1.0f32 };
+        for p in rgb.pixels_mut() {
+            let mut r = p[0] as f32 / 255.0;
+            let mut g = p[1] as f32 / 255.0;
+            let mut b = p[2] as f32 / 255.0;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if sh.abs() > 0.01 {
+                let mask = (1.0 - luma).powi(2);
+                let delta = sh * 0.28 * mask;
+                r += delta;
+                g += delta;
+                b += delta;
+            }
+            if hi.abs() > 0.01 {
+                let mask = luma.powi(2);
+                let delta = hi * 0.28 * mask;
+                r += delta;
+                g += delta;
+                b += delta;
+            }
+            if temp.abs() > 0.01 {
+                r += temp * 0.10;
+                b -= temp * 0.10;
+            }
+            if edit.auto_tone {
+                r = (r - 0.5) * auto_boost + 0.52;
+                g = (g - 0.5) * auto_boost + 0.52;
+                b = (b - 0.5) * auto_boost + 0.52;
+            }
+            p[0] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            p[1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            p[2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+        img = DynamicImage::ImageRgb8(rgb);
     }
     img
 }

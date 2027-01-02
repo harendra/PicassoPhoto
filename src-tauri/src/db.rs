@@ -91,6 +91,9 @@ struct PreparedAsset {
     duration_ms: Option<i64>,
     file_size_bytes: i64,
     sha256_hash: String,
+    perceptual_hash: Option<String>,
+    dominant_color: Option<String>,
+    is_screenshot: bool,
     width: i32,
     height: i32,
     orientation: i32,
@@ -609,6 +612,36 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS asset_tags (
+                asset_id TEXT NOT NULL,
+                tag_path TEXT NOT NULL,
+                PRIMARY KEY (asset_id, tag_path),
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS rename_history (
+                batch_id TEXT NOT NULL,
+                asset_id TEXT NOT NULL,
+                old_path TEXT NOT NULL,
+                new_path TEXT NOT NULL,
+                paired_old_path TEXT,
+                paired_new_path TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS integrity_check_logs (
+                asset_id TEXT PRIMARY KEY,
+                expected_sha256 TEXT,
+                actual_sha256 TEXT,
+                status TEXT NOT NULL,
+                details TEXT,
+                checked_at TEXT NOT NULL,
+                FOREIGN KEY(asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags(tag_path);
+            CREATE INDEX IF NOT EXISTS idx_rename_history_batch ON rename_history(batch_id);
+
             -- Repair previously indexed non-EXIF assets that were stamped with a newer file copy date
             -- instead of their earlier original modification date.
             UPDATE assets
@@ -653,6 +686,13 @@ impl Database {
             ("eye_focus_score", "REAL"),
             ("quality_reason", "TEXT"),
             ("quality_scanned", "INTEGER NOT NULL DEFAULT 0"),
+            ("dominant_color", "TEXT"),
+            ("is_screenshot", "INTEGER NOT NULL DEFAULT 0"),
+            ("title", "TEXT"),
+            ("creator", "TEXT"),
+            ("copyright", "TEXT"),
+            ("ocr_text", "TEXT"),
+            ("verified_sha256", "TEXT"),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(
@@ -1200,6 +1240,25 @@ impl Database {
                             _ => (None, None, None),
                         };
 
+                        let has_camera_exif = hdr
+                            .exif
+                            .as_ref()
+                            .map(|e| e.camera_model.is_some() || e.camera_make.is_some())
+                            .unwrap_or(false);
+                        let is_screenshot = media::detect_is_screenshot(
+                            &file_name,
+                            media_type,
+                            has_camera_exif,
+                            hdr.width,
+                            hdr.height,
+                        );
+                        let (perceptual_hash, dominant_color) = hdr
+                            .thumb_bytes
+                            .as_deref()
+                            .and_then(media::compute_dhash_and_color_from_jpeg)
+                            .map(|(h, c)| (Some(h), Some(c)))
+                            .unwrap_or((None, None));
+
                         Some(Ok(PreparedAsset {
                             id: Uuid::new_v4().to_string(),
                             file_path: path_str,
@@ -1210,6 +1269,9 @@ impl Database {
                             duration_ms: hdr.duration_ms,
                             file_size_bytes: file_size,
                             sha256_hash: hdr.fingerprint,
+                            perceptual_hash,
+                            dominant_color,
+                            is_screenshot,
                             width: hdr.width,
                             height: hdr.height,
                             orientation: hdr.orientation,
@@ -1257,12 +1319,16 @@ impl Database {
                                         id, folder_id, file_path, file_name, mime_type, media_type, is_embedded_jpeg_fallback,
                                         duration_ms, file_size_bytes, sha256_hash, width, height, orientation,
                                         captured_at, file_created_at, file_modified_at, effective_date, effective_date_source,
-                                        location_lat, location_lon, location_source, imported_at
-                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                                        location_lat, location_lon, location_source, imported_at,
+                                        perceptual_hash, dominant_color, is_screenshot
+                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                                      ON CONFLICT(file_path) DO UPDATE SET
                                         duration_ms = COALESCE(excluded.duration_ms, assets.duration_ms),
                                         file_size_bytes = excluded.file_size_bytes,
                                         sha256_hash = excluded.sha256_hash,
+                                        perceptual_hash = COALESCE(excluded.perceptual_hash, assets.perceptual_hash),
+                                        dominant_color = COALESCE(excluded.dominant_color, assets.dominant_color),
+                                        is_screenshot = CASE WHEN excluded.is_screenshot = 1 THEN 1 ELSE assets.is_screenshot END,
                                         width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
                                         height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE assets.height END,
                                         orientation = excluded.orientation,
@@ -1293,7 +1359,10 @@ impl Database {
                                         item.location_lat,
                                         item.location_lon,
                                         item.location_source,
-                                        now
+                                        now,
+                                        item.perceptual_hash,
+                                        item.dominant_color,
+                                        item.is_screenshot as i32
                                     ],
                                 ).is_ok();
 
@@ -1885,6 +1954,27 @@ impl Database {
                     }
                 }
             }
+
+            // Hydrate hierarchical tags onto each Asset in O(1) per asset
+            let mut tags_by_asset: HashMap<String, Vec<String>> = HashMap::new();
+            if let Ok(mut tstmt) = conn.prepare(
+                "SELECT asset_id, tag_path FROM asset_tags ORDER BY tag_path ASC",
+            ) {
+                if let Ok(trows) = tstmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (aid, tag_path) in trows.flatten() {
+                        tags_by_asset.entry(aid).or_default().push(tag_path);
+                    }
+                }
+            }
+            if !tags_by_asset.is_empty() {
+                for a in &mut results {
+                    if let Some(tags) = tags_by_asset.remove(&a.id) {
+                        a.tags = tags;
+                    }
+                }
+            }
         }
 
         // Apply optional in-memory filters cleanly
@@ -2027,6 +2117,13 @@ impl Database {
             ) {
                 if let Ok(rows) = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0)) {
                     asset.people_names = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tag_path FROM asset_tags WHERE asset_id = ?1 ORDER BY tag_path ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0)) {
+                    asset.tags = rows.filter_map(|r| r.ok()).collect();
                 }
             }
         }
@@ -2329,8 +2426,7 @@ impl Database {
                 "SELECT id, name, cover_asset_id, is_hidden, avatar_data_url,
                         COALESCE(best_sharpness, 0), COALESCE(is_named, 0)
                  FROM people
-                 WHERE is_hidden = 0
-                 ORDER BY is_named DESC, name ASC",
+                 ORDER BY is_hidden ASC, is_named DESC, name ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -2357,8 +2453,9 @@ impl Database {
             .filter(|p| p.asset_count > 0 || p.is_named)
             .collect();
         people.sort_by(|a, b| {
-            b.is_named
-                .cmp(&a.is_named)
+            a.is_hidden
+                .cmp(&b.is_hidden)
+                .then_with(|| b.is_named.cmp(&a.is_named))
                 .then_with(|| b.asset_count.cmp(&a.asset_count))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
@@ -2827,6 +2924,456 @@ impl Database {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// F16: Hide or unhide a detected person cluster (e.g. background strangers).
+    pub fn set_person_hidden(
+        &self,
+        person_id: &str,
+        hidden: bool,
+    ) -> Result<Vec<PersonCluster>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE people SET is_hidden = ?1 WHERE id = ?2",
+            params![if hidden { 1 } else { 0 }, person_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Self::list_people_conn(&conn)
+    }
+
+    /// F16: Fetch normalized face regions (mwg-rs compatible) for an asset.
+    pub fn get_face_regions_for_asset(&self, asset_id: &str) -> Vec<(String, f64, f64, f64, f64)> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT p.name, fd.bbox_x, fd.bbox_y, fd.bbox_w, fd.bbox_h
+             FROM face_detections fd
+             INNER JOIN people p ON p.id = fd.person_id
+             WHERE fd.asset_id = ?1 AND p.is_hidden = 0 AND p.name != ''",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![asset_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// F17 + F22: Quietly backfill perceptual dHash, dominant color swatch, and screenshot flag
+    /// for already-indexed library photos using cached thumbnails in `thumbnails.db` (zero original disk reads).
+    pub fn backfill_visual_index(&self, max_items: usize) -> usize {
+        // Step 1: Flag screenshots on existing assets
+        {
+            if let Ok(mut conn) = self.conn.lock() {
+                let candidates: Vec<(String, String, String, bool, i32, i32)> = {
+                    let mut out = Vec::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT a.id, a.file_name, a.media_type,
+                                (e.camera_model IS NOT NULL OR e.camera_make IS NOT NULL) AS has_cam,
+                                a.width, a.height
+                         FROM assets a
+                         LEFT JOIN asset_exif e ON e.asset_id = a.id
+                         WHERE a.is_trashed = 0 AND COALESCE(a.is_screenshot, 0) = 0
+                           AND a.media_type IN ('image', 'jpeg')",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i32>(3)? != 0,
+                                r.get::<_, i32>(4)?,
+                                r.get::<_, i32>(5)?,
+                            ))
+                        }) {
+                            for item in rows.flatten() {
+                                if media::detect_is_screenshot(
+                                    &item.1, &item.2, item.3, item.4, item.5,
+                                ) {
+                                    out.push(item);
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                if !candidates.is_empty() {
+                    if let Ok(tx) = conn.transaction() {
+                        for (id, _, _, _, _, _) in candidates {
+                            let _ = tx.execute(
+                                "UPDATE assets SET is_screenshot = 1 WHERE id = ?1",
+                                params![id],
+                            );
+                        }
+                        let _ = tx.commit();
+                    }
+                }
+            }
+        }
+
+        // Step 2: Backfill perceptual_hash & dominant_color from thumbnails.db
+        let missing_ids: Vec<String> = {
+            let Ok(conn) = self.conn.lock() else {
+                return 0;
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM assets
+                 WHERE is_trashed = 0
+                   AND media_type != 'video'
+                   AND (perceptual_hash IS NULL OR dominant_color IS NULL)
+                 LIMIT ?1",
+            ) else {
+                return 0;
+            };
+            let Ok(rows) = stmt.query_map(params![max_items as i64], |r| r.get::<_, String>(0)) else {
+                return 0;
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        if missing_ids.is_empty() {
+            return 0;
+        }
+
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(missing_ids.len());
+        for id in &missing_ids {
+            if let Some(bytes) = self.get_thumb_blob(id) {
+                blobs.push((id.clone(), bytes));
+            }
+        }
+
+        let computed: Vec<(String, String, String)> = blobs
+            .par_iter()
+            .filter_map(|(id, bytes)| {
+                let (dhash, color) = media::compute_dhash_and_color_from_jpeg(bytes)?;
+                Some((id.clone(), dhash, color))
+            })
+            .collect();
+
+        if computed.is_empty() {
+            return 0;
+        }
+
+        let mut updated = 0usize;
+        if let Ok(mut conn) = self.conn.lock() {
+            if let Ok(tx) = conn.transaction() {
+                if let Ok(mut stmt) = tx.prepare_cached(
+                    "UPDATE assets
+                     SET perceptual_hash = COALESCE(perceptual_hash, ?1),
+                         dominant_color = COALESCE(dominant_color, ?2)
+                     WHERE id = ?3",
+                ) {
+                    for (id, dhash, color) in &computed {
+                        if stmt.execute(params![dhash, color, id]).is_ok() {
+                            updated += 1;
+                        }
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
+        updated
+    }
+
+    /// F17: Find visually similar photos ranked by 64-bit perceptual dHash Hamming distance,
+    /// dominant color match, and subject match.
+    pub fn find_similar_assets(
+        &self,
+        target_asset_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SimilarAssetResult>, String> {
+        // Ensure visual index has populated recent assets from thumbnails.db
+        let _ = self.backfill_visual_index(4000);
+
+        let target_info: (Option<String>, Option<String>, Option<String>) = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT perceptual_hash, dominant_color, subject_category FROM assets WHERE id = ?1",
+                params![target_asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let (mut target_hash, mut target_color, target_subject) = target_info;
+        if target_hash.is_none() {
+            if let Some(bytes) = self.get_thumb_blob(target_asset_id) {
+                if let Some((h, c)) = media::compute_dhash_and_color_from_jpeg(&bytes) {
+                    target_hash = Some(h.clone());
+                    target_color = Some(c.clone());
+                    if let Ok(conn) = self.conn.lock() {
+                        let _ = conn.execute(
+                            "UPDATE assets SET perceptual_hash = ?1, dominant_color = ?2 WHERE id = ?3",
+                            params![h, c, target_asset_id],
+                        );
+                    }
+                }
+            }
+        }
+        let Some(ref t_hash) = target_hash else {
+            return Ok(Vec::new());
+        };
+
+        let candidates: Vec<(String, String, Option<String>, Option<String>)> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, perceptual_hash, dominant_color, subject_category
+                     FROM assets
+                     WHERE is_trashed = 0 AND id != ?1 AND perceptual_hash IS NOT NULL",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![target_asset_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut scored: Vec<SimilarAssetResult> = candidates
+            .into_iter()
+            .filter_map(|(id, phash, color, subj)| {
+                let dist = media::dhash_hamming_distance(t_hash, &phash)?;
+                if dist > 22 {
+                    return None;
+                }
+                let hash_sim = (1.0 - (dist as f64 / 64.0)).clamp(0.0, 1.0);
+                let color_bonus = if target_color.is_some() && color == target_color {
+                    0.08
+                } else {
+                    0.0
+                };
+                let subj_bonus = if target_subject.is_some() && subj == target_subject {
+                    0.06
+                } else {
+                    0.0
+                };
+                let score = (hash_sim * 0.86 + color_bonus + subj_bonus).min(1.0);
+                Some(SimilarAssetResult { asset_id: id, score })
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(limit.clamp(1, 200));
+        Ok(scored)
+    }
+
+    /// F19 & F21: Batch update IPTC/XMP metadata fields and hierarchical tags,
+    /// optionally writing standards-compliant `.xmp` sidecars without modifying originals.
+    pub fn batch_update_metadata(&self, req: &BatchMetadataUpdateRequest) -> Result<usize, String> {
+        if req.asset_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let clean_add_tags: Vec<String> = req
+            .add_tags
+            .iter()
+            .map(|t| {
+                t.split('>')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" > ")
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let clean_remove_tags: Vec<String> = req
+            .remove_tags
+            .iter()
+            .map(|t| {
+                t.split('>')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" > ")
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut updated = 0usize;
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for id in &req.asset_ids {
+                if let Some(ref title) = req.title {
+                    let v = title.trim();
+                    let val = if v.is_empty() { None } else { Some(v) };
+                    tx.execute("UPDATE assets SET title = ?1 WHERE id = ?2", params![val, id])
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(ref creator) = req.creator {
+                    let v = creator.trim();
+                    let val = if v.is_empty() { None } else { Some(v) };
+                    tx.execute("UPDATE assets SET creator = ?1 WHERE id = ?2", params![val, id])
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(ref copyright) = req.copyright {
+                    let v = copyright.trim();
+                    let val = if v.is_empty() { None } else { Some(v) };
+                    tx.execute("UPDATE assets SET copyright = ?1 WHERE id = ?2", params![val, id])
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(ref caption) = req.caption {
+                    let v = caption.trim();
+                    let val = if v.is_empty() { None } else { Some(v) };
+                    tx.execute(
+                        "INSERT INTO asset_ai_analysis (asset_id, caption, analyzed_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(asset_id) DO UPDATE SET caption = excluded.caption",
+                        params![id, val, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                for tag in &clean_add_tags {
+                    let _ = tx.execute(
+                        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_path) VALUES (?1, ?2)",
+                        params![id, tag],
+                    );
+                }
+                for tag in &clean_remove_tags {
+                    let _ = tx.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ?1 AND lower(tag_path) = lower(?2)",
+                        params![id, tag],
+                    );
+                }
+                updated += 1;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        if req.write_xmp {
+            for id in &req.asset_ids {
+                if let Ok(Some(asset)) = self.get_asset_by_id(id) {
+                    let face_regions = self.get_face_regions_for_asset(id);
+                    let _ = media::write_xmp_sidecar(
+                        Path::new(&asset.file_path),
+                        asset.title.as_deref(),
+                        asset.ai_caption.as_deref(),
+                        asset.creator.as_deref(),
+                        asset.copyright.as_deref(),
+                        &asset.tags,
+                        if asset.rating > 0 { Some(asset.rating) } else { None },
+                        &face_regions,
+                    );
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    /// F23: Summarize archive integrity, missing/corrupted files, unbacked-up count, and missing EXIF dates.
+    pub fn get_archive_health_summary(&self) -> Result<ArchiveHealthSummary, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let total_assets: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE is_trashed = 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let verified_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integrity_check_logs l
+                 INNER JOIN assets a ON a.id = l.asset_id
+                 WHERE a.is_trashed = 0 AND l.status = 'ok'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let missing_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integrity_check_logs l
+                 INNER JOIN assets a ON a.id = l.asset_id
+                 WHERE a.is_trashed = 0 AND l.status = 'missing'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let corrupted_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integrity_check_logs l
+                 INNER JOIN assets a ON a.id = l.asset_id
+                 WHERE a.is_trashed = 0 AND l.status = 'corrupted'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let unbacked_up_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets
+                 WHERE is_trashed = 0 AND COALESCE(backup_status, '') != 'cloud'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let missing_exif_date_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets
+                 WHERE is_trashed = 0 AND captured_at IS NULL AND effective_date_override IS NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let last_checked_at: Option<String> = conn
+            .query_row("SELECT MAX(checked_at) FROM integrity_check_logs", [], |r| {
+                r.get(0)
+            })
+            .ok()
+            .flatten();
+
+        let mut issues = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT l.asset_id, a.file_name, a.file_path, l.status, l.checked_at, l.details
+             FROM integrity_check_logs l
+             INNER JOIN assets a ON a.id = l.asset_id
+             WHERE a.is_trashed = 0 AND l.status IN ('missing', 'corrupted')
+             ORDER BY CASE l.status WHEN 'corrupted' THEN 0 ELSE 1 END, l.checked_at DESC
+             LIMIT 100",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(ArchiveHealthIssue {
+                    asset_id: r.get(0)?,
+                    file_name: r.get(1)?,
+                    file_path: r.get(2)?,
+                    status: r.get(3)?,
+                    checked_at: r.get(4)?,
+                    details: r.get(5)?,
+                })
+            }) {
+                issues = rows.filter_map(|r| r.ok()).collect();
+            }
+        }
+
+        Ok(ArchiveHealthSummary {
+            total_assets,
+            verified_count,
+            missing_count,
+            corrupted_count,
+            unbacked_up_count,
+            missing_exif_date_count,
+            last_checked_at,
+            issues,
+        })
+    }
 }
 
 fn euclidean_distance_vec(a: &[f64], b: &[f64]) -> f64 {
@@ -2860,7 +3407,8 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         a.subject_category, a.subject_confidence, a.subject_source, COALESCE(a.face_scanned, 0),
         a.species_name, a.species_family, a.species_level, a.species_confidence,
         a.species_source, a.species_geo_region, COALESCE(a.species_scanned, 0),
-        a.quality_score, a.eye_focus_score, a.quality_reason, COALESCE(a.quality_scanned, 0)
+        a.quality_score, a.eye_focus_score, a.quality_reason, COALESCE(a.quality_scanned, 0),
+        a.dominant_color, COALESCE(a.is_screenshot, 0), a.title, a.creator, a.copyright, a.ocr_text
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2968,6 +3516,13 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         ai_keywords,
         ai_focus_reason: r.get(53)?,
         people_names: vec![],
+        dominant_color: r.get(73)?,
+        is_screenshot: r.get::<_, i32>(74)? != 0,
+        title: r.get(75)?,
+        creator: r.get(76)?,
+        copyright: r.get(77)?,
+        ocr_text: r.get(78)?,
+        tags: vec![],
     })
 }
 
