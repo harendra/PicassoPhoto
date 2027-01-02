@@ -17,6 +17,7 @@ import {
   LibraryFolder,
   OpenMediaFileResult,
   PersonCluster,
+  QualityClassificationItem,
   SetDataDirResult,
   SpeciesClassificationItem,
   StorageConfigInfo,
@@ -691,6 +692,32 @@ export const desktopApi = {
     await tauriInvoke("species_reset_scans");
   },
 
+  async getQualityDetectionImage(assetId: string): Promise<ArrayBuffer | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array | number[]>("quality_get_image_bytes", { assetId });
+    if (raw instanceof ArrayBuffer) {
+      return raw.byteLength > 0 ? raw : null;
+    }
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength === 0) return null;
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+      return new Uint8Array(raw).buffer;
+    }
+    return null;
+  },
+
+  async saveQualityClassifications(items: QualityClassificationItem[]): Promise<number> {
+    if (!isTauriRuntime() || items.length === 0) return items.length;
+    return tauriInvoke<number>("quality_save_batch", { items });
+  },
+
+  async resetQualityScans(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke("quality_reset_scans");
+  },
+
   async setWindowTheme(theme: ThemeMode): Promise<void> {
     if (!isTauriRuntime()) return;
     try {
@@ -710,6 +737,22 @@ export function backupProviderLabel(provider?: CloudBackupProvider | string | nu
   if (provider === "google_drive") return "Google Drive";
   if (provider === "google_photos") return "Google Photos";
   return "Online Backup";
+}
+
+export function formatExifText(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.replace(/\0/g, "").trim();
+  if (!trimmed) return "";
+  const body = trimmed.replace(/\.\.\.\s*$/, "").trim().replace(/,\s*$/, "").trim();
+  if (body.includes('", "') || body.includes('","')) {
+    const parts = body
+      .replace(/","/g, '", "')
+      .split('", "')
+      .map((seg) => seg.trim().replace(/^"+|"+$/g, "").trim())
+      .filter((seg) => seg.length > 0 && seg !== "...");
+    return parts.join(" ");
+  }
+  return body.replace(/^"+|"+$/g, "").trim();
 }
 
 export function formatBytes(bytes: number): string {

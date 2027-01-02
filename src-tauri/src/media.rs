@@ -2698,12 +2698,60 @@ pub fn parse_exif(path: &Path) -> (Option<AssetExif>, Option<String>, i32, i32, 
     extract_exif_fields(&exif)
 }
 
-fn extract_exif_fields(exif: &exif::Exif) -> (Option<AssetExif>, Option<String>, i32, i32, i32) {
+/// Clean EXIF ASCII text fields (fixes Nikon Z null-padded `LensModel` / `Make` / `Model` buffers
+/// formatted by `kamadak-exif` as `"NIKKOR Z 800mm f/6.3 VR S", "", "", ""...` and strips stray quotes/NULs).
+pub fn clean_exif_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('\0').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
 
+    let body = trimmed
+        .trim_end_matches("...")
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+
+    let cleaned = if body.contains("\", \"") || body.contains("\",\"") {
+        let normalized = body.replace("\",\"", "\", \"");
+        let parts: Vec<&str> = normalized
+            .split("\", \"")
+            .map(|seg| seg.trim().trim_matches(|c| c == '"' || c == '\0').trim())
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        parts.join(" ")
+    } else {
+        body.trim_matches(|c| c == '"' || c == '\0')
+            .trim()
+            .to_string()
+    };
+
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_exif_fields(exif: &exif::Exif) -> (Option<AssetExif>, Option<String>, i32, i32, i32) {
     let get_str = |tag: exif::Tag| -> Option<String> {
-        exif.get_field(tag, exif::In::PRIMARY)
-            .map(|f| f.display_value().to_string().trim_matches('"').trim().to_string())
-            .filter(|s| !s.is_empty())
+        let field = exif.get_field(tag, exif::In::PRIMARY)?;
+        if let exif::Value::Ascii(ref vecs) = field.value {
+            let parts: Vec<String> = vecs
+                .iter()
+                .map(|bytes| {
+                    String::from_utf8_lossy(bytes)
+                        .trim_matches(|c: char| c == '\0' || c == '"' || c.is_whitespace())
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            return Some(parts.join(" "));
+        }
+        clean_exif_string(&field.display_value().to_string())
     };
 
     let get_f64 = |tag: exif::Tag| -> Option<f64> {

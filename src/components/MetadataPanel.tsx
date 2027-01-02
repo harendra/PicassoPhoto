@@ -18,7 +18,7 @@ import {
   Check,
 } from "lucide-react";
 import { Asset, CloudBackupProvider, QualityTier, SubjectCategory } from "../types";
-import { backupProviderLabel, desktopApi, formatBytes, getAssetMediaUrl } from "../lib/api";
+import { backupProviderLabel, desktopApi, formatBytes, formatExifText, getAssetMediaUrl } from "../lib/api";
 import { SUBJECT_CATEGORIES, subjectCategoryLabel } from "../lib/subjectBurstSampler";
 import { OsmLocationPicker } from "./MapView";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
@@ -188,27 +188,44 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[var(--text-secondary)]">Quality</span>
-            <div className="flex gap-1">
-              {(["hi", "mid", "low"] as QualityTier[]).map((tier) => (
-                <button
-                  key={tier}
-                  onClick={() => onUpdateAsset(asset.id, { qualityTier: tier, qualitySource: "user" })}
-                  className={`px-2 py-0.5 rounded uppercase text-[10px] font-bold ${
-                    asset.qualityTier === tier
-                      ? tier === "hi"
-                        ? "bg-emerald-600 text-white"
-                        : tier === "mid"
-                        ? "bg-amber-600 text-white"
-                        : "bg-rose-600 text-white"
-                      : "bg-[var(--bg-panel)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {tier}
-                </button>
-              ))}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-[var(--text-secondary)]">Quality</span>
+              <div className="flex gap-1">
+                {(["hi", "mid", "low"] as QualityTier[]).map((tier) => (
+                  <button
+                    key={tier}
+                    onClick={() => onUpdateAsset(asset.id, { qualityTier: tier, qualitySource: "user" })}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      asset.qualityTier === tier
+                        ? tier === "hi"
+                          ? "bg-emerald-600 text-white"
+                          : tier === "mid"
+                          ? "bg-amber-600 text-white"
+                          : "bg-rose-600 text-white"
+                        : "bg-[var(--bg-panel)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {tier === "hi" ? "High" : tier === "mid" ? "Medium" : "Low"}
+                  </button>
+                ))}
+              </div>
             </div>
+            {(asset.qualityReason || asset.aiFocusReason) && (
+              <div
+                className={`text-[10px] ${
+                  asset.qualityTier === "hi"
+                    ? "text-emerald-400"
+                    : asset.qualityTier === "mid"
+                    ? "text-amber-300"
+                    : asset.qualityTier === "low"
+                    ? "text-rose-300"
+                    : "text-[var(--text-muted)]"
+                }`}
+              >
+                {asset.qualityReason || asset.aiFocusReason}
+              </div>
+            )}
           </div>
         </div>
 
@@ -287,10 +304,10 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             <span className="text-[var(--text-muted)]">File Size</span>
             <span className="text-right">{formatBytes(asset.fileSizeBytes)}</span>
             <span className="text-[var(--text-muted)]">Camera</span>
-            <span className="text-right truncate">{asset.exif?.cameraModel || "—"}</span>
+            <span className="text-right truncate">{formatExifText(asset.exif?.cameraModel) || "—"}</span>
             <span className="text-[var(--text-muted)]">Lens</span>
-            <span className="text-right truncate" title={asset.exif?.lensModel}>
-              {asset.exif?.lensModel || "—"}
+            <span className="text-right truncate" title={formatExifText(asset.exif?.lensModel)}>
+              {formatExifText(asset.exif?.lensModel) || "—"}
             </span>
             <span className="text-[var(--text-muted)]">Exposure</span>
             <span className="text-right">

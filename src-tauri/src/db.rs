@@ -454,6 +454,10 @@ impl Database {
                 species_source TEXT,
                 species_geo_region TEXT,
                 species_scanned INTEGER NOT NULL DEFAULT 0,
+                quality_score REAL,
+                eye_focus_score REAL,
+                quality_reason TEXT,
+                quality_scanned INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
             );
 
@@ -645,6 +649,10 @@ impl Database {
             ("species_source", "TEXT"),
             ("species_geo_region", "TEXT"),
             ("species_scanned", "INTEGER NOT NULL DEFAULT 0"),
+            ("quality_score", "REAL"),
+            ("eye_focus_score", "REAL"),
+            ("quality_reason", "TEXT"),
+            ("quality_scanned", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(
@@ -711,6 +719,31 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_face_detections_asset ON face_detections(asset_id)",
             [],
         );
+
+        // One-time idempotent cleanup for previously indexed null-padded EXIF ASCII strings
+        // (e.g. Nikon Z `"NIKKOR Z 800mm f/6.3 VR S", "", "", ""`)
+        for col in ["lens_model", "camera_make", "camera_model"] {
+            let dirty_vals: Vec<String> = {
+                let sql = format!(
+                    "SELECT DISTINCT {col} FROM asset_exif WHERE {col} LIKE '%\", \"%' OR {col} LIKE '%\",\"%' OR {col} LIKE '\"%'"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            if !dirty_vals.is_empty() {
+                let update_sql = format!("UPDATE asset_exif SET {col} = ?1 WHERE {col} = ?2");
+                let mut upd = conn.prepare(&update_sql).map_err(|e| e.to_string())?;
+                for raw in dirty_vals {
+                    let cleaned = media::clean_exif_string(&raw);
+                    if cleaned.as_deref() != Some(raw.as_str()) {
+                        let _ = upd.execute(params![cleaned, raw]);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2244,7 +2277,10 @@ impl Database {
                              THEN NULL ELSE species_geo_region END,
                          species_scanned = CASE
                              WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(species_source, '') != 'user'
-                             THEN 0 ELSE species_scanned END
+                             THEN 0 ELSE species_scanned END,
+                         quality_scanned = CASE
+                             WHEN COALESCE(subject_category, '') != ?1 AND COALESCE(quality_source, '') != 'user'
+                             THEN 0 ELSE quality_scanned END
                      WHERE id = ?4",
                 )
                 .map_err(|e| e.to_string())?;
@@ -2734,6 +2770,63 @@ impl Database {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// Persist ML subject/eye-focus image quality evaluations in one atomic SQLite transaction.
+    pub fn save_quality_classifications(
+        &self,
+        items: &[QualityClassificationItem],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE assets
+                     SET quality_tier = ?1,
+                         quality_source = ?2,
+                         quality_score = ?3,
+                         eye_focus_score = ?4,
+                         quality_reason = ?5,
+                         quality_scanned = 1
+                     WHERE id = ?6
+                       AND (COALESCE(quality_source, '') != 'user' OR ?2 = 'user')",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let tier = item.quality_tier.trim().to_ascii_lowercase();
+                if !matches!(tier.as_str(), "hi" | "mid" | "low") {
+                    continue;
+                }
+                let src = if item.source == "user" { "user" } else { "ai" };
+                let score = item.quality_score.clamp(0.0, 100.0);
+                let eye = item.eye_focus_score.map(|v| v.clamp(0.0, 100.0));
+                let reason = item.reason.trim();
+                let reason_opt = if reason.is_empty() { None } else { Some(reason) };
+                let changed = stmt
+                    .execute(params![tier, src, score, eye, reason_opt, &item.asset_id])
+                    .map_err(|e| e.to_string())?;
+                updated += changed;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn reset_quality_scans(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE assets
+             SET quality_scanned = 0
+             WHERE COALESCE(quality_source, '') != 'user'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 fn euclidean_distance_vec(a: &[f64], b: &[f64]) -> f64 {
@@ -2766,7 +2859,8 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url,
         a.subject_category, a.subject_confidence, a.subject_source, COALESCE(a.face_scanned, 0),
         a.species_name, a.species_family, a.species_level, a.species_confidence,
-        a.species_source, a.species_geo_region, COALESCE(a.species_scanned, 0)
+        a.species_source, a.species_geo_region, COALESCE(a.species_scanned, 0),
+        a.quality_score, a.eye_focus_score, a.quality_reason, COALESCE(a.quality_scanned, 0)
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2781,12 +2875,20 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default();
 
-    let cam_model: Option<String> = r.get(39)?;
-    let exif = if cam_model.is_some() || r.get::<_, Option<String>>(40)?.is_some() {
+    let cam_make: Option<String> = r
+        .get::<_, Option<String>>(38)?
+        .and_then(|s| media::clean_exif_string(&s));
+    let cam_model: Option<String> = r
+        .get::<_, Option<String>>(39)?
+        .and_then(|s| media::clean_exif_string(&s));
+    let lens_model: Option<String> = r
+        .get::<_, Option<String>>(40)?
+        .and_then(|s| media::clean_exif_string(&s));
+    let exif = if cam_model.is_some() || lens_model.is_some() {
         Some(AssetExif {
-            camera_make: r.get(38)?,
+            camera_make: cam_make,
             camera_model: cam_model,
-            lens_model: r.get(40)?,
+            lens_model,
             focal_length_mm: r.get(41)?,
             aperture_f: r.get(42)?,
             shutter_speed: r.get(43)?,
@@ -2819,6 +2921,10 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         perceptual_hash: r.get(15)?,
         quality_tier: r.get(16)?,
         quality_source: r.get(17)?,
+        quality_score: r.get(69)?,
+        eye_focus_score: r.get(70)?,
+        quality_reason: r.get(71)?,
+        quality_scanned: r.get::<_, i32>(72)? != 0,
         width: r.get(18)?,
         height: r.get(19)?,
         orientation: r.get(20)?,

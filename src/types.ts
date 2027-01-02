@@ -82,6 +82,10 @@ export interface Asset {
   perceptualHash?: string;
   qualityTier: QualityTier;
   qualitySource: "ai" | "local" | "user";
+  qualityScore?: number | null;
+  eyeFocusScore?: number | null;
+  qualityReason?: string | null;
+  qualityScanned?: boolean;
   width: number;
   height: number;
   orientation: number;
@@ -526,6 +530,40 @@ export interface SpeciesDetectionProgress {
   currentLabel: string | null;
   currentLevel: SpeciesLevel | null;
   currentGeoUsed: string | null;
+  pausedReason?: string | null;
+  error?: string | null;
+}
+
+export interface QualityClassificationItem {
+  assetId: string;
+  qualityTier: "hi" | "mid" | "low";
+  qualityScore: number;
+  eyeFocusScore: number | null;
+  reason: string;
+  source: "ai" | "user";
+}
+
+export type QualityDetectionPhase =
+  | "idle"
+  | "downloading"
+  | "loading"
+  | "running"
+  | "paused"
+  | "completed"
+  | "error";
+
+export interface QualityDetectionProgress {
+  phase: QualityDetectionPhase;
+  mode: "passive" | "manual";
+  backend: "webgpu" | "wasm" | null;
+  downloadPercent: number;
+  totalPhotos: number;
+  scannedPhotos: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  currentFile: string;
+  currentTier: "hi" | "mid" | "low" | null;
   pausedReason?: string | null;
   error?: string | null;
 }

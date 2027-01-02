@@ -10,7 +10,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { Asset, LibraryFolder, SystemStorageInfo } from "../types";
-import { desktopApi, formatBytes, isTauriRuntime } from "../lib/api";
+import { desktopApi, formatBytes, formatExifText, isTauriRuntime } from "../lib/api";
 
 interface DayActivity {
   dayKey: string;
@@ -761,9 +761,9 @@ export const AnalyticsDashboard: React.FC<{
         }
       }
 
-      const camKey = a.exif?.cameraModel || "Unknown / Video";
+      const camKey = formatExifText(a.exif?.cameraModel) || "Unknown / Video";
       camMap.set(camKey, (camMap.get(camKey) || 0) + 1);
-      const lensKey = a.exif?.lensModel || "Unknown / N/A";
+      const lensKey = formatExifText(a.exif?.lensModel) || "Unknown / N/A";
       lensMap.set(lensKey, (lensMap.get(lensKey) || 0) + 1);
     }
 

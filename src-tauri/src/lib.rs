@@ -623,6 +623,9 @@ pub fn run() {
             commands::species_get_image_bytes,
             commands::species_save_batch,
             commands::species_reset_scans,
+            commands::quality_get_image_bytes,
+            commands::quality_save_batch,
+            commands::quality_reset_scans,
             commands::window_apply_theme,
         ])
         .run(tauri::generate_context!())

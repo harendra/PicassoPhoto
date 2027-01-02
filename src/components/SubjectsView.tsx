@@ -18,6 +18,8 @@ import type {
   Asset,
   FaceDetectionProgress,
   PersonCluster,
+  QualityDetectionProgress,
+  QualityTier,
   SpeciesDetectionProgress,
   SubjectCategory,
   SubjectDetectionProgress,
@@ -25,6 +27,7 @@ import type {
 import { SUBJECT_CATEGORIES } from "../lib/subjectBurstSampler";
 import { PeopleFacesPanel } from "./PeopleFacesPanel";
 import { WildlifeSpeciesPanel } from "./WildlifeSpeciesPanel";
+import { QualityOverviewPanel } from "./QualityOverviewPanel";
 
 export const SUBJECT_CATEGORY_META: Record<
   SubjectCategory,
@@ -80,6 +83,7 @@ interface SubjectsViewProps {
   allAssets: Asset[];
   onOpenCategoryInTimeline: (category: SubjectCategory) => void;
   onOpenSpeciesInTimeline: (speciesLabel: string, category: "birds" | "animals") => void;
+  onOpenQualityInTimeline: (tier: Exclude<QualityTier, "unrated">) => void;
   onOpenPersonInTimeline: (person: PersonCluster) => void;
   progress: SubjectDetectionProgress;
   isDetecting: boolean;
@@ -97,6 +101,15 @@ interface SubjectsViewProps {
   onPauseSpeciesDetection: () => void;
   onResumeSpeciesDetection: () => void;
   onStopSpeciesDetection: () => void;
+  qualityProgress: QualityDetectionProgress;
+  isQualityDetecting: boolean;
+  qualityEligibleTotal: number;
+  unscannedQualityPhotos: number;
+  qualityTierCounts: { hi: number; mid: number; low: number };
+  onRunQualityDetection: (options?: { forceRescan?: boolean }) => void;
+  onPauseQualityDetection: () => void;
+  onResumeQualityDetection: () => void;
+  onStopQualityDetection: () => void;
   people: PersonCluster[];
   faceProgress: FaceDetectionProgress;
   isFaceDetecting: boolean;
@@ -114,6 +127,7 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
   allAssets,
   onOpenCategoryInTimeline,
   onOpenSpeciesInTimeline,
+  onOpenQualityInTimeline,
   onOpenPersonInTimeline,
   progress,
   isDetecting,
@@ -131,6 +145,15 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
   onPauseSpeciesDetection,
   onResumeSpeciesDetection,
   onStopSpeciesDetection,
+  qualityProgress,
+  isQualityDetecting,
+  qualityEligibleTotal,
+  unscannedQualityPhotos,
+  qualityTierCounts,
+  onRunQualityDetection,
+  onPauseQualityDetection,
+  onResumeQualityDetection,
+  onStopQualityDetection,
   people,
   faceProgress,
   isFaceDetecting,
@@ -404,6 +427,21 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
         onStopFaceDetection={onStopFaceDetection}
         onRenamePerson={onRenamePerson}
         onMergePeople={onMergePeople}
+      />
+
+      {/* Image Focus Quality Overview (High / Medium / Low — Click to Filter Timeline) */}
+      <QualityOverviewPanel
+        subjectClassificationComplete={subjectClassificationComplete}
+        qualityProgress={qualityProgress}
+        isQualityDetecting={isQualityDetecting}
+        qualityEligibleTotal={qualityEligibleTotal}
+        unscannedQualityPhotos={unscannedQualityPhotos}
+        qualityTierCounts={qualityTierCounts}
+        onRunQualityDetection={onRunQualityDetection}
+        onPauseQualityDetection={onPauseQualityDetection}
+        onResumeQualityDetection={onResumeQualityDetection}
+        onStopQualityDetection={onStopQualityDetection}
+        onOpenQualityInTimeline={onOpenQualityInTimeline}
       />
     </div>
   );

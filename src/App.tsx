@@ -53,6 +53,7 @@ import {
   ImportRequest,
   LibraryFolder,
   PersonCluster,
+  QualityClassificationItem,
   QualityTier,
   SavedExternalProgram,
   ScrollWheelMode,
@@ -131,6 +132,7 @@ import {
 import { subjectCategoryLabel } from "./lib/subjectBurstSampler";
 import { useSubjectDetection } from "./lib/useSubjectDetection";
 import { useSpeciesDetection } from "./lib/useSpeciesDetection";
+import { useQualityDetection } from "./lib/useQualityDetection";
 import { applyPeopleNamesToAssets } from "./lib/faceUtils";
 import { useFaceDetection } from "./lib/useFaceDetection";
 
@@ -180,6 +182,7 @@ export default function App() {
     try {
       const savedSubj = window.localStorage.getItem("picasso:subjectClassifications");
       const savedSp = window.localStorage.getItem("picasso:speciesClassifications");
+      const savedQual = window.localStorage.getItem("picasso:qualityClassifications");
       const subjMap = savedSubj
         ? (JSON.parse(savedSubj) as Record<
             string,
@@ -189,10 +192,14 @@ export default function App() {
       const spMap = savedSp
         ? (JSON.parse(savedSp) as Record<string, SpeciesClassificationItem>)
         : {};
-      if (savedSubj || savedSp) {
+      const qualMap = savedQual
+        ? (JSON.parse(savedQual) as Record<string, QualityClassificationItem>)
+        : {};
+      if (savedSubj || savedSp || savedQual) {
         return DEMO_ASSETS.map((a) => {
           const s = subjMap[a.id];
           const sp = spMap[a.id];
+          const q = qualMap[a.id];
           return {
             ...a,
             ...(s
@@ -211,6 +218,16 @@ export default function App() {
                   speciesSource: sp.source,
                   speciesGeoRegion: sp.geoRegion,
                   speciesScanned: true,
+                }
+              : {}),
+            ...(q
+              ? {
+                  qualityTier: q.qualityTier,
+                  qualitySource: q.source,
+                  qualityScore: q.qualityScore,
+                  eyeFocusScore: q.eyeFocusScore,
+                  qualityReason: q.reason,
+                  qualityScanned: true,
                 }
               : {}),
           };
@@ -243,6 +260,7 @@ export default function App() {
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [hideSubjectToastCard, setHideSubjectToastCard] = useState<boolean>(false);
   const [hideSpeciesToastCard, setHideSpeciesToastCard] = useState<boolean>(false);
+  const [hideQualityToastCard, setHideQualityToastCard] = useState<boolean>(false);
   const [hideFaceToastCard, setHideFaceToastCard] = useState<boolean>(false);
   const [searchFocused, setSearchFocused] = useState<boolean>(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
@@ -557,6 +575,7 @@ export default function App() {
       if (!hit) return a;
       const categoryChanged = a.subjectCategory !== hit.category;
       const clearStaleSpecies = categoryChanged && a.speciesSource !== "user";
+      const clearStaleQuality = categoryChanged && a.qualitySource !== "user";
       return {
         ...a,
         subjectCategory: hit.category,
@@ -573,6 +592,7 @@ export default function App() {
               speciesScanned: false,
             }
           : {}),
+        ...(clearStaleQuality ? { qualityScanned: false } : {}),
       };
     };
     startTransition(() => {
@@ -774,6 +794,118 @@ export default function App() {
       rawRunSpeciesDetection(options);
     },
     [rawRunSpeciesDetection]
+  );
+
+  // Stage-3 Subject & Eye-Focus Image Quality Detection (strictly waits for Subject, Face & Species)
+  const handleApplyQualityClassifications = useCallback((items: QualityClassificationItem[]) => {
+    if (items.length === 0) return;
+    const byId = new Map(items.map((it) => [it.assetId, it]));
+    const applyPatch = (a: Asset): Asset => {
+      const hit = byId.get(a.id);
+      if (!hit) return a;
+      if (a.qualitySource === "user" && hit.source !== "user") return a;
+      return {
+        ...a,
+        qualityTier: hit.qualityTier,
+        qualitySource: hit.source,
+        qualityScore: hit.qualityScore,
+        eyeFocusScore: hit.eyeFocusScore,
+        qualityReason: hit.reason,
+        qualityScanned: true,
+      };
+    };
+    startTransition(() => {
+      setAssets((prev) => prev.map(applyPatch));
+      setLightboxState((cur) => (cur ? { ...cur, assets: cur.assets.map(applyPatch) } : cur));
+    });
+    if (!isTauriRuntime()) {
+      try {
+        const raw = window.localStorage.getItem("picasso:qualityClassifications");
+        const curMap: Record<string, QualityClassificationItem> = raw ? JSON.parse(raw) : {};
+        for (const it of items) {
+          curMap[it.assetId] = it;
+        }
+        window.localStorage.setItem("picasso:qualityClassifications", JSON.stringify(curMap));
+      } catch {
+        // Ignore storage error
+      }
+    }
+  }, []);
+
+  const handleResetLocalQualityScans = useCallback(() => {
+    startTransition(() => {
+      setAssets((prev) =>
+        prev.map((a) =>
+          a.qualitySource === "user" ? a : { ...a, qualityScanned: false }
+        )
+      );
+    });
+    if (!isTauriRuntime()) {
+      try {
+        const raw = window.localStorage.getItem("picasso:qualityClassifications");
+        if (raw) {
+          const curMap: Record<string, QualityClassificationItem> = JSON.parse(raw);
+          const kept: Record<string, QualityClassificationItem> = {};
+          for (const [k, v] of Object.entries(curMap)) {
+            if (v.source === "user") kept[k] = v;
+          }
+          window.localStorage.setItem("picasso:qualityClassifications", JSON.stringify(kept));
+        }
+      } catch {
+        // Ignore storage error
+      }
+    }
+  }, []);
+
+  const {
+    qualityProgress,
+    isQualityDetecting,
+    qualityEligibleTotal,
+    unscannedQualityPhotos,
+    qualityTierCounts,
+    runQualityDetection: rawRunQualityDetection,
+    pauseQualityDetection,
+    resumeQualityDetection,
+    stopQualityDetection,
+  } = useQualityDetection({
+    assets,
+    subjectClassificationComplete,
+    isAppBusy: Boolean(
+      isSubjectDetecting ||
+        isFaceDetecting ||
+        isSpeciesDetecting ||
+        lightboxState ||
+        (scanProgress && !scanProgress.done) ||
+        (importProgress && !importProgress.done)
+    ),
+    onApplyQuality: handleApplyQualityClassifications,
+    onResetLocalQualityScans: handleResetLocalQualityScans,
+    onNotify: notify,
+  });
+
+  const handleRunQualityDetection = useCallback(
+    (options?: { forceRescan?: boolean }) => {
+      setHideQualityToastCard(false);
+      rawRunQualityDetection(options);
+    },
+    [rawRunQualityDetection]
+  );
+
+  const handleOpenQualityInTimeline = useCallback(
+    (tier: Exclude<QualityTier, "unrated">) => {
+      setActiveAlbum(null);
+      setSearchQuery("");
+      setMediaFilter("all");
+      setSelectedYear("all");
+      setSubjectFilter(null);
+      setSpeciesFilter(null);
+      setSelectedPersonId(null);
+      setShowQualityBadges(true);
+      setQualityFilter(tier);
+      setViewMode("chronological");
+      window.requestAnimationFrame(() => timelineRef.current?.scrollToTop());
+    },
+    []
   );
 
   // Matching people suggestions for the top Unified Search Bar
@@ -1381,8 +1513,8 @@ export default function App() {
         list = list.filter((a) => a.qualityTier === "low" || a.qualityTier === "mid");
       }
     }
-    // Quality computation/filtering is ONLY active in Folder View when Quality mode is turned on
-    if (viewMode === "folders" && showQualityBadges && qualityFilter !== "all") {
+    // Quality filtering is active on Timeline and Folder View whenever Quality mode is enabled
+    if ((viewMode === "chronological" || viewMode === "folders") && showQualityBadges && qualityFilter !== "all") {
       list = list.filter((a) => a.qualityTier === qualityFilter);
     }
     if (searchQuery.trim()) {
@@ -2479,7 +2611,7 @@ export default function App() {
             <Layers className="w-3.5 h-3.5" /> Bursts
           </button>
 
-          {viewMode === "folders" && (
+          {(viewMode === "chronological" || viewMode === "folders") && (
             <button
               onClick={() =>
                 setShowQualityBadges((v) => {
@@ -2487,7 +2619,7 @@ export default function App() {
                   return !v;
                 })
               }
-              title="Toggle Quality Badges"
+              title="Toggle Focus Quality Badges & Filter"
               className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 border ${
                 showQualityBadges
                   ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-300"
@@ -2576,7 +2708,7 @@ export default function App() {
               const active = viewMode === item.id && !activeAlbum;
               const showDetectSpinner =
                 item.id === "subjects" &&
-                (isSubjectDetecting || isSpeciesDetecting || isFaceDetecting);
+                (isSubjectDetecting || isSpeciesDetecting || isFaceDetecting || isQualityDetecting);
               return (
                 <button
                   key={item.id}
@@ -2585,6 +2717,7 @@ export default function App() {
                       setSubjectFilter(null);
                       setSpeciesFilter(null);
                       setSelectedPersonId(null);
+                      setQualityFilter("all");
                     }
                     setViewMode(item.id);
                     setActiveAlbum(null);
@@ -2606,6 +2739,8 @@ export default function App() {
                           ? "Subject detection in progress"
                           : isSpeciesDetecting
                           ? "Species detection in progress"
+                          : isQualityDetecting
+                          ? "Quality detection in progress"
                           : "Face detection in progress"
                       }
                       className="shrink-0 inline-flex"
@@ -2809,6 +2944,7 @@ export default function App() {
               allAssets={assets}
               onOpenCategoryInTimeline={handleOpenSubjectInTimeline}
               onOpenSpeciesInTimeline={handleOpenSpeciesInTimeline}
+              onOpenQualityInTimeline={handleOpenQualityInTimeline}
               onOpenPersonInTimeline={handleOpenPersonInTimeline}
               progress={subjectProgress}
               isDetecting={isSubjectDetecting}
@@ -2826,6 +2962,15 @@ export default function App() {
               onPauseSpeciesDetection={pauseSpeciesDetection}
               onResumeSpeciesDetection={resumeSpeciesDetection}
               onStopSpeciesDetection={stopSpeciesDetection}
+              qualityProgress={qualityProgress}
+              isQualityDetecting={isQualityDetecting}
+              qualityEligibleTotal={qualityEligibleTotal}
+              unscannedQualityPhotos={unscannedQualityPhotos}
+              qualityTierCounts={qualityTierCounts}
+              onRunQualityDetection={handleRunQualityDetection}
+              onPauseQualityDetection={pauseQualityDetection}
+              onResumeQualityDetection={resumeQualityDetection}
+              onStopQualityDetection={stopQualityDetection}
               people={people}
               faceProgress={faceProgress}
               isFaceDetecting={isFaceDetecting}
@@ -2895,7 +3040,7 @@ export default function App() {
                 highlightedDayKey={viewMode === "chronological" ? highlightedDayKey : null}
                 layoutTrigger={metadataPanelOpen}
                 groupBursts={groupBursts}
-                showQualityBadges={viewMode === "folders" && showQualityBadges}
+                showQualityBadges={(viewMode === "chronological" || viewMode === "folders") && showQualityBadges}
                 onTileClick={handleTileClick}
                 onTileDoubleClick={handleOpenAsset}
                 onTileContextMenu={handleTileContextMenu}
@@ -3024,19 +3169,31 @@ export default function App() {
                             </button>
                           </span>
                         )}
-                        {viewMode === "folders" &&
+                        {(viewMode === "chronological" || viewMode === "folders") &&
                           showQualityBadges &&
                           (["all", "hi", "mid", "low"] as const).map((tier) => (
                             <button
                               key={tier}
                               onClick={() => setQualityFilter(tier)}
-                              className={`px-2.5 py-1 rounded-full capitalize font-medium border ${
+                              className={`px-2.5 py-1 rounded-full font-medium border transition ${
                                 qualityFilter === tier
-                                  ? "bg-blue-600 text-white border-blue-500"
-                                  : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                                  ? tier === "hi"
+                                    ? "bg-emerald-600 text-white border-emerald-500"
+                                    : tier === "mid"
+                                    ? "bg-amber-600 text-white border-amber-500"
+                                    : tier === "low"
+                                    ? "bg-rose-600 text-white border-rose-500"
+                                    : "bg-blue-600 text-white border-blue-500"
+                                  : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                               }`}
                             >
-                              {tier === "all" ? "All Quality" : `${tier.toUpperCase()} Focus`}
+                              {tier === "all"
+                                ? "All Quality"
+                                : tier === "hi"
+                                ? "High Focus"
+                                : tier === "mid"
+                                ? "Medium Focus"
+                                : "Low Focus"}
                             </button>
                           ))}
                       </div>
@@ -3405,16 +3562,16 @@ export default function App() {
               </button>
             </>
           )}
-          {viewMode === "folders" && showQualityBadges && (
+          {(viewMode === "chronological" || viewMode === "folders") && showQualityBadges && (
             <button
               onClick={() => {
                 const lowMid = visibleAssets.filter((a) => !a.isTrashed && (a.qualityTier === "low" || a.qualityTier === "mid"));
-                if (lowMid.length === 0) notify("No Low or Mid quality images in this folder.");
+                if (lowMid.length === 0) notify("No Low or Medium focus photos in view.");
                 else setPendingDelete({ assets: lowMid });
               }}
               className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 flex items-center gap-1"
             >
-              Cleanup Low/Mid
+              Cleanup Low/Med
             </button>
           )}
         </div>
@@ -3834,13 +3991,124 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating Background Progress Cards (Subject, Species, Face, Online Backup & Batch Resize/Export) */}
+      {/* Floating Background Progress Cards (Subject, Species, Quality, Face, Online Backup & Batch Resize/Export) */}
       {((isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects") ||
         (isSpeciesDetecting && !hideSpeciesToastCard && viewMode !== "subjects") ||
+        (isQualityDetecting && !hideQualityToastCard && viewMode !== "subjects") ||
         (isFaceDetecting && !hideFaceToastCard && viewMode !== "subjects") ||
         (backupProgress && !backupProgress.done) ||
         (exportProgress && !exportProgress.done)) && (
         <div className="fixed bottom-14 left-4 z-[65] flex flex-col gap-2">
+          {isQualityDetecting && !hideQualityToastCard && viewMode !== "subjects" && (
+            <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-emerald-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("subjects");
+                    setActiveAlbum(null);
+                  }}
+                  className="flex items-center gap-1.5 min-w-0 hover:text-emerald-300 transition text-left"
+                  title="Open Subjects & Quality overview"
+                >
+                  {qualityProgress.phase === "paused" ? (
+                    <Pause className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {qualityProgress.phase === "paused"
+                      ? "Quality detection paused"
+                      : "Quality detection in progress"}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {qualityProgress.totalPhotos > 0 &&
+                    qualityProgress.phase !== "downloading" &&
+                    qualityProgress.phase !== "loading" && (
+                      <span className="text-[10px] font-mono text-emerald-300">
+                        {qualityProgress.scannedPhotos.toLocaleString()}/
+                        {qualityProgress.totalPhotos.toLocaleString()}
+                      </span>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      qualityProgress.phase === "paused"
+                        ? resumeQualityDetection()
+                        : pauseQualityDetection()
+                    }
+                    title={qualityProgress.phase === "paused" ? "Resume detection" : "Pause detection"}
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  >
+                    {qualityProgress.phase === "paused" ? (
+                      <Play className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Pause className="w-3 h-3 text-amber-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHideQualityToastCard(true)}
+                    title="Hide card (detection continues in background)"
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    qualityProgress.phase === "paused"
+                      ? "bg-amber-500"
+                      : "bg-gradient-to-r from-emerald-500 to-teal-400"
+                  }`}
+                  style={{
+                    width: `${
+                      qualityProgress.phase === "downloading" || qualityProgress.phase === "loading"
+                        ? Math.max(4, Math.min(15, Math.round(qualityProgress.downloadPercent * 0.15)))
+                        : qualityProgress.totalPhotos > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              15,
+                              Math.round(
+                                15 + (qualityProgress.scannedPhotos / qualityProgress.totalPhotos) * 85
+                              )
+                            )
+                          )
+                        : 15
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {qualityProgress.phase === "downloading" || qualityProgress.phase === "loading"
+                    ? "Analyzing focus quality..."
+                    : qualityProgress.phase === "paused"
+                    ? qualityProgress.pausedReason || "Paused"
+                    : qualityProgress.currentFile
+                    ? `${qualityProgress.currentFile}${
+                        qualityProgress.currentTier
+                          ? ` → ${
+                              qualityProgress.currentTier === "hi"
+                                ? "High"
+                                : qualityProgress.currentTier === "mid"
+                                ? "Medium"
+                                : "Low"
+                            }`
+                          : ""
+                      }`
+                    : "Analyzing focus quality..."}
+                </span>
+                <span className="font-mono shrink-0">
+                  {qualityProgress.highCount}H · {qualityProgress.mediumCount}M · {qualityProgress.lowCount}L
+                </span>
+              </div>
+            </div>
+          )}
           {isSpeciesDetecting && !hideSpeciesToastCard && viewMode !== "subjects" && (
             <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-sky-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2 font-semibold">

@@ -80,6 +80,10 @@ pub struct Asset {
     pub perceptual_hash: Option<String>,
     pub quality_tier: String,   // hi | mid | low | unrated
     pub quality_source: String, // ai | local | user
+    pub quality_score: Option<f64>,
+    pub eye_focus_score: Option<f64>,
+    pub quality_reason: Option<String>,
+    pub quality_scanned: bool,
     pub width: i32,
     pub height: i32,
     pub orientation: i32,
@@ -686,4 +690,15 @@ pub struct SpeciesClassificationItem {
     pub confidence: Option<f64>,
     pub source: String, // ml | user
     pub geo_region: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityClassificationItem {
+    pub asset_id: String,
+    pub quality_tier: String, // hi | mid | low
+    pub quality_score: f64,
+    pub eye_focus_score: Option<f64>,
+    pub reason: String,
+    pub source: String, // ai | user
 }

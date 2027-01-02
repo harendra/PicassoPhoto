@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CloudUpload, Film, Heart, Image as ImageIcon, Layers, Play, Star } from "lucide-react";
 import { Asset } from "../types";
-import { backupProviderLabel, formatBytes, formatDuration, getAssetMediaUrl, onThumbReady } from "../lib/api";
+import { backupProviderLabel, formatBytes, formatDuration, formatExifText, getAssetMediaUrl, onThumbReady } from "../lib/api";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
 // Tracks asset IDs whose thumbnail has already loaded once in this session so re-mounted tiles
@@ -185,6 +185,15 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
         {/* Optional Quality Badge (F14) */}
         {showQualityBadges && a.qualityTier !== "unrated" && (
           <span
+            title={
+              a.qualityReason ||
+              a.aiFocusReason ||
+              (a.qualityTier === "hi"
+                ? "High focus quality"
+                : a.qualityTier === "mid"
+                ? "Medium focus quality"
+                : "Low focus quality")
+            }
             className={`absolute top-1.5 right-1.5 z-[2] px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${
               a.qualityTier === "hi"
                 ? "bg-emerald-600/90 text-white"
@@ -193,7 +202,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
                 : "bg-rose-600/90 text-white"
             }`}
           >
-            {a.qualityTier}
+            {a.qualityTier === "hi" ? "High" : a.qualityTier === "mid" ? "Med" : "Low"}
           </span>
         )}
 
@@ -236,8 +245,8 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
             {a.width > 0 && a.height > 0 ? ` · ${a.width}×${a.height}` : ""}
           </div>
           <div className="text-zinc-400 truncate">
-            {a.exif?.cameraModel || a.mediaType.toUpperCase()}
-            {a.exif?.lensModel ? ` · ${a.exif.lensModel}` : ""}
+            {formatExifText(a.exif?.cameraModel) || a.mediaType.toUpperCase()}
+            {formatExifText(a.exif?.lensModel) ? ` · ${formatExifText(a.exif?.lensModel)}` : ""}
           </div>
         </div>
       </div>
