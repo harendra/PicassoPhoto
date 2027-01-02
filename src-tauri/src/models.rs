@@ -105,6 +105,9 @@ pub struct Asset {
     pub backup_provider: Option<String>,
     pub backed_up_at: Option<String>,
     pub backup_remote_url: Option<String>,
+    pub subject_category: Option<String>, // birds | animals | people | landscape
+    pub subject_confidence: Option<f64>,
+    pub subject_source: Option<String>, // ml | user
     pub exif: Option<AssetExif>,
     pub edit: Option<AssetEdit>,
     pub ai_subject: Option<String>,
@@ -631,4 +634,13 @@ pub struct BackupProgressEvent {
     pub current_file: String,
     pub provider: String,
     pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectClassificationItem {
+    pub asset_id: String,
+    pub category: String, // birds | animals | people | landscape
+    pub confidence: f64,
+    pub source: String, // ml | user
 }

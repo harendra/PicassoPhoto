@@ -13,9 +13,11 @@ import {
   CloudUpload,
   ExternalLink,
   RefreshCw,
+  ScanSearch,
 } from "lucide-react";
-import { Asset, CloudBackupProvider, QualityTier } from "../types";
+import { Asset, CloudBackupProvider, QualityTier, SubjectCategory } from "../types";
 import { backupProviderLabel, desktopApi, formatBytes, getAssetMediaUrl } from "../lib/api";
+import { SUBJECT_CATEGORIES, subjectCategoryLabel } from "../lib/subjectBurstSampler";
 import { OsmLocationPicker } from "./MapView";
 import { CloudBackedUpIcon } from "./CloudBackupIcons";
 
@@ -30,6 +32,7 @@ interface MetadataPanelProps {
   onJumpToDuplicates: () => void;
   onOpenBatchLocation?: () => void;
   onBackupAssets?: (assetIds: string[]) => void;
+  onSetSubjectCategory?: (category: SubjectCategory) => void;
 }
 
 export const MetadataPanel: React.FC<MetadataPanelProps> = ({
@@ -43,6 +46,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
   onJumpToDuplicates,
   onOpenBatchLocation,
   onBackupAssets,
+  onSetSubjectCategory,
 }) => {
   const [editingLocation, setEditingLocation] = useState(false);
   const [previewErr, setPreviewErr] = useState(false);
@@ -350,6 +354,57 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             />
           )}
         </div>
+
+        {/* Subject Category (Local ML Classification + Manual Override) */}
+        {asset.mediaType !== "video" && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px] flex items-center gap-1">
+                <ScanSearch className="w-3.5 h-3.5 text-blue-400" /> Subject
+              </span>
+              {asset.subjectCategory && (
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  {asset.subjectSource === "user"
+                    ? "Manual"
+                    : asset.subjectConfidence != null
+                    ? `ML · ${Math.round(asset.subjectConfidence * 100)}%`
+                    : "ML"}
+                </span>
+              )}
+            </div>
+            <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] space-y-2 text-[11px]">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">
+                  {asset.subjectCategory ? subjectCategoryLabel(asset.subjectCategory) : "Not classified yet"}
+                </span>
+                {selectedCount > 1 && onSetSubjectCategory && (
+                  <span className="text-[10px] text-[var(--text-muted)]">Applies to all {selectedCount}</span>
+                )}
+              </div>
+              {onSetSubjectCategory && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SUBJECT_CATEGORIES.map((c) => {
+                    const active = asset.subjectCategory === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => onSetSubjectCategory(c.id)}
+                        className={`px-2 py-1 rounded-md text-[11px] font-medium border transition ${
+                          active
+                            ? "bg-blue-600/20 border-blue-500/60 text-blue-300 font-semibold"
+                            : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-blue-500/40"
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* People & AI Analysis (F12, F17) */}
         {asset.peopleNames.length > 0 && (

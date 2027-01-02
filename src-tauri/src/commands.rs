@@ -3502,3 +3502,66 @@ pub fn backup_open_url(url: String) -> Result<(), String> {
         )
     }
 }
+
+/* ================= ML SUBJECT CLASSIFICATION HELPERS ================= */
+
+/// Return raw 320px JPEG thumbnail bytes for ML subject classification (fast path from `thumbnails.db`,
+/// with on-demand generation fallback if not yet cached). Transfers as zero-copy binary `ArrayBuffer`.
+#[tauri::command]
+pub async fn subjects_get_thumb_bytes(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let db = Arc::clone(&state.db);
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        // Fast path: zero catalog DB lock — read straight from thumbnails.db
+        if let Some(blob) = db.get_thumb_blob(&asset_id) {
+            if media::is_valid_jpeg_structure(&blob) {
+                return Ok(blob);
+            }
+        }
+
+        // Fallback: look up file path and generate thumbnail on demand
+        let row: Result<(String, String, i32), _> = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT file_path, media_type, orientation FROM assets WHERE id = ?1",
+                params![&asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        };
+        let Ok((fp, media_type, orientation)) = row else {
+            return Err(format!("Asset not found: {}", asset_id));
+        };
+        let path = Path::new(&fp);
+        if !path.exists() {
+            return Err(format!("File offline or missing: {}", fp));
+        }
+
+        if media_type == "video" {
+            let thumb = media::generate_video_thumb_jpeg_bytes(path, 320)
+                .ok_or_else(|| "Could not extract video frame thumbnail".to_string())?;
+            db.put_thumb_blob(&asset_id, &thumb);
+            return Ok(thumb);
+        }
+
+        let (thumb, _, _, _) = media::generate_thumb_jpeg_bytes(path, &media_type, orientation)?;
+        if !thumb.is_empty() {
+            db.put_thumb_blob(&asset_id, &thumb);
+        }
+        Ok(thumb)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Save a batch of ML or user-assigned subject classifications to SQLite in one transaction.
+#[tauri::command]
+pub fn subjects_save_batch(
+    state: State<'_, AppState>,
+    items: Vec<SubjectClassificationItem>,
+) -> Result<usize, String> {
+    state.db.save_subject_classifications(&items)
+}

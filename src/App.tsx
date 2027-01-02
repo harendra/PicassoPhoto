@@ -33,6 +33,11 @@ import {
   Sparkles,
   RefreshCw,
   Pin,
+  ScanSearch,
+  ChevronDown,
+  ChevronRight,
+  Pause,
+  X,
 } from "lucide-react";
 import {
   Album,
@@ -53,6 +58,8 @@ import {
   ScrollWheelMode,
   SetDataDirResult,
   StorageConfigInfo,
+  SubjectCategory,
+  SubjectClassificationItem,
   ThemeMode,
   ViewMode,
 } from "./types";
@@ -115,6 +122,13 @@ import {
   RemoveFolderModal,
 } from "./components/ActionModals";
 import { SettingsView } from "./components/SettingsView";
+import {
+  SUBJECT_CATEGORY_META,
+  SubjectFilterValue,
+  SubjectsView,
+} from "./components/SubjectsView";
+import { SUBJECT_CATEGORIES, subjectCategoryLabel } from "./lib/subjectBurstSampler";
+import { useSubjectDetection } from "./lib/useSubjectDetection";
 
 const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
   activeProvider: null,
@@ -157,7 +171,31 @@ export default function App() {
   const [scrollWheelMode, setScrollWheelMode] = useState<ScrollWheelMode>("navigate");
 
   const [folders, setFolders] = useState<LibraryFolder[]>(() => (isTauriRuntime() ? [] : DEMO_FOLDERS));
-  const [assets, setAssets] = useState<Asset[]>(() => (isTauriRuntime() ? [] : DEMO_ASSETS));
+  const [assets, setAssets] = useState<Asset[]>(() => {
+    if (isTauriRuntime()) return [];
+    try {
+      const saved = window.localStorage.getItem("picasso:subjectClassifications");
+      if (saved) {
+        const map = JSON.parse(saved) as Record<
+          string,
+          { category: SubjectCategory; confidence: number; source: "ml" | "user" }
+        >;
+        return DEMO_ASSETS.map((a) =>
+          map[a.id]
+            ? {
+                ...a,
+                subjectCategory: map[a.id].category,
+                subjectConfidence: map[a.id].confidence,
+                subjectSource: map[a.id].source,
+              }
+            : a
+        );
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return DEMO_ASSETS;
+  });
   const [albums, setAlbums] = useState<Album[]>(() => {
     try {
       const saved = window.localStorage.getItem("picasso:albums");
@@ -175,6 +213,9 @@ export default function App() {
   const [activeSubfolderPath, setActiveSubfolderPath] = useState<string | null>(null);
   const [selectedFolderCardKey, setSelectedFolderCardKey] = useState<string | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
+  const [activeSubjectCategory, setActiveSubjectCategory] = useState<SubjectFilterValue>("all");
+  const [subjectsMenuExpanded, setSubjectsMenuExpanded] = useState<boolean>(true);
+  const [hideSubjectToastCard, setHideSubjectToastCard] = useState<boolean>(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
   const [pendingTimelineJumpDay, setPendingTimelineJumpDay] = useState<string | null>(null);
   const [highlightedDayKey, setHighlightedDayKey] = useState<string | null>(null);
@@ -475,6 +516,85 @@ export default function App() {
   const backedUpAssetCount = useMemo(
     () => assets.filter((a) => !a.isTrashed && a.backupStatus === "cloud").length,
     [assets]
+  );
+
+  // Subject counts per ML category for the left sidebar Subjects sub-menu
+  const subjectCounts = useMemo(() => {
+    const counts: Record<SubjectCategory, number> = {
+      birds: 0,
+      animals: 0,
+      people: 0,
+      landscape: 0,
+    };
+    let classified = 0;
+    for (const a of assets) {
+      if (a.isTrashed || a.mediaType === "video") continue;
+      if (a.subjectCategory && a.subjectCategory in counts) {
+        counts[a.subjectCategory]++;
+        classified++;
+      }
+    }
+    return { ...counts, classified };
+  }, [assets]);
+
+  const handleApplySubjectClassifications = useCallback((items: SubjectClassificationItem[]) => {
+    if (items.length === 0) return;
+    const byId = new Map(items.map((it) => [it.assetId, it]));
+    const applyPatch = (a: Asset): Asset => {
+      const hit = byId.get(a.id);
+      if (!hit) return a;
+      return {
+        ...a,
+        subjectCategory: hit.category,
+        subjectConfidence: hit.confidence,
+        subjectSource: hit.source,
+      };
+    };
+    startTransition(() => {
+      setAssets((prev) => prev.map(applyPatch));
+      setLightboxState((cur) => (cur ? { ...cur, assets: cur.assets.map(applyPatch) } : cur));
+    });
+    if (!isTauriRuntime()) {
+      try {
+        const raw = window.localStorage.getItem("picasso:subjectClassifications");
+        const curMap: Record<string, { category: SubjectCategory; confidence: number; source: "ml" | "user" }> =
+          raw ? JSON.parse(raw) : {};
+        for (const it of items) {
+          curMap[it.assetId] = { category: it.category, confidence: it.confidence, source: it.source };
+        }
+        window.localStorage.setItem("picasso:subjectClassifications", JSON.stringify(curMap));
+      } catch {
+        // Ignore storage error
+      }
+    }
+  }, []);
+
+  const {
+    progress: subjectProgress,
+    isActive: isSubjectDetecting,
+    unclassifiedPhotoCount,
+    runDetection: rawRunSubjectDetection,
+    pauseDetection: pauseSubjectDetection,
+    resumeDetection: resumeSubjectDetection,
+    stopDetection: stopSubjectDetection,
+    setManualSubject,
+  } = useSubjectDetection({
+    assets,
+    isAppBusy: Boolean(
+      lightboxState ||
+        (scanProgress && !scanProgress.done) ||
+        (importProgress && !importProgress.done)
+    ),
+    onApplyClassifications: handleApplySubjectClassifications,
+    onNotify: notify,
+  });
+
+  const handleRunSubjectDetection = useCallback(
+    (options?: { forceReanalyze?: boolean }) => {
+      setHideSubjectToastCard(false);
+      rawRunSubjectDetection(options);
+    },
+    [rawRunSubjectDetection]
   );
 
   const handleUpdateCloudBackupConfig = useCallback(
@@ -980,6 +1100,16 @@ export default function App() {
         return [];
       }
       list = list.filter((a) => a.folderId === activeFolderId && isDirectChildAsset(a.filePath, currentFolderPath));
+    } else if (viewMode === "subjects") {
+      // Subjects View: active photos filtered by ML Subject Category (Birds / Animals / People / Landscape)
+      list = list.filter((a) => a.mediaType !== "video");
+      if (activeSubjectCategory === "unclassified") {
+        list = list.filter((a) => !a.subjectCategory);
+      } else if (activeSubjectCategory !== "all") {
+        list = list.filter((a) => a.subjectCategory === activeSubjectCategory);
+      } else {
+        list = list.filter((a) => Boolean(a.subjectCategory));
+      }
     } else if (viewMode === "chronological" && selectedYear !== "all") {
       // Restrict Timeline view strictly to the selected year from the top dropdown
       list = list.filter((a) => a.effectiveDate.startsWith(selectedYear));
@@ -1006,6 +1136,7 @@ export default function App() {
         (a) =>
           a.fileName.toLowerCase().includes(q) ||
           (a.locationPlaceName || "").toLowerCase().includes(q) ||
+          (a.subjectCategory || "").toLowerCase().includes(q) ||
           (a.aiSubject || "").toLowerCase().includes(q) ||
           (a.aiCaption || "").toLowerCase().includes(q) ||
           a.aiKeywords.some((k) => k.toLowerCase().includes(q)) ||
@@ -1037,6 +1168,7 @@ export default function App() {
     viewMode,
     activeFolderId,
     currentFolderPath,
+    activeSubjectCategory,
     selectedYear,
     mediaFilter,
     activeAlbum,
@@ -1081,7 +1213,7 @@ export default function App() {
         e.preventDefault();
         handleOpenDirectFileRef.current();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        if (viewMode === "chronological" || viewMode === "folders") {
+        if (viewMode === "chronological" || viewMode === "folders" || viewMode === "subjects") {
           e.preventDefault();
           setSelectedIds(visibleAssets.map((a) => a.id));
         }
@@ -2093,6 +2225,130 @@ export default function App() {
               { id: "chronological" as const, label: "Timeline", icon: Calendar },
               { id: "folders" as const, label: "Folder View", icon: Folder },
               { id: "map" as const, label: "Map", icon: MapIcon },
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = viewMode === item.id && !activeAlbum;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    setViewMode(item.id);
+                    setActiveAlbum(null);
+                  }}
+                  className={`w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 font-medium transition ${
+                    active
+                      ? "bg-[var(--accent-soft)] text-blue-400"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+
+            {/* Subjects Category Group (Birds, Animals, People, Landscape nested under Subjects) */}
+            <div className="space-y-0.5">
+              <div
+                className={`w-full rounded-lg flex items-center justify-between gap-1 font-medium transition ${
+                  viewMode === "subjects" && activeSubjectCategory === "all" && !activeAlbum
+                    ? "bg-[var(--accent-soft)] text-blue-400"
+                    : viewMode === "subjects" && !activeAlbum
+                    ? "bg-[var(--bg-hover)]/60 text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("subjects");
+                    setActiveSubjectCategory("all");
+                    setActiveAlbum(null);
+                    setSubjectsMenuExpanded(true);
+                  }}
+                  className="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left"
+                >
+                  <ScanSearch className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Subjects</span>
+                </button>
+                <div className="flex items-center gap-1 pr-1.5 shrink-0">
+                  {isSubjectDetecting ? (
+                    <span
+                      title="Background subject detection in progress"
+                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      {subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
+                        ? `${subjectProgress.downloadPercent}%`
+                        : subjectProgress.totalBursts > 0
+                        ? `${Math.min(
+                            100,
+                            Math.round((subjectProgress.processedBursts / subjectProgress.totalBursts) * 100)
+                          )}%`
+                        : "ML"}
+                    </span>
+                  ) : subjectCounts.classified > 0 ? (
+                    <span className="text-[10px] text-[var(--text-muted)]">
+                      {subjectCounts.classified.toLocaleString()}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSubjectsMenuExpanded((v) => !v);
+                    }}
+                    title={subjectsMenuExpanded ? "Collapse subject categories" : "Expand subject categories"}
+                    className="p-0.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                  >
+                    {subjectsMenuExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {subjectsMenuExpanded && (
+                <div className="ml-3.5 pl-2 border-l border-[var(--border-subtle)] space-y-0.5">
+                  {SUBJECT_CATEGORIES.map((cat) => {
+                    const meta = SUBJECT_CATEGORY_META[cat.id];
+                    const CatIcon = meta.icon;
+                    const subActive =
+                      viewMode === "subjects" && activeSubjectCategory === cat.id && !activeAlbum;
+                    const count = subjectCounts[cat.id];
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          setViewMode("subjects");
+                          setActiveSubjectCategory(cat.id);
+                          setActiveAlbum(null);
+                          timelineRef.current?.scrollToTop();
+                        }}
+                        className={`w-full px-2 py-1.5 rounded-lg flex items-center justify-between gap-2 text-[11px] font-medium transition ${
+                          subActive
+                            ? "bg-[var(--accent-soft)] text-blue-400 font-semibold"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <CatIcon className={`w-3.5 h-3.5 shrink-0 ${subActive ? "text-blue-400" : meta.accentText}`} />
+                          <span className="truncate">{cat.label}</span>
+                        </span>
+                        <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                          {count.toLocaleString()}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {[
               { id: "albums" as const, label: "Albums", icon: FolderHeart },
               { id: "stats" as const, label: "Analytics", icon: BarChart3 },
               { id: "duplicates" as const, label: "Duplicates", icon: Copy },
@@ -2309,6 +2565,36 @@ export default function App() {
               assets={assets}
               onSelectAsset={(a) => setSelectedIds([a.id])}
               onOpenAsset={(a) => handleOpenAsset(a)}
+            />
+          ) : viewMode === "subjects" ? (
+            <SubjectsView
+              allAssets={assets}
+              visibleAssets={visibleAssets}
+              dayGroups={dayGroups}
+              activeCategory={activeSubjectCategory}
+              onSelectCategory={(cat) => {
+                setActiveSubjectCategory(cat);
+                timelineRef.current?.scrollToTop();
+              }}
+              progress={subjectProgress}
+              isDetecting={isSubjectDetecting}
+              unclassifiedPhotoCount={unclassifiedPhotoCount}
+              onRunDetection={handleRunSubjectDetection}
+              onPauseDetection={pauseSubjectDetection}
+              onResumeDetection={resumeSubjectDetection}
+              onStopDetection={stopSubjectDetection}
+              gridLayout={gridLayout}
+              thumbSize={thumbSize}
+              selectedIdSet={selectedIdSet}
+              backingUpIdSet={backingUpIds}
+              anchorAssetId={primarySelected?.id ?? null}
+              layoutTrigger={metadataPanelOpen}
+              groupBursts={groupBursts}
+              timelineRef={timelineRef}
+              onTileClick={handleTileClick}
+              onTileDoubleClick={handleOpenAsset}
+              onTileContextMenu={handleTileContextMenu}
+              onBackgroundClick={handleBackgroundClick}
             />
           ) : viewMode === "stats" ? (
             <StatsDashboard
@@ -2710,6 +2996,22 @@ export default function App() {
             onJumpToDuplicates={() => setViewMode("duplicates")}
             onOpenBatchLocation={() => setLocationTargetIds(expandTargetIdsWithBursts(selectedIdsRef.current))}
             onBackupAssets={handleBackupAssets}
+            onSetSubjectCategory={(cat) => {
+              const targetIds = expandTargetIdsWithBursts(
+                selectedIdsRef.current.length > 0
+                  ? selectedIdsRef.current
+                  : primarySelected
+                  ? [primarySelected.id]
+                  : []
+              );
+              if (targetIds.length === 0) return;
+              setManualSubject(targetIds, cat);
+              notify(
+                `Set subject to ${subjectCategoryLabel(cat)} for ${targetIds.length.toLocaleString()} photo${
+                  targetIds.length === 1 ? "" : "s"
+                }.`
+              );
+            }}
           />
         )}
       </div>
@@ -3187,9 +3489,116 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating Background Progress Cards (Online Backup & Batch Resize/Export) */}
-      {((backupProgress && !backupProgress.done) || (exportProgress && !exportProgress.done)) && (
+      {/* Floating Background Progress Cards (Subject ML Detection, Online Backup & Batch Resize/Export) */}
+      {((isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects") ||
+        (backupProgress && !backupProgress.done) ||
+        (exportProgress && !exportProgress.done)) && (
         <div className="fixed bottom-14 left-4 z-[65] flex flex-col gap-2">
+          {isSubjectDetecting && !hideSubjectToastCard && viewMode !== "subjects" && (
+            <div className="w-84 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-indigo-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("subjects");
+                    setActiveAlbum(null);
+                  }}
+                  className="flex items-center gap-1.5 min-w-0 hover:text-blue-400 transition text-left"
+                  title="Open Subjects view"
+                >
+                  {subjectProgress.phase === "paused" ? (
+                    <Pause className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {subjectProgress.phase === "downloading"
+                      ? `Downloading ML model (${subjectProgress.downloadPercent}%)`
+                      : subjectProgress.phase === "loading"
+                      ? "Loading Subject ML model..."
+                      : subjectProgress.phase === "paused"
+                      ? "Subject detection paused"
+                      : "Detecting Subjects (Background)"}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {subjectProgress.totalBursts > 0 &&
+                    subjectProgress.phase !== "downloading" &&
+                    subjectProgress.phase !== "loading" && (
+                      <span className="text-[10px] font-mono text-indigo-300">
+                        {subjectProgress.processedBursts}/{subjectProgress.totalBursts}
+                      </span>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      subjectProgress.phase === "paused"
+                        ? resumeSubjectDetection()
+                        : pauseSubjectDetection()
+                    }
+                    title={subjectProgress.phase === "paused" ? "Resume detection" : "Pause detection"}
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  >
+                    {subjectProgress.phase === "paused" ? (
+                      <Play className="w-3 h-3 text-blue-400" />
+                    ) : (
+                      <Pause className="w-3 h-3 text-amber-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHideSubjectToastCard(true)}
+                    title="Hide progress card (detection continues in background)"
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    subjectProgress.phase === "paused"
+                      ? "bg-amber-500"
+                      : "bg-gradient-to-r from-indigo-500 to-emerald-400"
+                  }`}
+                  style={{
+                    width: `${
+                      subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
+                        ? Math.max(4, subjectProgress.downloadPercent)
+                        : subjectProgress.totalBursts > 0
+                        ? Math.min(
+                            100,
+                            Math.round((subjectProgress.processedBursts / subjectProgress.totalBursts) * 100)
+                          )
+                        : 10
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {subjectProgress.phase === "downloading" || subjectProgress.phase === "loading"
+                    ? subjectProgress.downloadFile || "CLIP ViT-B/32 (cached locally)"
+                    : subjectProgress.phase === "paused"
+                    ? subjectProgress.pausedReason || "Paused"
+                    : subjectProgress.currentFile
+                    ? `${subjectProgress.currentFile}${
+                        subjectProgress.currentCategory
+                          ? ` → ${subjectCategoryLabel(subjectProgress.currentCategory)}`
+                          : ""
+                      }`
+                    : "Sampling 60s bursts..."}
+                </span>
+                {subjectProgress.totalImages > 0 && (
+                  <span className="font-mono shrink-0">
+                    {subjectProgress.classifiedImages}/{subjectProgress.totalImages} photos
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {backupProgress && !backupProgress.done && (
             <div className="w-80 rounded-xl bg-[var(--bg-panel)]/95 backdrop-blur-md border border-blue-500/40 shadow-2xl p-3 space-y-1.5 text-xs">
               <div className="flex items-center justify-between font-semibold">

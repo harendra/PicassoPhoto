@@ -17,6 +17,7 @@ import {
   OpenMediaFileResult,
   SetDataDirResult,
   StorageConfigInfo,
+  SubjectClassificationItem,
   SystemStorageInfo,
   TrashPreview,
   UserSettings,
@@ -596,6 +597,27 @@ export const desktopApi = {
   async getSystemStorage(): Promise<SystemStorageInfo | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke<SystemStorageInfo>("system_storage_get");
+  },
+
+  async getSubjectSampleThumb(assetId: string): Promise<ArrayBuffer | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array | number[]>("subjects_get_thumb_bytes", { assetId });
+    if (raw instanceof ArrayBuffer) {
+      return raw.byteLength > 0 ? raw : null;
+    }
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength === 0) return null;
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+      return new Uint8Array(raw).buffer;
+    }
+    return null;
+  },
+
+  async saveSubjectClassifications(items: SubjectClassificationItem[]): Promise<number> {
+    if (!isTauriRuntime() || items.length === 0) return items.length;
+    return tauriInvoke<number>("subjects_save_batch", { items });
   },
 };
 

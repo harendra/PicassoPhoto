@@ -3,6 +3,7 @@ export type ViewMode =
   | "chronological"
   | "folders"
   | "map"
+  | "subjects"
   | "people"
   | "albums"
   | "stats"
@@ -14,6 +15,7 @@ export type CloudBackupProvider = "google_drive" | "google_photos";
 export type GoogleDriveMode = "oauth_api" | "desktop_folder";
 export type GridLayout = "justified" | "square";
 export type QualityTier = "hi" | "mid" | "low" | "unrated";
+export type SubjectCategory = "birds" | "animals" | "people" | "landscape";
 export type CullingFlag = "none" | "pick" | "reject";
 export type ScrollWheelMode = "navigate" | "zoom";
 
@@ -105,6 +107,9 @@ export interface Asset {
   backupProvider?: CloudBackupProvider | null;
   backedUpAt?: string | null;
   backupRemoteUrl?: string | null;
+  subjectCategory?: SubjectCategory | null;
+  subjectConfidence?: number | null;
+  subjectSource?: "ml" | "user" | null;
   exif?: AssetExif;
   edit?: AssetEdit;
   aiSubject?: string;
@@ -400,4 +405,40 @@ export interface SystemStorageInfo {
   libraryDrivesTotalBytes: number;
   libraryDrivesAvailableBytes: number;
   drives: DriveStorageInfo[];
+}
+
+export interface SubjectClassificationItem {
+  assetId: string;
+  category: SubjectCategory;
+  confidence: number;
+  source: "ml" | "user";
+}
+
+export type SubjectDetectionPhase =
+  | "idle"
+  | "downloading"
+  | "loading"
+  | "running"
+  | "paused"
+  | "completed"
+  | "error";
+
+export interface SubjectDetectionProgress {
+  phase: SubjectDetectionPhase;
+  mode: "passive" | "manual";
+  backend: "webgpu" | "wasm" | null;
+  modelId: string;
+  downloadPercent: number;
+  downloadFile: string;
+  totalImages: number;
+  classifiedImages: number;
+  totalBursts: number;
+  processedBursts: number;
+  burstSavingsCount: number;
+  currentFile: string;
+  currentCategory: SubjectCategory | null;
+  pausedReason?: string | null;
+  error?: string | null;
+  startedAt?: number | null;
+  completedAt?: number | null;
 }

@@ -607,6 +607,8 @@ pub fn run() {
             commands::backup_test_connection,
             commands::backup_assets,
             commands::backup_open_url,
+            commands::subjects_get_thumb_bytes,
+            commands::subjects_save_batch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Picasso Photo Manager");

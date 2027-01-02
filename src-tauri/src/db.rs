@@ -443,6 +443,9 @@ impl Database {
                 backup_provider TEXT,
                 backed_up_at TEXT,
                 backup_remote_url TEXT,
+                subject_category TEXT,
+                subject_confidence REAL,
+                subject_source TEXT,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE CASCADE
             );
 
@@ -612,6 +615,9 @@ impl Database {
             ("backup_provider", "TEXT"),
             ("backed_up_at", "TEXT"),
             ("backup_remote_url", "TEXT"),
+            ("subject_category", "TEXT"),
+            ("subject_confidence", "REAL"),
+            ("subject_source", "TEXT"),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(
@@ -621,6 +627,10 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             }
         }
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_subject ON assets(subject_category)",
+            [],
+        );
         Ok(())
     }
 
@@ -2054,6 +2064,44 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// Persist ML or user-assigned subject classifications in a single atomic SQLite transaction.
+    pub fn save_subject_classifications(
+        &self,
+        items: &[SubjectClassificationItem],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE assets
+                     SET subject_category = ?1,
+                         subject_confidence = ?2,
+                         subject_source = ?3
+                     WHERE id = ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let cat = item.category.trim().to_ascii_lowercase();
+                if !matches!(cat.as_str(), "birds" | "animals" | "people" | "landscape") {
+                    continue;
+                }
+                let src = if item.source == "user" { "user" } else { "ml" };
+                let conf = item.confidence.clamp(0.0, 1.0);
+                let changed = stmt
+                    .execute(params![cat, conf, src, &item.asset_id])
+                    .map_err(|e| e.to_string())?;
+                updated += changed;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
 }
 
 const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_raw_path, a.burst_group_id,
@@ -2071,7 +2119,8 @@ const ASSET_SELECT_SQL: &str = "SELECT a.id, a.folder_id, a.stack_id, a.paired_r
         e.aperture_f, e.shutter_speed, e.iso, e.gps_lat, e.gps_lon, e.color_space, e.icc_profile_name,
         ed.edit_json,
         ai.primary_subject, ai.caption, ai.keywords_json, ai.focus_reason,
-        a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url
+        a.backup_status, a.backup_provider, a.backed_up_at, a.backup_remote_url,
+        a.subject_category, a.subject_confidence, a.subject_source
  FROM assets a
  LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
  LEFT JOIN asset_exif e ON e.asset_id = a.id
@@ -2149,6 +2198,9 @@ fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         backup_provider: r.get(55)?,
         backed_up_at: r.get(56)?,
         backup_remote_url: r.get(57)?,
+        subject_category: r.get(58)?,
+        subject_confidence: r.get(59)?,
+        subject_source: r.get(60)?,
         exif,
         edit,
         ai_subject: r.get(50)?,
