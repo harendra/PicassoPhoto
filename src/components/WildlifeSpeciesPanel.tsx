@@ -230,27 +230,26 @@ export const WildlifeSpeciesPanel: React.FC<WildlifeSpeciesPanelProps> = ({
             <>
               <button
                 type="button"
-                disabled={wildlifePhotosTotal === 0 || waitingForSubjects}
+                disabled={wildlifePhotosTotal === 0}
                 onClick={() => onRunSpeciesDetection({ forceRescan: unscannedWildlifePhotos === 0 })}
                 title={
-                  waitingForSubjects
-                    ? "Starts automatically once subject detection finishes"
-                    : "Identify bird and animal species"
+                  wildlifePhotosTotal === 0
+                    ? "Waiting for Birds or Animals photos from subject detection"
+                    : "Identify species for Birds and Animals photos whose subject detection is complete"
                 }
                 className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1.5 transition"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {unscannedWildlifePhotos > 0
-                  ? `Identify Species (${unscannedWildlifePhotos.toLocaleString()} new)`
+                  ? `Identify Species (${unscannedWildlifePhotos.toLocaleString()} ready)`
                   : "Identify Species"}
               </button>
               {wildlifePhotosTotal > 0 && unscannedWildlifePhotos > 0 && grouped.totalDistinct > 0 && (
                 <button
                   type="button"
-                  disabled={waitingForSubjects}
                   onClick={() => onRunSpeciesDetection({ forceRescan: true })}
-                  title="Re-identify species across all Birds and Animals photos"
-                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1"
+                  title="Re-identify species across all classified Birds and Animals photos"
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1"
                 >
                   <RotateCw className="w-3.5 h-3.5" /> Re-scan
                 </button>
@@ -294,6 +293,10 @@ export const WildlifeSpeciesPanel: React.FC<WildlifeSpeciesPanelProps> = ({
                   ? "Species detection paused"
                   : isSpeciesDetecting
                   ? "Species detection in progress"
+                  : waitingForSubjects && wildlifePhotosTotal > 0 && unscannedWildlifePhotos > 0
+                  ? `${unscannedWildlifePhotos.toLocaleString()} classified bird & animal photo${
+                      unscannedWildlifePhotos === 1 ? "" : "s"
+                    } ready — click Identify Species to start now`
                   : waitingForSubjects
                   ? "Runs automatically after subject detection finishes"
                   : `${(wildlifePhotosTotal - unscannedWildlifePhotos).toLocaleString()} of ${wildlifePhotosTotal.toLocaleString()} bird & animal photos analyzed`}
@@ -310,7 +313,7 @@ export const WildlifeSpeciesPanel: React.FC<WildlifeSpeciesPanelProps> = ({
           </div>
 
           {(isSpeciesDetecting ||
-            (!waitingForSubjects && wildlifePhotosTotal > 0 && unscannedWildlifePhotos > 0)) && (
+            (wildlifePhotosTotal > 0 && unscannedWildlifePhotos > 0)) && (
             <div className="h-1.5 w-full rounded-full bg-[var(--bg-panel)] overflow-hidden">
               <div
                 className={`h-full transition-all duration-300 ${
@@ -326,13 +329,13 @@ export const WildlifeSpeciesPanel: React.FC<WildlifeSpeciesPanelProps> = ({
       {/* Detected Species & Families Tags (No Photo Grid — Click to Jump to Filtered Timeline) */}
       {grouped.totalDistinct === 0 ? (
         <div className="p-5 rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-xs text-[var(--text-secondary)]">
-          {waitingForSubjects
-            ? "Species detection will begin automatically once subject detection finishes."
-            : wildlifePhotosTotal === 0
-            ? "No Birds or Animals photos detected yet."
-            : isSpeciesDetecting
+          {isSpeciesDetecting
             ? "Species detection in progress..."
-            : 'Click "Identify Species" above to tag birds and animals.'}
+            : wildlifePhotosTotal > 0
+            ? 'Click "Identify Species" above to tag the Birds and Animals photos already classified.'
+            : waitingForSubjects
+            ? "Species detection will begin automatically once subject detection finishes."
+            : "No Birds or Animals photos detected yet."}
         </div>
       ) : (
         <div className="space-y-4">

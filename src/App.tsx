@@ -3196,6 +3196,20 @@ export default function App() {
                                 : "Low Focus"}
                             </button>
                           ))}
+                        {(viewMode === "chronological" || viewMode === "folders") &&
+                          showQualityBadges &&
+                          !isQualityDetecting &&
+                          unscannedQualityPhotos > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRunQualityDetection({ forceRescan: false })}
+                              title="Start focus quality detection for photos that already completed subject detection"
+                              className="px-2.5 py-1 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1 transition"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              Detect Quality ({unscannedQualityPhotos.toLocaleString()})
+                            </button>
+                          )}
                       </div>
                       <span className="text-[var(--text-muted)]">
                         {visibleAssets.length.toLocaleString()} items in view

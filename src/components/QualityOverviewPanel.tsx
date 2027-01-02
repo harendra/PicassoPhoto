@@ -167,27 +167,26 @@ export const QualityOverviewPanel: React.FC<QualityOverviewPanelProps> = ({
             <>
               <button
                 type="button"
-                disabled={qualityEligibleTotal === 0 || waitingForSubjects}
+                disabled={qualityEligibleTotal === 0}
                 onClick={() => onRunQualityDetection({ forceRescan: unscannedQualityPhotos === 0 })}
                 title={
-                  waitingForSubjects
-                    ? "Starts automatically after subject detection finishes"
-                    : "Evaluate image eye and subject focus quality"
+                  qualityEligibleTotal === 0
+                    ? "Waiting for photos from subject detection"
+                    : "Evaluate image eye and subject focus quality for classified photos"
                 }
                 className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1.5 transition"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {unscannedQualityPhotos > 0
-                  ? `Detect Quality (${unscannedQualityPhotos.toLocaleString()} new)`
+                  ? `Detect Quality (${unscannedQualityPhotos.toLocaleString()} ready)`
                   : "Detect Quality"}
               </button>
               {qualityEligibleTotal > 0 && unscannedQualityPhotos > 0 && totalRated > 0 && (
                 <button
                   type="button"
-                  disabled={waitingForSubjects}
                   onClick={() => onRunQualityDetection({ forceRescan: true })}
-                  title="Re-evaluate focus quality across all photos"
-                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-40 border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1"
+                  title="Re-evaluate focus quality across all classified photos"
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium flex items-center gap-1"
                 >
                   <RotateCw className="w-3.5 h-3.5" /> Re-scan
                 </button>
@@ -231,6 +230,10 @@ export const QualityOverviewPanel: React.FC<QualityOverviewPanelProps> = ({
                   ? "Quality detection paused"
                   : isQualityDetecting
                   ? "Quality detection in progress"
+                  : waitingForSubjects && qualityEligibleTotal > 0 && unscannedQualityPhotos > 0
+                  ? `${unscannedQualityPhotos.toLocaleString()} classified photo${
+                      unscannedQualityPhotos === 1 ? "" : "s"
+                    } ready — click Detect Quality to start now`
                   : waitingForSubjects
                   ? "Runs automatically after subject detection finishes"
                   : `${(qualityEligibleTotal - unscannedQualityPhotos).toLocaleString()} of ${qualityEligibleTotal.toLocaleString()} photos evaluated`}
@@ -247,7 +250,7 @@ export const QualityOverviewPanel: React.FC<QualityOverviewPanelProps> = ({
           </div>
 
           {(isQualityDetecting ||
-            (!waitingForSubjects && qualityEligibleTotal > 0 && unscannedQualityPhotos > 0)) && (
+            (qualityEligibleTotal > 0 && unscannedQualityPhotos > 0)) && (
             <div className="h-1.5 w-full rounded-full bg-[var(--bg-panel)] overflow-hidden">
               <div
                 className={`h-full transition-all duration-300 ${
